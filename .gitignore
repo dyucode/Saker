@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+native/**/*.dll
+native/**/*.lib
+native/**/*.pdb
+native/**/*.7z
+native/**/*.zip
+*.log

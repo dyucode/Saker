@@ -1,0 +1,25 @@
+[package]
+name = "velo-mpv"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-fast, GPU-accelerated native video player built with Rust, GPUI, and libmpv"
+license = "GPL-3.0"
+
+[dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+image = { version = "0.25", default-features = false }
+smallvec = "1.13"
+parking_lot = "0.12"
+libloading = "0.8"
+rfd = "0.15"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Keep GPUI using Windows' built-in d3dcompiler_47.dll at runtime so release builds work without fxc.exe
+debug-assertions = true
