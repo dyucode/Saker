@@ -1,0 +1,56 @@
+name: Release VeloMPV (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0)'
+        required: true
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine Version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ github.event.inputs.version }}"
+            $tag = "v$v"
+          } else {
+            $tag = "${{ github.ref_name }}"
+            $v = $tag.TrimStart('v')
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch latest win-x64 libmpv-2.dll
+        shell: pwsh
+        run: .\scripts\fetch-libmpv.ps1
+
+      - name: Build VeloMPV Installer
+        shell: pwsh
+        run: .\scripts\build-installer.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: VeloMPV ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/VeloMPV-Setup-${{ steps.ver.outputs.version }}-x64.exe

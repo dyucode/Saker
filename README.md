@@ -9,8 +9,9 @@
 [![Engine](https://img.shields.io/badge/Engine-libmpv-8B5CF6?style=flat-square)](https://mpv.io/)
 [![Binary](https://img.shields.io/badge/Binary-~6.4%20MB%20Native-10B981?style=flat-square)](#)
 [![License](https://img.shields.io/badge/License-GPL--3.0-22C55E?style=flat-square)](LICENSE)
+[![Zero Ads](https://img.shields.io/badge/Ads%20%26%20Telemetry-Zero%20%E2%80%94%20Forever%20Free-10B981?style=flat-square)](#)
 
-**~6.4 MB native binary · ~85 MB idle RAM · Zero Electron / Zero WebView / Zero .NET runtime · 120fps GPU UI**
+**100% Ad-Free · Zero Telemetry · Zero Bundled Software · ~6.4 MB Native Binary · ~79 MB Idle RAM · 120fps GPU UI**
 
 </div>
 
@@ -22,6 +23,8 @@
   <img src="assets/welcome.png" alt="VeloMPV Welcome Screen" width="49%" />
   <img src="assets/playback.png" alt="VeloMPV 60fps Playback with Floating Glass OSC" width="49%" />
 </div>
+
+> **Pure & Respectful Software Guarantee**: **VeloMPV** contains **zero ads**, **zero pop-ups**, **zero telemetry/tracking**, and **zero bundled crapware** — 100% free and open source under GPL-3.0, forever.
 
 ---
 
@@ -37,6 +40,13 @@ Built from scratch in **pure Rust** on top of Zed's GPU-accelerated **GPUI** fra
 
 ## Quick Start
 
+### Option 1: Windows Installer (Recommended)
+Download **`VeloMPV-Setup-x64.exe`** from [Releases](https://github.com/dyucode/VeloMPV/releases) — ultra-lightweight (~2 files installed: `velo-mpv.exe` + `libmpv-2.dll`), **100% ad-free**, zero runtime dependencies:
+- Automatically registers **24 media formats** with Windows 11 **Default Apps** and Explorer's **Open with** menu.
+- Click **"Set as Windows Default Video Player"** inside VeloMPV to set it as your system default in one click.
+
+### Option 2: Build & Package from Source
+
 ```powershell
 # 1. Fetch latest libmpv-2.dll
 .\scripts\fetch-libmpv.ps1
@@ -44,9 +54,8 @@ Built from scratch in **pure Rust** on top of Zed's GPU-accelerated **GPUI** fra
 # 2. Build optimized release binary
 cargo build --release
 
-# 3. Copy libmpv-2.dll beside the executable (or run via run.bat)
-Copy-Item native\win-x64\libmpv-2.dll target\release\libmpv-2.dll -Force
-.\run.bat
+# 3. (Optional) Build self-contained Windows Installer (dist\VeloMPV-Setup-0.1.0-x64.exe)
+.\scripts\build-installer.ps1
 ```
 
 ---

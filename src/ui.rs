@@ -646,6 +646,26 @@ impl Render for PlayerView {
                                     .text_color(rgba(0xffffff7a))
                                     .child("Drop any video or subtitle · Space Play/Pause · F Fullscreen · O Open"),
                             )
+                            .child(
+                                div()
+                                    .id("btn-default-apps")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(8.0))
+                                    .hover(|s| s.bg(rgba(0xffffff14)))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(rgba(0xffffffa8))
+                                    .on_click(cx.listener(|_, _, _, _| {
+                                        #[cfg(target_os = "windows")]
+                                        {
+                                            let _ = std::process::Command::new("cmd")
+                                                .args(["/C", "start", "", "ms-settings:defaultapps?registeredAppUser=VeloMPV"])
+                                                .spawn();
+                                        }
+                                    }))
+                                    .child("⚙ Set as Windows Default Video Player · 100% Ad-Free"),
+                            )
                             .when_some(err_msg, |el, msg| {
                                 el.child(
                                     div()

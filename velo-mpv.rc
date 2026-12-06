@@ -1,2 +1,3 @@
 #define RT_MANIFEST 24
+1 ICON "assets/VeloMPV.ico"
 1 RT_MANIFEST "velo-mpv.manifest"
