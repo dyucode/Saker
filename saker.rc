@@ -1,2 +1,4 @@
+#define RT_MANIFEST 24
 1 ICON "assets/brand/saker-icon.ico"
 2 ICON "assets/brand/saker-file.ico"
+1 RT_MANIFEST "saker.manifest"
