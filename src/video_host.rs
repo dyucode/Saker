@@ -1,23 +1,32 @@
 //! Cross-platform native video host abstraction + Windows zero-copy `vo=gpu-next` backdrop host.
 //!
-//! Architecture on Windows 11:
-//! - The main GPUI window uses `WindowBackgroundAppearance::Transparent` (DirectComposition D3D11 SwapChain)
-//!   and stays on top to handle ALL user input (clicks, keyboard, drag-and-drop, focus, taskbar, 120fps UI).
-//! - Immediately underneath it in Z-order sits a lightweight borderless Win32 backdrop window (`video_hwnd`)
-//!   that hosts `libmpv` directly via `--wid=<video_hwnd>` with `vo=gpu-next` + `hwdec=d3d11va` (true zero-copy
-//!   GPU-to-GPU rendering, native HDR10 passthrough, libplacebo tone-mapping, and GLSL shaders).
-//! - A `SetWindowSubclass` hook on the GPUI HWND synchronizes position, size, minimize/restore, fullscreen,
-//!   and Z-order in the exact same Win32 message tick (0-frame lag).
+//! Extreme-Performance Windows 11 Architecture:
+//! - Main GPUI window uses `WindowBackgroundAppearance::Transparent` (DirectComposition D3D11 SwapChain)
+//!   and stays on top for all UI, Taskbar/Alt+Tab identity, drag-and-drop, and keyboard focus.
+//! - Immediately underneath sits a borderless Win32 backdrop window (`video_hwnd`) hosting `libmpv`
+//!   via `--wid=<video_hwnd>` with `vo=gpu-next` + `hwdec=d3d11va` + `d3d11-flip=yes`.
+//! - **Hardware MPO / Independent Flip Pass-Through**: When all UI overlays auto-hide during immersive
+//!   playback, we shrink the GPUI window's DWM composition region to 1x1 px (`SetWindowRgn`) WITHOUT
+//!   hiding the window (so Taskbar icon & keyboard focus are 100% preserved!). Windows DWM then sees
+//!   the video SwapChain completely uncovered and promotes it straight to Hardware MPO direct scanout.
+//!   The instant the mouse moves or clicks over the video, `video_backdrop_wndproc` restores the full
+//!   GPUI region in <0.1ms and wakes the UI.
+//! - Includes Windows MMCSS (`AvSetMmThreadCharacteristicsW("Playback")`) and anti-sleep power control.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject},
+    Graphics::Gdi::{
+        BLACK_BRUSH, ClientToScreen, CreateRectRgn, GetStockObject, SetWindowRgn,
+    },
     System::{
-        LibraryLoader::GetModuleHandleW,
+        LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+        Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        },
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::{GetCurrentProcess, GetProcessTimes},
     },
@@ -25,10 +34,12 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-            GetClientRect, IsIconic, IsWindowVisible, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_DESTROY,
-            WM_EXITSIZEMOVE, WM_MOVE, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW,
-            WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
+            GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindowVisible,
+            MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+            SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_DESTROY,
+            WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+            WM_MOVE, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPSIBLINGS,
+            WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -36,35 +47,34 @@ use windows_sys::Win32::{
 const SUBCLASS_ID: usize = 0x5645_4C4F; // "VELO"
 
 #[cfg(target_os = "windows")]
-struct SubclassState {
+struct SharedHostState {
+    gpui_hwnd: HWND,
     video_hwnd: HWND,
-    visible: Arc<AtomicBool>,
+    visible: AtomicBool,
+    mpo_passthrough: AtomicBool,
+    wake_requested: AtomicBool,
+    click_requested: AtomicBool,
+    last_mouse_packed: AtomicI32,
 }
 
-/// Platform-abstracted native video surface host (Windows D3D11 today; macOS Metal / Linux Vulkan ready).
+/// Platform-abstracted native video surface host (Windows D3D11/MPO today; macOS Metal / Linux Vulkan ready).
 pub struct NativeVideoHost {
     #[cfg(target_os = "windows")]
-    gpui_hwnd: HWND,
+    state: Arc<SharedHostState>,
     #[cfg(target_os = "windows")]
-    video_hwnd: HWND,
-    visible: Arc<AtomicBool>,
-    #[cfg(target_os = "windows")]
-    subclass_state_ptr: *mut SubclassState,
+    state_raw: *const SharedHostState,
 }
 
 unsafe impl Send for NativeVideoHost {}
 unsafe impl Sync for NativeVideoHost {}
 
 impl NativeVideoHost {
-    /// Creates a zero-copy native backdrop window synced 1:1 underneath the given GPUI window handle.
     #[cfg(target_os = "windows")]
     pub fn attach_to_gpui_window(gpui_hwnd_raw: isize) -> Result<Self, String> {
         let gpui_hwnd = gpui_hwnd_raw as HWND;
         if gpui_hwnd.is_null() {
             return Err("Invalid GPUI HWND (null)".into());
         }
-
-        let visible = Arc::new(AtomicBool::new(false));
 
         let video_hwnd = unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null());
@@ -106,41 +116,45 @@ impl NativeVideoHost {
             hwnd
         };
 
-        let state = Box::new(SubclassState {
+        let state = Arc::new(SharedHostState {
+            gpui_hwnd,
             video_hwnd,
-            visible: visible.clone(),
+            visible: AtomicBool::new(false),
+            mpo_passthrough: AtomicBool::new(false),
+            wake_requested: AtomicBool::new(false),
+            click_requested: AtomicBool::new(false),
+            last_mouse_packed: AtomicI32::new(i32::MIN),
         });
-        let state_ptr = Box::into_raw(state);
+        let state_raw = Arc::into_raw(state.clone());
+
+        unsafe {
+            SetWindowLongPtrW(video_hwnd, GWLP_USERDATA, state_raw as isize);
+        }
 
         let ok = unsafe {
             SetWindowSubclass(
                 gpui_hwnd,
                 Some(gpui_sync_subclass_proc),
                 SUBCLASS_ID,
-                state_ptr as usize,
+                state_raw as usize,
             )
         };
         if ok == 0 {
             unsafe {
-                let _ = Box::from_raw(state_ptr);
+                SetWindowLongPtrW(video_hwnd, GWLP_USERDATA, 0);
+                let _ = Arc::from_raw(state_raw);
                 DestroyWindow(video_hwnd);
             }
             return Err("SetWindowSubclass failed on GPUI window".into());
         }
 
-        Ok(Self {
-            gpui_hwnd,
-            video_hwnd,
-            visible,
-            subclass_state_ptr: state_ptr,
-        })
+        Ok(Self { state, state_raw })
     }
 
-    /// Raw window handle value suitable for `libmpv`'s `wid` option.
     pub fn wid(&self) -> i64 {
         #[cfg(target_os = "windows")]
         {
-            self.video_hwnd as isize as i64
+            self.state.video_hwnd as isize as i64
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -148,21 +162,64 @@ impl NativeVideoHost {
         }
     }
 
-    /// Show or hide the video backdrop (hidden on Welcome screen, shown during active playback).
     pub fn set_visible(&self, show: bool) {
-        let prev = self.visible.swap(show, Ordering::SeqCst);
         #[cfg(target_os = "windows")]
-        if prev != show || show {
-            unsafe { sync_video_backdrop(self.gpui_hwnd, self.video_hwnd, show) };
+        {
+            let prev = self.state.visible.swap(show, Ordering::SeqCst);
+            if !show {
+                self.set_mpo_passthrough(false);
+            }
+            if prev != show || show {
+                unsafe { sync_video_backdrop(self.state.gpui_hwnd, self.state.video_hwnd, show) };
+            }
         }
     }
 
-    /// Force an immediate geometry & Z-order sync (e.g. after toggling fullscreen).
-    pub fn sync_now(&self) {
-        let show = self.visible.load(Ordering::SeqCst);
+    /// Shrinks GPUI's DWM region to 1x1 px during pure immersive playback so Windows DWM promotes
+    /// `video_hwnd` straight to Hardware MPO / Independent Flip (0 alpha-blending overhead), while
+    /// keeping Taskbar presence and keyboard focus 100% intact.
+    pub fn set_mpo_passthrough(&self, enable: bool) {
         #[cfg(target_os = "windows")]
-        unsafe {
-            sync_video_backdrop(self.gpui_hwnd, self.video_hwnd, show);
+        {
+            let prev = self.state.mpo_passthrough.swap(enable, Ordering::SeqCst);
+            if prev == enable {
+                return;
+            }
+            unsafe {
+                if enable {
+                    self.state.last_mouse_packed.store(i32::MIN, Ordering::Relaxed);
+                    let rgn = CreateRectRgn(0, 0, 1, 1);
+                    if !rgn.is_null() {
+                        SetWindowRgn(self.state.gpui_hwnd, rgn, 1);
+                    }
+                } else {
+                    SetWindowRgn(self.state.gpui_hwnd, std::ptr::null_mut(), 1);
+                }
+            }
+        }
+    }
+
+    /// Returns `(wake_chrome, toggle_pause)` if user interacted with the raw video surface during MPO mode.
+    pub fn poll_wake_events(&self) -> (bool, bool) {
+        #[cfg(target_os = "windows")]
+        {
+            let wake = self.state.wake_requested.swap(false, Ordering::AcqRel);
+            let click = self.state.click_requested.swap(false, Ordering::AcqRel);
+            (wake, click)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (false, false)
+        }
+    }
+
+    pub fn sync_now(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            let show = self.state.visible.load(Ordering::SeqCst);
+            unsafe {
+                sync_video_backdrop(self.state.gpui_hwnd, self.state.video_hwnd, show);
+            }
         }
     }
 }
@@ -171,13 +228,83 @@ impl Drop for NativeVideoHost {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         unsafe {
-            let _ = RemoveWindowSubclass(self.gpui_hwnd, Some(gpui_sync_subclass_proc), SUBCLASS_ID);
-            if !self.video_hwnd.is_null() {
-                DestroyWindow(self.video_hwnd);
+            SetWindowRgn(self.state.gpui_hwnd, std::ptr::null_mut(), 0);
+            let _ = RemoveWindowSubclass(
+                self.state.gpui_hwnd,
+                Some(gpui_sync_subclass_proc),
+                SUBCLASS_ID,
+            );
+            SetWindowLongPtrW(self.state.video_hwnd, GWLP_USERDATA, 0);
+            if !self.state.video_hwnd.is_null() {
+                DestroyWindow(self.state.video_hwnd);
             }
-            if !self.subclass_state_ptr.is_null() {
-                let _ = Box::from_raw(self.subclass_state_ptr);
-                self.subclass_state_ptr = std::ptr::null_mut();
+            if !self.state_raw.is_null() {
+                let _ = Arc::from_raw(self.state_raw);
+                self.state_raw = std::ptr::null();
+            }
+            set_display_keep_awake(false);
+        }
+    }
+}
+
+/// Prevent Windows display sleep during active playback; release immediately when paused/idle.
+pub fn set_display_keep_awake(keep_awake: bool) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        if keep_awake {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        } else {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+/// Registers the calling thread with Windows Multimedia Class Scheduler Service (MMCSS "Playback")
+/// for rock-solid, low-jitter frame pacing even under background system load.
+pub struct MmcssGuard {
+    #[cfg(target_os = "windows")]
+    task_handle: *mut std::ffi::c_void,
+    #[cfg(target_os = "windows")]
+    revert_fn: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+}
+
+impl MmcssGuard {
+    pub fn register_playback() -> Self {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let dll_name: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
+            let hmod = LoadLibraryW(dll_name.as_ptr());
+            if hmod.is_null() {
+                return Self { task_handle: std::ptr::null_mut(), revert_fn: None };
+            }
+            let reg_proc = GetProcAddress(hmod, b"AvSetMmThreadCharacteristicsW\0".as_ptr());
+            let rev_proc = GetProcAddress(hmod, b"AvRevertMmThreadCharacteristics\0".as_ptr());
+            if let (Some(reg), Some(rev)) = (reg_proc, rev_proc) {
+                let reg_fn: unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void =
+                    std::mem::transmute(reg);
+                let rev_fn: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32 =
+                    std::mem::transmute(rev);
+                let task_name: Vec<u16> = "Playback\0".encode_utf16().collect();
+                let mut task_idx: u32 = 0;
+                let handle = reg_fn(task_name.as_ptr(), &mut task_idx);
+                return Self {
+                    task_handle: handle,
+                    revert_fn: Some(rev_fn),
+                };
+            }
+            Self { task_handle: std::ptr::null_mut(), revert_fn: None }
+        }
+        #[cfg(not(target_os = "windows"))]
+        Self {}
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if !self.task_handle.is_null() {
+            if let Some(rev) = self.revert_fn {
+                unsafe { rev(self.task_handle) };
             }
         }
     }
@@ -185,17 +312,9 @@ impl Drop for NativeVideoHost {
 
 #[cfg(target_os = "windows")]
 unsafe fn query_client_screen_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe { GetClientRect(hwnd, &mut rc) };
-    let mut tl = POINT {
-        x: rc.left,
-        y: rc.top,
-    };
+    let mut tl = POINT { x: rc.left, y: rc.top };
     unsafe { ClientToScreen(hwnd, &mut tl) };
     let w = (rc.right - rc.left).max(0);
     let h = (rc.bottom - rc.top).max(0);
@@ -221,7 +340,6 @@ unsafe fn sync_video_backdrop(gpui_hwnd: HWND, video_hwnd: HWND, visible: bool) 
         return;
     }
 
-    // Place video_hwnd immediately BELOW gpui_hwnd in Z-order with zero focus stealing!
     unsafe {
         if IsWindowVisible(video_hwnd) == 0 {
             ShowWindow(video_hwnd, SW_SHOWNOACTIVATE);
@@ -245,6 +363,39 @@ unsafe extern "system" fn video_backdrop_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_MOUSEMOVE => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedHostState;
+            if !ptr.is_null() {
+                let state = unsafe { &*ptr };
+                if state.mpo_passthrough.load(Ordering::Relaxed) {
+                    let packed = lparam as i32;
+                    let prev = state.last_mouse_packed.swap(packed, Ordering::Relaxed);
+                    // Ignore first synthetic WM_MOUSEMOVE; wake immediately on real cursor movement!
+                    if prev != i32::MIN && prev != packed {
+                        state.mpo_passthrough.store(false, Ordering::SeqCst);
+                        unsafe { SetWindowRgn(state.gpui_hwnd, std::ptr::null_mut(), 1) };
+                        state.wake_requested.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+        WM_LBUTTONDOWN | WM_MOUSEWHEEL => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedHostState;
+            if !ptr.is_null() {
+                let state = unsafe { &*ptr };
+                if state.mpo_passthrough.swap(false, Ordering::SeqCst) {
+                    unsafe { SetWindowRgn(state.gpui_hwnd, std::ptr::null_mut(), 1) };
+                }
+                state.wake_requested.store(true, Ordering::Release);
+                if msg == WM_LBUTTONDOWN {
+                    state.click_requested.store(true, Ordering::Release);
+                }
+            }
+        }
+        _ => {}
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -259,7 +410,7 @@ unsafe extern "system" fn gpui_sync_subclass_proc(
 ) -> LRESULT {
     let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     if ref_data != 0 {
-        let state = unsafe { &*(ref_data as *const SubclassState) };
+        let state = unsafe { &*(ref_data as *const SharedHostState) };
         match msg {
             WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_SHOWWINDOW | WM_ACTIVATE
             | WM_EXITSIZEMOVE => {

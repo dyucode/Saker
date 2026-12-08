@@ -59,72 +59,97 @@ impl PlayerView {
             Err(e) => (None, None, Some(e)),
         };
 
-        // Zero-wakeup adaptive UI sync loop:
-        // - Active OSC / Stats: crisp 250ms updates (Stats FFI polled at 2Hz / 500ms)
-        // - Immersive playback (chrome + stats + OSD hidden): ZERO cx.notify(), ZERO GPUI repaints,
-        //   0.0% GPUI CPU so Windows DWM can promote vo=gpu-next straight to hardware MPO!
+        // Zero-wakeup adaptive UI sync loop + Hardware MPO 1px passthrough:
+        // - Immersive mode (chrome + stats + OSD hidden): shrinks GPUI's DWM region to 1x1px so
+        //   Windows promotes vo=gpu-next straight to Hardware MPO (0 DWM alpha-blend, 0 GPUI repaints!).
+        //   Polls a single atomic wake flag every 100ms (nanoseconds, 0 Mutex, 0 allocations).
+        // - Active UI mode (OSC / Stats visible): crisp 250ms updates (Stats FFI polled at 2Hz / 500ms).
         cx.spawn(async move |this, cx| {
             let mut tick_count: u64 = 0;
             loop {
-                let sleep_ms = this
+                let immersive = this
                     .read_with(cx, |view, _| {
-                        let immersive = view.snapshot.has_media
+                        view.snapshot.has_media
                             && !view.snapshot.is_paused
                             && !view.show_chrome
                             && !view.show_stats
-                            && view.osd_text.is_none();
-                        if immersive { 800 } else { 250 }
+                            && view.osd_text.is_none()
                     })
-                    .unwrap_or(250);
+                    .unwrap_or(false);
 
                 cx.background_executor()
-                    .timer(Duration::from_millis(sleep_ms))
+                    .timer(Duration::from_millis(if immersive { 100 } else { 250 }))
                     .await;
                 tick_count = tick_count.wrapping_add(1);
 
                 let keep_going = this.update(cx, |view, cx| {
                     let mut changed = false;
+
+                    // 1. Check instant wake events from raw video backdrop during Hardware MPO mode
+                    if let Some(host) = view.video_host.as_ref() {
+                        let (wake, clicked) = host.poll_wake_events();
+                        if wake {
+                            view.last_activity = Instant::now();
+                            if !view.show_chrome {
+                                view.show_chrome = true;
+                                changed = true;
+                            }
+                        }
+                        if clicked {
+                            if let Some(eng) = view.engine.as_ref() {
+                                eng.toggle_pause();
+                                changed = true;
+                            }
+                        }
+                    }
+
                     let ui_visible = view.show_chrome
                         || view.show_stats
                         || view.osd_text.is_some()
                         || !view.snapshot.has_media
                         || view.snapshot.is_paused;
 
+                    // 2. Lock-free hot state check first (zero allocations during immersive playback!)
                     if let Some(eng) = view.engine.as_ref() {
-                        let snap = if view.show_stats && view.snapshot.has_media && (tick_count % 2 == 0) {
-                            eng.refresh_detailed_stats()
-                        } else {
-                            eng.snapshot()
-                        };
+                        let hot_has_media = eng.hot.has_media.load(std::sync::atomic::Ordering::Relaxed);
+                        let hot_paused = eng.hot.is_paused.load(std::sync::atomic::Ordering::Relaxed);
 
-                        if snap.has_media != view.snapshot.has_media {
+                        if hot_has_media != view.snapshot.has_media {
                             if let Some(host) = view.video_host.as_ref() {
-                                host.set_visible(snap.has_media);
+                                host.set_visible(hot_has_media);
+                            }
+                            view.snapshot = eng.snapshot();
+                            changed = true;
+                        } else if hot_paused != view.snapshot.is_paused {
+                            view.snapshot = eng.snapshot();
+                            if hot_paused {
+                                if let Some(host) = view.video_host.as_ref() {
+                                    host.set_mpo_passthrough(false);
+                                }
                             }
                             changed = true;
-                        }
-
-                        if snap.is_paused != view.snapshot.is_paused {
-                            changed = true;
-                        }
-
-                        // Only trigger GPUI repaint for time/volume/stats when UI is actually visible!
-                        if ui_visible
-                            && ((snap.position - view.snapshot.position).abs() > 0.1
+                        } else if ui_visible {
+                            let snap = if view.show_stats && hot_has_media && (tick_count % 2 == 0) {
+                                eng.refresh_detailed_stats()
+                            } else {
+                                eng.snapshot()
+                            };
+                            if (snap.position - view.snapshot.position).abs() > 0.1
                                 || (snap.duration - view.snapshot.duration).abs() > 0.1
                                 || snap.is_muted != view.snapshot.is_muted
                                 || (snap.volume - view.snapshot.volume).abs() > 0.1
                                 || (snap.speed - view.snapshot.speed).abs() > 0.01
                                 || snap.video_width != view.snapshot.video_width
                                 || snap.hwdec_current != view.snapshot.hwdec_current
-                                || (view.show_stats && tick_count % 2 == 0))
-                        {
-                            changed = true;
+                                || (view.show_stats && tick_count % 2 == 0)
+                            {
+                                changed = true;
+                            }
+                            view.snapshot = snap;
                         }
-                        view.snapshot = snap;
                     }
 
-                    // Auto-hide chrome after 2.4s of inactivity during active playback
+                    // 3. Auto-hide chrome after 2.4s of inactivity
                     if view.snapshot.has_media
                         && !view.snapshot.is_paused
                         && view.show_chrome
@@ -140,6 +165,16 @@ impl PlayerView {
                             view.osd_text = None;
                             changed = true;
                         }
+                    }
+
+                    // 4. Toggle Hardware MPO 1px passthrough cleanly
+                    let should_mpo = view.snapshot.has_media
+                        && !view.snapshot.is_paused
+                        && !view.show_chrome
+                        && !view.show_stats
+                        && view.osd_text.is_none();
+                    if let Some(host) = view.video_host.as_ref() {
+                        host.set_mpo_passthrough(should_mpo);
                     }
 
                     if changed {
@@ -174,12 +209,18 @@ impl PlayerView {
     }
 
     fn show_osd(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(host) = self.video_host.as_ref() {
+            host.set_mpo_passthrough(false);
+        }
         self.osd_text = Some((msg.into(), Instant::now()));
         cx.notify();
     }
 
     fn wake_chrome(&mut self, cx: &mut Context<Self>) {
         self.last_activity = Instant::now();
+        if let Some(host) = self.video_host.as_ref() {
+            host.set_mpo_passthrough(false);
+        }
         if !self.show_chrome {
             self.show_chrome = true;
             cx.notify();
@@ -264,6 +305,9 @@ impl PlayerView {
             "i" => {
                 self.show_stats = !self.show_stats;
                 if self.show_stats {
+                    if let Some(host) = self.video_host.as_ref() {
+                        host.set_mpo_passthrough(false);
+                    }
                     if let Some(eng) = self.engine.as_ref() {
                         self.snapshot = eng.refresh_detailed_stats();
                     }
@@ -391,6 +435,20 @@ impl PlayerView {
                             "Quality: Cinema HQ (Lanczos + Deband)"
                         } else {
                             "Quality: Fast Zero-Copy (Peak Efficiency)"
+                        },
+                        cx,
+                    );
+                }
+            }
+            "e" => {
+                if let Some(eng) = self.engine.as_ref() {
+                    let ex = eng.toggle_audio_exclusive();
+                    self.snapshot.audio_exclusive = ex;
+                    self.show_osd(
+                        if ex {
+                            "Audio: WASAPI Exclusive (Bit-Perfect)"
+                        } else {
+                            "Audio: WASAPI Shared"
                         },
                         cx,
                     );
@@ -813,7 +871,7 @@ impl PlayerView {
                                 .clamp(0.0, 1.0);
                             if duration > 0.1 {
                                 if let Some(eng) = this.engine.as_ref() {
-                                    eng.seek_absolute((rel as f64) * duration);
+                                    eng.seek_fast((rel as f64) * duration);
                                 }
                             }
                             this.is_dragging_seek = false;
