@@ -1,60 +1,51 @@
 //! Cross-platform native video host abstraction + Windows zero-copy `vo=gpu-next` backdrop host.
 //!
 //! Extreme-Performance Windows 11 Architecture:
-//! - Main GPUI window uses `WindowBackgroundAppearance::Transparent` (DirectComposition D3D11 SwapChain)
+//! - Main GPUI window uses `WindowBackgroundAppearance::Transparent` (`DirectComposition` D3D11 `SwapChain`)
 //!   and stays on top for all UI, Taskbar/Alt+Tab identity, drag-and-drop, and keyboard focus.
 //! - Immediately underneath sits a borderless Win32 backdrop window (`video_hwnd`) hosting `libmpv`
 //!   via `--wid=<video_hwnd>` with `vo=gpu-next` + `hwdec=d3d11va` + `d3d11-flip=yes`.
-//! - **Hardware MPO / Independent Flip Pass-Through**: When all UI overlays auto-hide during immersive
-//!   playback, we shrink the GPUI window's DWM composition region to 1x1 px (`SetWindowRgn`) WITHOUT
-//!   hiding the window (so Taskbar icon & keyboard focus are 100% preserved!). Windows DWM then sees
-//!   the video SwapChain completely uncovered and promotes it straight to Hardware MPO direct scanout.
-//!   The instant the mouse moves or clicks over the video, `video_backdrop_wndproc` restores the full
-//!   GPUI region in <0.1ms and wakes the UI.
-//! - Includes Windows MMCSS (`AvSetMmThreadCharacteristicsW("Playback")`) and anti-sleep power control.
+//! - Hardware MPO / Independent Flip Pass-Through via `SetWindowRgn(1x1)` during immersive playback
+//!   + `async_channel` 0-wakeups/sec event signaling + `PiP` (`HWND_TOPMOST`) + MMCSS + anti-sleep.
 
 use async_channel::Sender;
+use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-
-/// Zero-allocation wake signal pushed from Win32 video backdrop or libmpv events
-/// so the GPUI sync coroutine stays 100% parked (0 wakeups/sec) during immersive playback.
-#[derive(Clone, Copy, Debug)]
-pub enum WakeSignal {
-    MouseWake,
-    ClickTogglePause,
-    StateChanged,
-}
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{
-        BLACK_BRUSH, ClientToScreen, CreateRectRgn, GetStockObject, SetWindowRgn,
-    },
+    Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, CreateRectRgn, GetStockObject, SetWindowRgn},
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
-        Power::{
-            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
-        },
+        Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::{GetCurrentProcess, GetProcessTimes},
     },
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-            GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindowVisible,
-            MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-            SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_DESTROY,
-            WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-            WM_MOVE, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPSIBLINGS,
-            WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
+            CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+            GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
+            HWND_TOPMOST, IsIconic, IsWindowVisible, MA_NOACTIVATE, RegisterClassW, SM_CXSCREEN,
+            SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_DESTROY, WM_EXITSIZEMOVE,
+            WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_SHOWWINDOW,
+            WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+            WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
 
-const SUBCLASS_ID: usize = 0x5645_4C4F; // "VELO"
+const SUBCLASS_ID: usize = 0x5341_4B52; // "SAKR"
+
+#[derive(Clone, Copy, Debug)]
+pub enum WakeSignal {
+    MouseWake,
+    ClickTogglePause,
+    StateChanged,
+}
 
 #[cfg(target_os = "windows")]
 struct SharedHostState {
@@ -64,9 +55,18 @@ struct SharedHostState {
     mpo_passthrough: AtomicBool,
     wake_tx: Sender<WakeSignal>,
     last_mouse_packed: AtomicI32,
+    saved_normal_rect: Mutex<Option<RECT>>,
 }
 
-/// Platform-abstracted native video surface host (Windows D3D11/MPO today; macOS Metal / Linux Vulkan ready).
+#[cfg(target_os = "windows")]
+// SAFETY: Win32 HWNDs are thread-safe handles when used with `SetWindowPos`/`ShowWindow`/`SetWindowRgn`;
+// all mutable fields inside `SharedHostState` use atomics or `Mutex`.
+unsafe impl Send for SharedHostState {}
+
+#[cfg(target_os = "windows")]
+// SAFETY: Same as `Send`.
+unsafe impl Sync for SharedHostState {}
+
 pub struct NativeVideoHost {
     #[cfg(target_os = "windows")]
     state: Arc<SharedHostState>,
@@ -74,7 +74,10 @@ pub struct NativeVideoHost {
     state_raw: *const SharedHostState,
 }
 
+// SAFETY: Win32 `HWND` handles are safe to reference across threads when accessed through
+// thread-safe Win32 APIs (`SetWindowPos`, `ShowWindow`, `SetWindowRgn`) and atomic/mutex guards.
 unsafe impl Send for NativeVideoHost {}
+// SAFETY: Same as `Send` — all mutable state inside `SharedHostState` is synchronized.
 unsafe impl Sync for NativeVideoHost {}
 
 impl NativeVideoHost {
@@ -88,9 +91,10 @@ impl NativeVideoHost {
             return Err("Invalid GPUI HWND (null)".into());
         }
 
+        // SAFETY: Standard Win32 window class registration and borderless popup backdrop creation.
         let video_hwnd = unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null());
-            let class_name: Vec<u16> = "VeloMpvVideoBackdrop\0".encode_utf16().collect();
+            let class_name: Vec<u16> = "SakerVideoBackdrop\0".encode_utf16().collect();
 
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -104,7 +108,7 @@ impl NativeVideoHost {
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class_name.as_ptr(),
             };
-            let _ = RegisterClassW(&wc);
+            let _ = RegisterClassW(&raw const wc);
 
             let (x, y, w, h) = query_client_screen_rect(gpui_hwnd);
             let hwnd = CreateWindowExW(
@@ -122,7 +126,7 @@ impl NativeVideoHost {
                 std::ptr::null(),
             );
             if hwnd.is_null() {
-                return Err("CreateWindowExW failed for VeloMpvVideoBackdrop".into());
+                return Err("CreateWindowExW failed for SakerVideoBackdrop".into());
             }
             ShowWindow(hwnd, SW_HIDE);
             hwnd
@@ -135,13 +139,16 @@ impl NativeVideoHost {
             mpo_passthrough: AtomicBool::new(false),
             wake_tx,
             last_mouse_packed: AtomicI32::new(i32::MIN),
+            saved_normal_rect: Mutex::new(None),
         });
         let state_raw = Arc::into_raw(state.clone());
 
+        // SAFETY: `state_raw` stays alive until `Drop` removes both `GWLP_USERDATA` and the subclass.
         unsafe {
             SetWindowLongPtrW(video_hwnd, GWLP_USERDATA, state_raw as isize);
         }
 
+        // SAFETY: `gpui_hwnd` is valid on the UI thread; `state_raw` outlives the subclass hook.
         let ok = unsafe {
             SetWindowSubclass(
                 gpui_hwnd,
@@ -151,6 +158,7 @@ impl NativeVideoHost {
             )
         };
         if ok == 0 {
+            // SAFETY: Clean up raw Arc pointer and backdrop HWND on subclass registration failure.
             unsafe {
                 SetWindowLongPtrW(video_hwnd, GWLP_USERDATA, 0);
                 let _ = Arc::from_raw(state_raw);
@@ -162,6 +170,7 @@ impl NativeVideoHost {
         Ok(Self { state, state_raw })
     }
 
+    #[must_use]
     pub fn wid(&self) -> i64 {
         #[cfg(target_os = "windows")]
         {
@@ -181,14 +190,12 @@ impl NativeVideoHost {
                 self.set_mpo_passthrough(false);
             }
             if prev != show || show {
+                // SAFETY: Both HWNDs are owned by this process and valid until `Drop`.
                 unsafe { sync_video_backdrop(self.state.gpui_hwnd, self.state.video_hwnd, show) };
             }
         }
     }
 
-    /// Shrinks GPUI's DWM region to 1x1 px during pure immersive playback so Windows DWM promotes
-    /// `video_hwnd` straight to Hardware MPO / Independent Flip (0 alpha-blending overhead), while
-    /// keeping Taskbar presence and keyboard focus 100% intact.
     pub fn set_mpo_passthrough(&self, enable: bool) {
         #[cfg(target_os = "windows")]
         {
@@ -196,9 +203,12 @@ impl NativeVideoHost {
             if prev == enable {
                 return;
             }
+            // SAFETY: `SetWindowRgn` takes ownership of the newly created 1x1 region (or resets on NULL).
             unsafe {
                 if enable {
-                    self.state.last_mouse_packed.store(i32::MIN, Ordering::Relaxed);
+                    self.state
+                        .last_mouse_packed
+                        .store(i32::MIN, Ordering::Relaxed);
                     let rgn = CreateRectRgn(0, 0, 1, 1);
                     if !rgn.is_null() {
                         SetWindowRgn(self.state.gpui_hwnd, rgn, 1);
@@ -210,10 +220,57 @@ impl NativeVideoHost {
         }
     }
 
+    /// Toggles compact Picture-in-Picture (`480x270` bottom-right, always-on-top) with 1-click return.
+    pub fn set_pip_mode(&self, enable: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            self.set_mpo_passthrough(false);
+            let hwnd = self.state.gpui_hwnd;
+            // SAFETY: `hwnd` is the valid main GPUI window; standard Win32 `SetWindowPos` positioning.
+            unsafe {
+                if enable {
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetWindowRect(hwnd, &raw mut rc) != 0 {
+                        *self.state.saved_normal_rect.lock() = Some(rc);
+                    }
+                    let screen_w = GetSystemMetrics(SM_CXSCREEN).max(800);
+                    let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
+                    let pip_w = 480;
+                    let pip_h = 270;
+                    let x = (screen_w - pip_w - 28).max(20);
+                    let y = (screen_h - pip_h - 68).max(20);
+                    SetWindowPos(hwnd, HWND_TOPMOST, x, y, pip_w, pip_h, SWP_SHOWWINDOW);
+                } else {
+                    let saved = self.state.saved_normal_rect.lock().take();
+                    if let Some(rc) = saved {
+                        SetWindowPos(
+                            hwnd,
+                            HWND_NOTOPMOST,
+                            rc.left,
+                            rc.top,
+                            (rc.right - rc.left).max(640),
+                            (rc.bottom - rc.top).max(360),
+                            SWP_SHOWWINDOW,
+                        );
+                    } else {
+                        SetWindowPos(hwnd, HWND_NOTOPMOST, 160, 100, 1180, 680, SWP_SHOWWINDOW);
+                    }
+                }
+            }
+            self.sync_now();
+        }
+    }
+
     pub fn sync_now(&self) {
         #[cfg(target_os = "windows")]
         {
             let show = self.state.visible.load(Ordering::SeqCst);
+            // SAFETY: Both HWNDs are valid until `Drop`.
             unsafe {
                 sync_video_backdrop(self.state.gpui_hwnd, self.state.video_hwnd, show);
             }
@@ -224,6 +281,8 @@ impl NativeVideoHost {
 impl Drop for NativeVideoHost {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
+        // SAFETY: Deterministic teardown in reverse order: reset region, unhook subclass, clear
+        // userdata, destroy backdrop HWND, then reclaim the raw `Arc` reference count.
         unsafe {
             SetWindowRgn(self.state.gpui_hwnd, std::ptr::null_mut(), 0);
             let _ = RemoveWindowSubclass(
@@ -244,9 +303,9 @@ impl Drop for NativeVideoHost {
     }
 }
 
-/// Prevent Windows display sleep during active playback; release immediately when paused/idle.
 pub fn set_display_keep_awake(keep_awake: bool) {
     #[cfg(target_os = "windows")]
+    // SAFETY: `SetThreadExecutionState` is a stateless per-thread Win32 power-management call.
     unsafe {
         if keep_awake {
             SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
@@ -256,8 +315,6 @@ pub fn set_display_keep_awake(keep_awake: bool) {
     }
 }
 
-/// Registers the calling thread with Windows Multimedia Class Scheduler Service (MMCSS "Playback")
-/// for rock-solid, low-jitter frame pacing even under background system load.
 pub struct MmcssGuard {
     #[cfg(target_os = "windows")]
     task_handle: *mut std::ffi::c_void,
@@ -266,30 +323,44 @@ pub struct MmcssGuard {
 }
 
 impl MmcssGuard {
+    #[must_use]
     pub fn register_playback() -> Self {
         #[cfg(target_os = "windows")]
+        // SAFETY: Dynamically loads standard Windows `avrt.dll` and invokes documented MMCSS APIs.
         unsafe {
             let dll_name: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
             let hmod = LoadLibraryW(dll_name.as_ptr());
             if hmod.is_null() {
-                return Self { task_handle: std::ptr::null_mut(), revert_fn: None };
+                return Self {
+                    task_handle: std::ptr::null_mut(),
+                    revert_fn: None,
+                };
             }
-            let reg_proc = GetProcAddress(hmod, b"AvSetMmThreadCharacteristicsW\0".as_ptr());
-            let rev_proc = GetProcAddress(hmod, b"AvRevertMmThreadCharacteristics\0".as_ptr());
+            let reg_proc =
+                GetProcAddress(hmod, c"AvSetMmThreadCharacteristicsW".as_ptr().cast::<u8>());
+            let rev_proc = GetProcAddress(
+                hmod,
+                c"AvRevertMmThreadCharacteristics".as_ptr().cast::<u8>(),
+            );
             if let (Some(reg), Some(rev)) = (reg_proc, rev_proc) {
-                let reg_fn: unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void =
-                    std::mem::transmute(reg);
+                let reg_fn: unsafe extern "system" fn(
+                    *const u16,
+                    *mut u32,
+                ) -> *mut std::ffi::c_void = std::mem::transmute(reg);
                 let rev_fn: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32 =
                     std::mem::transmute(rev);
                 let task_name: Vec<u16> = "Playback\0".encode_utf16().collect();
                 let mut task_idx: u32 = 0;
-                let handle = reg_fn(task_name.as_ptr(), &mut task_idx);
+                let handle = reg_fn(task_name.as_ptr(), &raw mut task_idx);
                 return Self {
                     task_handle: handle,
                     revert_fn: Some(rev_fn),
                 };
             }
-            Self { task_handle: std::ptr::null_mut(), revert_fn: None }
+            Self {
+                task_handle: std::ptr::null_mut(),
+                revert_fn: None,
+            }
         }
         #[cfg(not(target_os = "windows"))]
         Self {}
@@ -299,20 +370,31 @@ impl MmcssGuard {
 impl Drop for MmcssGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
-        if !self.task_handle.is_null() {
-            if let Some(rev) = self.revert_fn {
-                unsafe { rev(self.task_handle) };
-            }
+        if !self.task_handle.is_null()
+            && let Some(rev) = self.revert_fn
+        {
+            // SAFETY: `task_handle` was returned by `AvSetMmThreadCharacteristicsW` on this thread.
+            unsafe { rev(self.task_handle) };
         }
     }
 }
 
 #[cfg(target_os = "windows")]
 unsafe fn query_client_screen_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
-    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    unsafe { GetClientRect(hwnd, &mut rc) };
-    let mut tl = POINT { x: rc.left, y: rc.top };
-    unsafe { ClientToScreen(hwnd, &mut tl) };
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: Caller guarantees `hwnd` is valid; `rc` and `tl` are stack-allocated out structs.
+    unsafe { GetClientRect(hwnd, &raw mut rc) };
+    let mut tl = POINT {
+        x: rc.left,
+        y: rc.top,
+    };
+    // SAFETY: Same as above.
+    unsafe { ClientToScreen(hwnd, &raw mut tl) };
     let w = (rc.right - rc.left).max(0);
     let h = (rc.bottom - rc.top).max(0);
     (tl.x, tl.y, w, h)
@@ -323,20 +405,26 @@ unsafe fn sync_video_backdrop(gpui_hwnd: HWND, video_hwnd: HWND, visible: bool) 
     if gpui_hwnd.is_null() || video_hwnd.is_null() {
         return;
     }
+    // SAFETY: Caller guarantees both HWNDs are valid window handles.
     let gpui_visible = unsafe { IsWindowVisible(gpui_hwnd) != 0 };
+    // SAFETY: Same as above.
     let gpui_minimized = unsafe { IsIconic(gpui_hwnd) != 0 };
 
     if !visible || !gpui_visible || gpui_minimized {
+        // SAFETY: Valid `video_hwnd`.
         unsafe { ShowWindow(video_hwnd, SW_HIDE) };
         return;
     }
 
+    // SAFETY: Valid `gpui_hwnd`.
     let (x, y, w, h) = unsafe { query_client_screen_rect(gpui_hwnd) };
     if w <= 0 || h <= 0 {
+        // SAFETY: Valid `video_hwnd`.
         unsafe { ShowWindow(video_hwnd, SW_HIDE) };
         return;
     }
 
+    // SAFETY: Positions `video_hwnd` immediately behind `gpui_hwnd` in Z-order without activating.
     unsafe {
         if IsWindowVisible(video_hwnd) == 0 {
             ShowWindow(video_hwnd, SW_SHOWNOACTIVATE);
@@ -363,15 +451,17 @@ unsafe extern "system" fn video_backdrop_wndproc(
     match msg {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_MOUSEMOVE => {
+            // SAFETY: `GWLP_USERDATA` holds either 0 or a valid `SharedHostState` pointer until Drop.
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedHostState;
             if !ptr.is_null() {
+                // SAFETY: Non-null pointer is kept alive by `NativeVideoHost`.
                 let state = unsafe { &*ptr };
                 if state.mpo_passthrough.load(Ordering::Relaxed) {
                     let packed = lparam as i32;
                     let prev = state.last_mouse_packed.swap(packed, Ordering::Relaxed);
-                    // Ignore first synthetic WM_MOUSEMOVE; wake immediately on real cursor movement!
                     if prev != i32::MIN && prev != packed {
                         state.mpo_passthrough.store(false, Ordering::SeqCst);
+                        // SAFETY: Restores full GPUI window region on mouse wake.
                         unsafe { SetWindowRgn(state.gpui_hwnd, std::ptr::null_mut(), 1) };
                         let _ = state.wake_tx.try_send(WakeSignal::MouseWake);
                     }
@@ -379,10 +469,13 @@ unsafe extern "system" fn video_backdrop_wndproc(
             }
         }
         WM_LBUTTONDOWN | WM_MOUSEWHEEL => {
+            // SAFETY: Same lifetime invariant as `WM_MOUSEMOVE`.
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedHostState;
             if !ptr.is_null() {
+                // SAFETY: Non-null pointer is kept alive by `NativeVideoHost`.
                 let state = unsafe { &*ptr };
                 if state.mpo_passthrough.swap(false, Ordering::SeqCst) {
+                    // SAFETY: Restores full GPUI window region on click/wheel wake.
                     unsafe { SetWindowRgn(state.gpui_hwnd, std::ptr::null_mut(), 1) };
                 }
                 if msg == WM_LBUTTONDOWN {
@@ -394,6 +487,7 @@ unsafe extern "system" fn video_backdrop_wndproc(
         }
         _ => {}
     }
+    // SAFETY: Standard default Win32 message dispatch.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -406,16 +500,20 @@ unsafe extern "system" fn gpui_sync_subclass_proc(
     _uid_subclass: usize,
     ref_data: usize,
 ) -> LRESULT {
+    // SAFETY: Standard Win32 subclass chain invocation.
     let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     if ref_data != 0 {
+        // SAFETY: `ref_data` is `state_raw`, valid until `RemoveWindowSubclass` in `Drop`.
         let state = unsafe { &*(ref_data as *const SharedHostState) };
         match msg {
             WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_SHOWWINDOW | WM_ACTIVATE
             | WM_EXITSIZEMOVE => {
                 let show = state.visible.load(Ordering::Relaxed);
+                // SAFETY: Both HWNDs are valid during subclass lifetime.
                 unsafe { sync_video_backdrop(hwnd, state.video_hwnd, show) };
             }
             WM_DESTROY => {
+                // SAFETY: Hide backdrop immediately when main window is destroyed.
                 unsafe { ShowWindow(state.video_hwnd, SW_HIDE) };
             }
             _ => {}
@@ -424,7 +522,6 @@ unsafe extern "system" fn gpui_sync_subclass_proc(
     result
 }
 
-/// Lightweight process resource sampler (CPU % and Working Set MB) for live `Stats for Nerds`.
 pub struct ProcessMetricsSampler {
     last_wall: std::time::Instant,
     last_cpu_100ns: u64,
@@ -432,10 +529,9 @@ pub struct ProcessMetricsSampler {
 }
 
 impl ProcessMetricsSampler {
+    #[must_use]
     pub fn new() -> Self {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get() as f64)
-            .unwrap_or(1.0);
+        let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
         Self {
             last_wall: std::time::Instant::now(),
             last_cpu_100ns: Self::read_cpu_100ns(),
@@ -462,18 +558,38 @@ impl ProcessMetricsSampler {
 
     #[cfg(target_os = "windows")]
     fn read_cpu_100ns() -> u64 {
-        unsafe {
-            let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            if GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
-                let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
-                let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
-                return k + u;
-            }
-            0
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: Queries current pseudo-handle process CPU times into stack structs.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if ok != 0 {
+            let k = (u64::from(kernel.dwHighDateTime) << 32) | u64::from(kernel.dwLowDateTime);
+            let u = (u64::from(user.dwHighDateTime) << 32) | u64::from(user.dwLowDateTime);
+            return k + u;
         }
+        0
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -483,14 +599,14 @@ impl ProcessMetricsSampler {
 
     #[cfg(target_os = "windows")]
     fn read_working_set_mb() -> f32 {
-        unsafe {
-            let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
-                return (pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)) as f32;
-            }
-            0.0
+        // SAFETY: `PROCESS_MEMORY_COUNTERS` is plain-old-data; zero-init + `cb` field is standard Win32.
+        let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: Valid current process handle and sized out struct.
+        if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut pmc, pmc.cb) } != 0 {
+            return (pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)) as f32;
         }
+        0.0
     }
 
     #[cfg(not(target_os = "windows"))]

@@ -1,62 +1,29 @@
 <div align="center">
 
-# VeloMPV
+<img src="assets/brand/saker-hero-banner.png" alt="Saker — Zero-Wakeup Native Cinema Player" width="100%" />
 
-### Blazingly fast, GPU-accelerated native video player built with **Rust**, **Zed GPUI**, and **`libmpv`**
+# Saker
 
-[![Language](https://img.shields.io/badge/Language-Rust%202024-F97316?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![UI](https://img.shields.io/badge/UI-Zed%20GPUI%200.2-6366F1?style=flat-square)](https://www.gpui.rs/)
-[![Engine](https://img.shields.io/badge/Engine-libmpv-8B5CF6?style=flat-square)](https://mpv.io/)
-[![Binary](https://img.shields.io/badge/Binary-~6.4%20MB%20Native-10B981?style=flat-square)](#)
+### Zero-Wakeup, Zero-Copy 4K HDR Native Cinema Player built with **Rust**, **Zed GPUI**, and **`libmpv` (`vo=gpu-next`)**
+
+[![Language](https://img.shields.io/badge/Language-Rust%202024-FFB547?style=flat-square&logo=rust&logoColor=1F1300)](https://www.rust-lang.org/)
+[![UI](https://img.shields.io/badge/UI-Zed%20GPUI%200.2-0E121B?style=flat-square)](https://www.gpui.rs/)
+[![Engine](https://img.shields.io/badge/Engine-libmpv%20gpu--next-141822?style=flat-square)](https://mpv.io/)
+[![Binary](https://img.shields.io/badge/Binary-~5.5%20MB%20Native-34D399?style=flat-square)](#)
 [![License](https://img.shields.io/badge/License-GPL--3.0-22C55E?style=flat-square)](LICENSE)
-[![Zero Ads](https://img.shields.io/badge/Ads%20%26%20Telemetry-Zero%20%E2%80%94%20Forever%20Free-10B981?style=flat-square)](#)
 
-**100% Ad-Free · Zero Telemetry · Zero Bundled Software · ~6.4 MB Native Binary · ~79 MB Idle RAM · 120fps GPU UI**
+**100% Ad-Free · Zero Telemetry · 0.0% UI CPU in Immersive MPO Mode · True 4K HDR10 Zero-Copy**
 
 </div>
-
----
-
-## Preview
-
-<div align="center">
-  <img src="assets/welcome.png" alt="VeloMPV Welcome Screen" width="49%" />
-  <img src="assets/playback.png" alt="VeloMPV 60fps Playback with Floating Glass OSC" width="49%" />
-</div>
-
-> **Pure & Respectful Software Guarantee**: **VeloMPV** contains **zero ads**, **zero pop-ups**, **zero telemetry/tracking**, and **zero bundled crapware** — 100% free and open source under GPL-3.0, forever.
 
 ---
 
 ## Performance-First Architecture
 
-Built from scratch in **pure Rust** on top of Zed's GPU-accelerated **GPUI** framework and dynamic `libmpv` FFI (`libloading`):
-
-- **Zero Runtime Bloat**: Compiles to a single ~6.4 MB native DirectX 11 binary (~85 MB idle RSS — nearly 4× leaner than managed/WebView desktop players).
-- **Lock-Free Frame Handoff**: Dedicated `mpv-event` and `mpv-render` background threads decode hardware-accelerated frames (`hwdec=auto-copy`) and hand off pre-built `Arc<RenderImage>` buffers directly to GPUI's DirectX 11 sprite atlas — keeping the UI thread completely non-blocking at up to 120fps with automatic VRAM eviction (`drop_image`).
-- **Immersive Borderless Dark Chrome**: Custom transparent drag-to-move titlebar, live resolution & FPS badge, floating glass OSC with auto-hide, instant click-to-seek timeline, drag-and-drop media/subtitles, and full keyboard shortcuts.
-
----
-
-## Quick Start
-
-### Option 1: Windows Installer (Recommended)
-Download **`VeloMPV-Setup-x64.exe`** from [Releases](https://github.com/dyucode/VeloMPV/releases) — ultra-lightweight (~2 files installed: `velo-mpv.exe` + `libmpv-2.dll`), **100% ad-free**, zero runtime dependencies:
-- Automatically registers **24 media formats** with Windows 11 **Default Apps** and Explorer's **Open with** menu.
-- Click **"Set as Windows Default Video Player"** inside VeloMPV to set it as your system default in one click.
-
-### Option 2: Build & Package from Source
-
-```powershell
-# 1. Fetch latest libmpv-2.dll
-.\scripts\fetch-libmpv.ps1
-
-# 2. Build optimized release binary
-cargo build --release
-
-# 3. (Optional) Build self-contained Windows Installer (dist\VeloMPV-Setup-0.1.0-x64.exe)
-.\scripts\build-installer.ps1
-```
+- **True Zero-Copy GPU Pipeline**: Native `libmpv` `vo=gpu-next` (`libplacebo`) + `hwdec=d3d11va` + `d3d11-flip=yes` + native HDR10 passthrough (`d3d11-output-csp=auto`) + persistent GPU shader cache.
+- **0-Wakeups/sec Hardware MPO Pass-Through**: When overlays auto-hide after `2.4s`, Saker shrinks GPUI's DWM region to `1×1 px` (preserving Taskbar & keyboard focus) and parks its async UI task on `async_channel::recv().await` — zero timers, zero repaints, allowing Windows DWM to promote video straight to Hardware MPO direct scanout.
+- **Lock-Free & MMCSS Real-Time Scheduling**: Hot playback state uses lock-free atomics; event thread registers with Windows MMCSS (`Playback`) and enables `video-sync=display-resample` for jitter-free high-refresh-rate cadence.
+- **MISRA-Equivalent Rust Quality Gate**: Strict `Cargo.toml` `[lints]` (`unwrap_used = "deny"`, `expect_used = "deny"`, `undocumented_unsafe_blocks = "deny"`, `clippy::perf = "deny"`). See [docs/RUST_CODING_GUIDELINES.md](docs/RUST_CODING_GUIDELINES.md).
 
 ---
 
@@ -65,27 +32,36 @@ cargo build --release
 | Shortcut | Action |
 | :--- | :--- |
 | `Space` | Play / Pause |
-| `←` / `→` | Seek `-5s` / `+5s` (`Shift` for `±30s`) |
-| `↑` / `↓` or Mouse Wheel | Volume `±5%` (up to 150%) |
+| `←` / `→` | Fast Keyframe Seek `-5s` / `+5s` (`Shift` for `±30s`) |
+| `↑` / `↓` or Wheel | Volume `±5%` (up to 150%) |
 | `M` | Mute / Unmute |
+| `I` | Toggle Optical `Stats for Nerds` |
+| `P` | Toggle Picture-in-Picture (Always-on-Top) |
 | `F` / `Enter` / Double-Click | Fullscreen (`Esc` to exit) |
+| `Q` | Toggle `Fast Zero-Copy` ↔ `Cinema HQ` |
+| `R` | Toggle `display-resample` ↔ `audio` sync |
+| `E` | Toggle `WASAPI Exclusive` bit-perfect audio |
 | `[` / `]` / `Backspace` | Decrease / Increase / Reset Speed |
 | `,` / `.` | Previous / Next Frame |
 | `A` / `V` | Cycle Audio / Subtitle Track |
-| `S` | Save Screenshot (`Pictures\VeloMPV`) |
-| `O` / `Ctrl+O` | Open Local File |
+| `S` | Save Screenshot (`Pictures\Saker`) |
+| `O` / `Ctrl+V` | Open Local File / Play Clipboard URL |
 
 ---
 
-## Roadmap (Extreme Performance Track)
+## Build & Static Analysis
 
-- [x] Pure Rust + GPUI 0.2.2 + dynamic `libmpv` FFI core
-- [x] Borderless dark GPU chrome, floating OSC, 60/120fps playback & VRAM eviction
-- [ ] **Native `MPV_RENDER_API_TYPE_D3D11` Zero-Copy Texture Sharing** (direct GPU-to-GPU 4K 120fps HDR without CPU copy)
-- [ ] **Cross-platform macOS (Metal) & Linux (Vulkan/Wayland) builds**
-- [ ] **Instant Seekbar Thumbnails, Auto-Resume & Folder Playlists**
-- [ ] **Built-in Anime4K / FSRCNNX GLSL Shader Presets**
+```powershell
+# 1. Fetch libmpv-2.dll
+.\scripts\fetch-libmpv.ps1
+
+# 2. Run MISRA-equivalent Rust static analysis gate (zero warnings allowed)
+cargo clippy --all-targets -- -D warnings
+
+# 3. Build ultra-slim Release binary (target\release\saker.exe)
+cargo build --release
+```
 
 ## License
 
-GPL-3.0
+GPL-3.0 · Powered by [`libmpv`](https://mpv.io/)

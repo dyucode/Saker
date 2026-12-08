@@ -1,8 +1,8 @@
 [package]
-name = "velo-mpv"
+name = "saker"
 version = "0.2.0"
 edition = "2024"
-description = "Ultra-fast, zero-copy GPU-accelerated native video player built with Rust, Zed GPUI, and libmpv (vo=gpu-next)"
+description = "Saker — Zero-wakeup, zero-copy 4K HDR native cinema player built with Rust, Zed GPUI, and libmpv (vo=gpu-next)"
 license = "GPL-3.0"
 
 [dependencies]
@@ -12,12 +12,18 @@ libloading = "0.8"
 rfd = "0.15"
 raw-window-handle = "0.6"
 async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
@@ -27,6 +33,37 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0"
+
+# =============================================================================
+# Saker Rust Coding Guidelines (MISRA-equivalent static enforcement via rustc/clippy)
+# =============================================================================
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+panic = "deny"
+# Pragmatic exemptions for Win32/FFI geometry, hex colors & UI readability
+unreadable_literal = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+similar_names = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
 [profile.release]
 opt-level = 3

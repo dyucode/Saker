@@ -1,4 +1,9 @@
-use crate::mpv_ffi::*;
+use crate::mpv_ffi::{
+    MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN,
+    MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING, MpvEventProperty,
+    MpvLib,
+};
+use crate::storage::SakerConfig;
 use crate::video_host::{MmcssGuard, ProcessMetricsSampler, WakeSignal, set_display_keep_awake};
 use async_channel::Sender;
 use parking_lot::Mutex;
@@ -7,6 +12,25 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
+
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "ts", "m2ts", "mpg", "mpeg", "3gp",
+];
+
+#[derive(Clone, Debug)]
+pub struct MediaTrack {
+    pub id: i64,
+    pub kind: String, // "audio" or "sub"
+    pub label: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChapterItem {
+    pub index: usize,
+    pub title: String,
+    pub time_secs: f64,
+}
 
 /// Lock-free hot playback state updated directly from the `libmpv` event thread with ZERO Mutex
 /// contention and ZERO heap allocations per frame.
@@ -26,7 +50,7 @@ pub struct HotPlaybackState {
 }
 
 impl HotPlaybackState {
-    fn new() -> Self {
+    fn new(cfg: &SakerConfig) -> Self {
         Self {
             has_media: AtomicBool::new(false),
             is_paused: AtomicBool::new(true),
@@ -37,25 +61,29 @@ impl HotPlaybackState {
             speed_bits: AtomicU64::new(1.0f64.to_bits()),
             video_width: AtomicU32::new(0),
             video_height: AtomicU32::new(0),
-            hq_mode: AtomicBool::new(false),
-            audio_exclusive: AtomicBool::new(false),
-            display_resample: AtomicBool::new(true),
+            hq_mode: AtomicBool::new(cfg.hq_mode),
+            audio_exclusive: AtomicBool::new(cfg.audio_exclusive),
+            display_resample: AtomicBool::new(cfg.display_resample),
         }
     }
 
     #[inline]
+    #[must_use]
     pub fn position(&self) -> f64 {
         f64::from_bits(self.position_bits.load(Ordering::Relaxed))
     }
     #[inline]
+    #[must_use]
     pub fn duration(&self) -> f64 {
         f64::from_bits(self.duration_bits.load(Ordering::Relaxed))
     }
     #[inline]
+    #[must_use]
     pub fn volume(&self) -> f64 {
         f64::from_bits(self.volume_bits.load(Ordering::Relaxed))
     }
     #[inline]
+    #[must_use]
     pub fn speed(&self) -> f64 {
         f64::from_bits(self.speed_bits.load(Ordering::Relaxed))
     }
@@ -142,12 +170,14 @@ impl Default for PlaybackSnapshot {
 }
 
 impl PlaybackSnapshot {
+    #[must_use]
     pub fn is_hdr(&self) -> bool {
         let g = self.color_gamma.to_ascii_lowercase();
         let p = self.color_primaries.to_ascii_lowercase();
         g.contains("pq") || g.contains("hlg") || p.contains("2020")
     }
 
+    #[must_use]
     pub fn is_zero_copy(&self) -> bool {
         let h = self.hwdec_current.to_ascii_lowercase();
         !h.is_empty() && !h.contains("copy") && h != "no"
@@ -155,12 +185,11 @@ impl PlaybackSnapshot {
 }
 
 struct SendPtr(*mut c_void);
+// SAFETY: `mpv_handle` is documented thread-safe for concurrent property/command calls.
 unsafe impl Send for SendPtr {}
+// SAFETY: Same as `Send`.
 unsafe impl Sync for SendPtr {}
 
-/// Extreme-performance zero-copy `libmpv` engine:
-/// `vo=gpu-next` + `hwdec=d3d11va` + `d3d11-flip` (MPO) + persistent `libplacebo` shader cache
-/// + native `WASAPI` audio + Windows MMCSS `"Playback"` scheduling + lock-free atomic hot state.
 pub struct MpvEngine {
     lib: Arc<MpvLib>,
     handle: SendPtr,
@@ -172,22 +201,20 @@ pub struct MpvEngine {
 }
 
 impl MpvEngine {
-    pub fn new(wid: i64, wake_tx: Sender<WakeSignal>) -> Result<Self, String> {
+    pub fn new(wid: i64, wake_tx: Sender<WakeSignal>, cfg: &SakerConfig) -> Result<Self, String> {
         let lib = Arc::new(MpvLib::load()?);
 
+        // SAFETY: `mpv_create` has no preconditions once `libmpv-2.dll` is loaded.
         let handle = unsafe { (lib.mpv_create)() };
         if handle.is_null() {
             return Err("mpv_create() returned null".into());
         }
 
-        // Persistent libplacebo shader cache eliminates 150-300ms shader compilation on cold starts
-        let shader_cache_dir = std::env::var("LOCALAPPDATA")
-            .map(|d| format!("{d}\\VeloMPV\\shader-cache"))
-            .unwrap_or_default();
-        if !shader_cache_dir.is_empty() {
-            let _ = std::fs::create_dir_all(&shader_cache_dir);
-        }
+        let shader_cache_dir = crate::storage::data_dir().join("shader-cache");
+        let _ = std::fs::create_dir_all(&shader_cache_dir);
+        let shader_cache_str = shader_cache_dir.to_string_lossy().into_owned();
 
+        // SAFETY: `handle` is newly created and non-null; all options are configured prior to `mpv_initialize`.
         unsafe {
             lib.set_option_i64(handle, "wid", wid);
 
@@ -199,17 +226,22 @@ impl MpvEngine {
             lib.set_option(handle, "hwdec-extra-frames", "4");
             lib.set_option(handle, "d3d11-output-csp", "auto");
             lib.set_option(handle, "target-colorspace-hint", "yes");
+            lib.set_option(handle, "gpu-shader-cache", "yes");
+            lib.set_option(handle, "gpu-shader-cache-dir", &shader_cache_str);
 
-            if !shader_cache_dir.is_empty() {
-                lib.set_option(handle, "gpu-shader-cache", "yes");
-                lib.set_option(handle, "gpu-shader-cache-dir", &shader_cache_dir);
-            }
-
-            // Lean default scaling (runtime toggleable to Cinema HQ via 'Q')
+            // Scaling & Deband according to user preference
             lib.set_option(handle, "profile", "fast");
-            lib.set_option(handle, "scale", "spline36");
+            lib.set_option(
+                handle,
+                "scale",
+                if cfg.hq_mode {
+                    "ewa_lanczossharp"
+                } else {
+                    "spline36"
+                },
+            );
             lib.set_option(handle, "dscale", "mitchell");
-            lib.set_option(handle, "deband", "no");
+            lib.set_option(handle, "deband", if cfg.hq_mode { "yes" } else { "no" });
 
             // Aggressive RAM & thread-count pruning
             lib.set_option(handle, "vd-lavc-threads", "4");
@@ -218,13 +250,21 @@ impl MpvEngine {
             lib.set_option(handle, "demuxer-max-back-bytes", "16MiB");
             lib.set_option(handle, "demuxer-readahead-secs", "8");
 
-            // High-refresh-rate frame pacing: locks 23.976fps cadence cleanly to display VSync
-            // without soap-opera motion interpolation (toggleable at runtime via 'R')
-            lib.set_option(handle, "video-sync", "display-resample");
+            // High-refresh-rate frame pacing & native WASAPI audio
+            lib.set_option(
+                handle,
+                "video-sync",
+                if cfg.display_resample {
+                    "display-resample"
+                } else {
+                    "audio"
+                },
+            );
             lib.set_option(handle, "interpolation", "no");
-
-            // Native low-latency Windows WASAPI audio
             lib.set_option(handle, "ao", "wasapi");
+            if cfg.audio_exclusive {
+                lib.set_option(handle, "audio-exclusive", "yes");
+            }
 
             // Strip built-in Lua/OSC/stats/ytdl overhead for <100ms cold startup
             lib.set_option(handle, "load-scripts", "no");
@@ -272,7 +312,7 @@ impl MpvEngine {
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let hot = Arc::new(HotPlaybackState::new());
+        let hot = Arc::new(HotPlaybackState::new(cfg));
         let cold = Arc::new(Mutex::new(ColdMediaMetadata {
             current_vo: "gpu-next".into(),
             ..Default::default()
@@ -285,18 +325,19 @@ impl MpvEngine {
         let ev_cold = cold.clone();
         let ev_wake_tx = wake_tx;
         let event_thread = thread::Builder::new()
-            .name("velo-mpv-events".into())
+            .name("saker-mpv-events".into())
             .spawn(move || {
-                // Register with Windows MMCSS "Playback" for real-time low-jitter scheduling
                 let _mmcss = MmcssGuard::register_playback();
                 let ev_handle = ev_handle;
                 let raw_handle = ev_handle.0;
 
                 while !ev_shutdown.load(Ordering::Relaxed) {
+                    // SAFETY: `raw_handle` stays valid until this thread exits and is joined in `Drop`.
                     let ev_ptr = unsafe { (ev_lib.mpv_wait_event)(raw_handle, 0.25) };
                     if ev_ptr.is_null() {
                         continue;
                     }
+                    // SAFETY: `ev_ptr` is valid until the next `mpv_wait_event` call on this thread.
                     let ev = unsafe { &*ev_ptr };
                     match ev.event_id {
                         MPV_EVENT_SHUTDOWN => break,
@@ -312,15 +353,17 @@ impl MpvEngine {
                             if ev.data.is_null() {
                                 continue;
                             }
-                            let prop = unsafe { &*(ev.data as *const MpvEventProperty) };
+                            // SAFETY: `MPV_EVENT_PROPERTY_CHANGE` delivers a valid `MpvEventProperty` pointer.
+                            let prop = unsafe { &*ev.data.cast::<MpvEventProperty>() };
                             if prop.name.is_null() || prop.data.is_null() {
                                 continue;
                             }
+                            // SAFETY: `prop.name` is a NUL-terminated static property name from `libmpv`.
                             let name = unsafe { CStr::from_ptr(prop.name).to_string_lossy() };
-                            // Hot numeric/bool properties: 100% LOCK-FREE atomic writes!
                             match (name.as_ref(), prop.format) {
                                 ("pause", MPV_FORMAT_FLAG) => {
-                                    let paused = unsafe { *(prop.data as *const c_int) } != 0;
+                                    // SAFETY: `MPV_FORMAT_FLAG` carries a valid `c_int` pointer.
+                                    let paused = unsafe { *prop.data.cast::<c_int>() } != 0;
                                     ev_hot.is_paused.store(paused, Ordering::Release);
                                     set_display_keep_awake(
                                         ev_hot.has_media.load(Ordering::Relaxed) && !paused,
@@ -328,60 +371,72 @@ impl MpvEngine {
                                     let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                                 }
                                 ("time-pos", MPV_FORMAT_DOUBLE) => {
-                                    let v = unsafe { *(prop.data as *const f64) };
+                                    // SAFETY: `MPV_FORMAT_DOUBLE` carries a valid `f64` pointer.
+                                    let v = unsafe { *prop.data.cast::<f64>() };
                                     ev_hot.position_bits.store(v.to_bits(), Ordering::Relaxed);
                                 }
                                 ("duration", MPV_FORMAT_DOUBLE) => {
-                                    let v = unsafe { *(prop.data as *const f64) };
+                                    // SAFETY: `MPV_FORMAT_DOUBLE` carries a valid `f64` pointer.
+                                    let v = unsafe { *prop.data.cast::<f64>() };
                                     ev_hot.duration_bits.store(v.to_bits(), Ordering::Relaxed);
                                 }
                                 ("volume", MPV_FORMAT_DOUBLE) => {
-                                    let v = unsafe { *(prop.data as *const f64) };
+                                    // SAFETY: `MPV_FORMAT_DOUBLE` carries a valid `f64` pointer.
+                                    let v = unsafe { *prop.data.cast::<f64>() };
                                     ev_hot.volume_bits.store(v.to_bits(), Ordering::Relaxed);
                                 }
                                 ("mute", MPV_FORMAT_FLAG) => {
-                                    let m = unsafe { *(prop.data as *const c_int) } != 0;
+                                    // SAFETY: `MPV_FORMAT_FLAG` carries a valid `c_int` pointer.
+                                    let m = unsafe { *prop.data.cast::<c_int>() } != 0;
                                     ev_hot.is_muted.store(m, Ordering::Relaxed);
                                 }
                                 ("speed", MPV_FORMAT_DOUBLE) => {
-                                    let v = unsafe { *(prop.data as *const f64) };
+                                    // SAFETY: `MPV_FORMAT_DOUBLE` carries a valid `f64` pointer.
+                                    let v = unsafe { *prop.data.cast::<f64>() };
                                     ev_hot.speed_bits.store(v.to_bits(), Ordering::Relaxed);
                                 }
                                 ("video-params/w", MPV_FORMAT_INT64) => {
-                                    let w = unsafe { *(prop.data as *const i64) }.max(0) as u32;
+                                    // SAFETY: `MPV_FORMAT_INT64` carries a valid `i64` pointer.
+                                    let w = unsafe { *prop.data.cast::<i64>() }.max(0) as u32;
                                     ev_hot.video_width.store(w, Ordering::Relaxed);
                                 }
                                 ("video-params/h", MPV_FORMAT_INT64) => {
-                                    let h = unsafe { *(prop.data as *const i64) }.max(0) as u32;
+                                    // SAFETY: `MPV_FORMAT_INT64` carries a valid `i64` pointer.
+                                    let h = unsafe { *prop.data.cast::<i64>() }.max(0) as u32;
                                     ev_hot.video_height.store(h, Ordering::Relaxed);
                                 }
-                                // Cold string metadata (changes only on file/track switch)
                                 ("media-title", MPV_FORMAT_STRING) => {
+                                    // SAFETY: `MPV_FORMAT_STRING` carries `*const *const c_char`.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
                                         ev_cold.lock().title = v;
                                     }
                                 }
                                 ("hwdec-current", MPV_FORMAT_STRING) => {
+                                    // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
                                         ev_cold.lock().hwdec_current = v;
                                     }
                                 }
                                 ("current-vo", MPV_FORMAT_STRING) => {
+                                    // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
                                         ev_cold.lock().current_vo = v;
                                     }
                                 }
                                 ("video-params/primaries", MPV_FORMAT_STRING) => {
+                                    // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
                                         ev_cold.lock().color_primaries = v;
                                     }
                                 }
                                 ("video-params/gamma", MPV_FORMAT_STRING) => {
+                                    // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
                                         ev_cold.lock().color_gamma = v;
                                     }
                                 }
                                 ("video-params/pixelformat", MPV_FORMAT_STRING) => {
+                                    // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
                                         ev_cold.lock().pixel_format = v;
                                     }
@@ -407,6 +462,7 @@ impl MpvEngine {
         })
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> PlaybackSnapshot {
         let c = self.cold.lock();
         PlaybackSnapshot {
@@ -433,19 +489,41 @@ impl MpvEngine {
         }
     }
 
+    #[must_use]
     pub fn refresh_detailed_stats(&self) -> PlaybackSnapshot {
         let (cpu, ram) = self.metrics.lock().sample();
         let h = self.handle.0;
-        let video_codec = unsafe { self.lib.get_prop_string(h, "video-codec") }.unwrap_or_default();
-        let audio_codec = unsafe { self.lib.get_prop_string(h, "audio-codec-name") }.unwrap_or_default();
-        let fps = unsafe { self.lib.get_prop_double(h, "estimated-vf-fps") }
-            .or_else(|| unsafe { self.lib.get_prop_double(h, "container-fps") })
-            .unwrap_or(0.0);
-        let display_fps = unsafe { self.lib.get_prop_double(h, "display-fps") }.unwrap_or(0.0);
-        let dropped = unsafe { self.lib.get_prop_i64(h, "frame-drop-count") }.unwrap_or(0);
-        let bitrate_bps = unsafe { self.lib.get_prop_double(h, "video-bitrate") }.unwrap_or(0.0);
-        let cache_ahead = unsafe { self.lib.get_prop_double(h, "demuxer-cache-duration") }.unwrap_or(0.0);
-        let av_sync = unsafe { self.lib.get_prop_double(h, "avsync") }.unwrap_or(0.0);
+        // SAFETY: `self.handle.0` is valid for the entire lifetime of `MpvEngine`.
+        let (
+            video_codec,
+            audio_codec,
+            fps,
+            display_fps,
+            dropped,
+            bitrate_bps,
+            cache_ahead,
+            av_sync,
+        ) = unsafe {
+            (
+                self.lib
+                    .get_prop_string(h, "video-codec")
+                    .unwrap_or_default(),
+                self.lib
+                    .get_prop_string(h, "audio-codec-name")
+                    .unwrap_or_default(),
+                self.lib
+                    .get_prop_double(h, "estimated-vf-fps")
+                    .or_else(|| self.lib.get_prop_double(h, "container-fps"))
+                    .unwrap_or(0.0),
+                self.lib.get_prop_double(h, "display-fps").unwrap_or(0.0),
+                self.lib.get_prop_i64(h, "frame-drop-count").unwrap_or(0),
+                self.lib.get_prop_double(h, "video-bitrate").unwrap_or(0.0),
+                self.lib
+                    .get_prop_double(h, "demuxer-cache-duration")
+                    .unwrap_or(0.0),
+                self.lib.get_prop_double(h, "avsync").unwrap_or(0.0),
+            )
+        };
 
         let mut s = self.snapshot();
         s.video_codec = video_codec;
@@ -461,7 +539,106 @@ impl MpvEngine {
         s
     }
 
-    pub fn load_file(&self, path: &str) {
+    #[must_use]
+    pub fn query_tracks(&self) -> Vec<MediaTrack> {
+        let h = self.handle.0;
+        // SAFETY: `self.handle.0` is valid for the lifetime of `MpvEngine`.
+        let count = unsafe { self.lib.get_prop_i64(h, "track-list/count") }.unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count.clamp(0, 64) {
+            // SAFETY: Valid `mpv_handle` property reads.
+            let kind = unsafe { self.lib.get_prop_string(h, &format!("track-list/{i}/type")) }
+                .unwrap_or_default();
+            if kind != "audio" && kind != "sub" {
+                continue;
+            }
+            // SAFETY: Valid `mpv_handle` property reads.
+            let (id, title, lang, codec, selected) = unsafe {
+                (
+                    self.lib
+                        .get_prop_i64(h, &format!("track-list/{i}/id"))
+                        .unwrap_or(0),
+                    self.lib
+                        .get_prop_string(h, &format!("track-list/{i}/title"))
+                        .unwrap_or_default(),
+                    self.lib
+                        .get_prop_string(h, &format!("track-list/{i}/lang"))
+                        .unwrap_or_default(),
+                    self.lib
+                        .get_prop_string(h, &format!("track-list/{i}/codec"))
+                        .unwrap_or_default(),
+                    self.lib
+                        .get_prop_string(h, &format!("track-list/{i}/selected"))
+                        .is_some_and(|v| v == "yes"),
+                )
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if !title.is_empty() {
+                parts.push(title);
+            }
+            if !lang.is_empty() {
+                parts.push(lang.to_uppercase());
+            }
+            if !codec.is_empty() {
+                parts.push(codec.to_uppercase());
+            }
+            let label = if parts.is_empty() {
+                format!("Track #{id}")
+            } else {
+                parts.join(" · ")
+            };
+            out.push(MediaTrack {
+                id,
+                kind,
+                label,
+                selected,
+            });
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn query_chapters(&self) -> Vec<ChapterItem> {
+        let h = self.handle.0;
+        // SAFETY: Valid `mpv_handle`.
+        let count = unsafe { self.lib.get_prop_i64(h, "chapter-list/count") }.unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count.clamp(0, 128) {
+            // SAFETY: Valid `mpv_handle`.
+            let title = unsafe {
+                self.lib
+                    .get_prop_string(h, &format!("chapter-list/{i}/title"))
+            }
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("Chapter {}", i + 1));
+            // SAFETY: Valid `mpv_handle`.
+            let time_secs = unsafe {
+                self.lib
+                    .get_prop_double(h, &format!("chapter-list/{i}/time"))
+            }
+            .unwrap_or(0.0);
+            out.push(ChapterItem {
+                index: i as usize,
+                title,
+                time_secs,
+            });
+        }
+        out
+    }
+
+    pub fn select_audio_track(&self, id: i64) {
+        let val = if id <= 0 { "no".into() } else { id.to_string() };
+        // SAFETY: Valid `mpv_handle`.
+        unsafe { self.lib.set_prop_string(self.handle.0, "aid", &val) };
+    }
+
+    pub fn select_sub_track(&self, id: i64) {
+        let val = if id <= 0 { "no".into() } else { id.to_string() };
+        // SAFETY: Valid `mpv_handle`.
+        unsafe { self.lib.set_prop_string(self.handle.0, "sid", &val) };
+    }
+
+    pub fn load_file(&self, path: &str, start_secs: Option<f64>) {
         self.hot.has_media.store(true, Ordering::Release);
         self.hot.is_paused.store(false, Ordering::Release);
         {
@@ -469,14 +646,21 @@ impl MpvEngine {
             c.file_path = path.to_string();
             c.title = Path::new(path)
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string());
+                .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
         }
         let is_http = path.starts_with("http://") || path.starts_with("https://");
+        // SAFETY: Valid `mpv_handle`.
         unsafe {
             self.lib
                 .set_prop_string(self.handle.0, "ytdl", if is_http { "yes" } else { "no" });
-            self.lib.command(self.handle.0, &["loadfile", path, "replace"]);
+            if let Some(pos) = start_secs.filter(|&p| p >= 5.0) {
+                let opt = format!("start=+{pos:.1}");
+                self.lib
+                    .command(self.handle.0, &["loadfile", path, "replace", "0", &opt]);
+            } else {
+                self.lib
+                    .command(self.handle.0, &["loadfile", path, "replace"]);
+            }
             self.lib.set_prop_flag(self.handle.0, "pause", false);
         }
         set_display_keep_awake(true);
@@ -485,14 +669,18 @@ impl MpvEngine {
     pub fn toggle_hq_mode(&self) -> bool {
         let next = !self.hot.hq_mode.load(Ordering::Relaxed);
         self.hot.hq_mode.store(next, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`.
         unsafe {
             if next {
-                self.lib.set_prop_string(self.handle.0, "scale", "ewa_lanczossharp");
-                self.lib.set_prop_string(self.handle.0, "dscale", "mitchell");
+                self.lib
+                    .set_prop_string(self.handle.0, "scale", "ewa_lanczossharp");
+                self.lib
+                    .set_prop_string(self.handle.0, "dscale", "mitchell");
                 self.lib.set_prop_string(self.handle.0, "deband", "yes");
             } else {
                 self.lib.set_prop_string(self.handle.0, "scale", "spline36");
-                self.lib.set_prop_string(self.handle.0, "dscale", "mitchell");
+                self.lib
+                    .set_prop_string(self.handle.0, "dscale", "mitchell");
                 self.lib.set_prop_string(self.handle.0, "deband", "no");
             }
         }
@@ -502,9 +690,13 @@ impl MpvEngine {
     pub fn toggle_audio_exclusive(&self) -> bool {
         let next = !self.hot.audio_exclusive.load(Ordering::Relaxed);
         self.hot.audio_exclusive.store(next, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`.
         unsafe {
-            self.lib
-                .set_prop_string(self.handle.0, "audio-exclusive", if next { "yes" } else { "no" });
+            self.lib.set_prop_string(
+                self.handle.0,
+                "audio-exclusive",
+                if next { "yes" } else { "no" },
+            );
             self.lib.command(self.handle.0, &["ao-reload"]);
         }
         next
@@ -513,6 +705,7 @@ impl MpvEngine {
     pub fn toggle_display_resample(&self) -> bool {
         let next = !self.hot.display_resample.load(Ordering::Relaxed);
         self.hot.display_resample.store(next, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`.
         unsafe {
             self.lib.set_prop_string(
                 self.handle.0,
@@ -524,40 +717,40 @@ impl MpvEngine {
     }
 
     pub fn add_subtitle(&self, path: &str) {
+        // SAFETY: Valid `mpv_handle`.
         unsafe {
-            self.lib.command(self.handle.0, &["sub-add", path, "select"]);
+            self.lib
+                .command(self.handle.0, &["sub-add", path, "select"]);
         }
     }
 
     pub fn toggle_pause(&self) {
         let paused = self.hot.is_paused.load(Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.set_prop_flag(self.handle.0, "pause", !paused) };
     }
 
     pub fn seek_relative(&self, seconds: f64) {
         let val = format!("{seconds:.2}");
+        // SAFETY: Valid `mpv_handle`.
         unsafe {
-            self.lib.command(self.handle.0, &["seek", &val, "relative", "keyframes"]);
+            self.lib
+                .command(self.handle.0, &["seek", &val, "relative", "keyframes"]);
         }
     }
 
-    /// Ultra-fast (<20ms) keyframe seek for instant 4K REMUX scrubbing.
     pub fn seek_fast(&self, seconds: f64) {
         let val = format!("{:.3}", seconds.max(0.0));
+        // SAFETY: Valid `mpv_handle`.
         unsafe {
-            self.lib.command(self.handle.0, &["seek", &val, "absolute", "keyframes"]);
-        }
-    }
-
-    pub fn seek_absolute(&self, seconds: f64) {
-        let val = format!("{:.3}", seconds.max(0.0));
-        unsafe {
-            self.lib.command(self.handle.0, &["seek", &val, "absolute", "exact"]);
+            self.lib
+                .command(self.handle.0, &["seek", &val, "absolute", "keyframes"]);
         }
     }
 
     pub fn set_volume(&self, volume: f64) {
         let clamped = volume.clamp(0.0, 150.0);
+        // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.set_prop_double(self.handle.0, "volume", clamped) };
     }
 
@@ -567,47 +760,60 @@ impl MpvEngine {
 
     pub fn toggle_mute(&self) {
         let muted = self.hot.is_muted.load(Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.set_prop_flag(self.handle.0, "mute", !muted) };
     }
 
     pub fn set_speed(&self, speed: f64) {
         let clamped = speed.clamp(0.25, 4.0);
+        // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.set_prop_double(self.handle.0, "speed", clamped) };
     }
 
     pub fn cycle_audio(&self) -> String {
+        // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.command(self.handle.0, &["cycle", "audio"]) };
+        // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.get_prop_string(self.handle.0, "aid") }
-            .map(|id| format!("Audio Track #{id}"))
-            .unwrap_or_else(|| "Audio Cycled".into())
+            .map_or_else(|| "Audio Cycled".into(), |id| format!("Audio Track #{id}"))
     }
 
     pub fn cycle_subtitle(&self) -> String {
+        // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.command(self.handle.0, &["cycle", "sub"]) };
-        unsafe { self.lib.get_prop_string(self.handle.0, "sid") }
-            .map(|id| {
+        // SAFETY: Valid `mpv_handle`.
+        unsafe { self.lib.get_prop_string(self.handle.0, "sid") }.map_or_else(
+            || "Subtitle Cycled".into(),
+            |id| {
                 if id == "no" {
                     "Subtitles Off".into()
                 } else {
                     format!("Subtitle #{id}")
                 }
-            })
-            .unwrap_or_else(|| "Subtitle Cycled".into())
+            },
+        )
     }
 
     pub fn step_frame(&self, forward: bool) {
-        let cmd = if forward { "frame-step" } else { "frame-back-step" };
+        let cmd = if forward {
+            "frame-step"
+        } else {
+            "frame-back-step"
+        };
+        // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.command(self.handle.0, &[cmd]) };
     }
 
     pub fn screenshot(&self) -> String {
         let dir = std::env::var("USERPROFILE")
-            .map(|u| format!("{u}\\Pictures\\VeloMPV"))
-            .unwrap_or_else(|_| ".".into());
+            .map_or_else(|_| ".".into(), |u| format!("{u}\\Pictures\\Saker"));
         let _ = std::fs::create_dir_all(&dir);
+        // SAFETY: Valid `mpv_handle`.
         unsafe {
-            self.lib.set_prop_string(self.handle.0, "screenshot-directory", &dir);
-            self.lib.command(self.handle.0, &["screenshot", "subtitles"]);
+            self.lib
+                .set_prop_string(self.handle.0, "screenshot-directory", &dir);
+            self.lib
+                .command(self.handle.0, &["screenshot", "subtitles"]);
         }
         format!("Screenshot saved to {dir}")
     }
@@ -616,19 +822,54 @@ impl MpvEngine {
 impl Drop for MpvEngine {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        // SAFETY: Wake and join the event thread before destroying `mpv_handle`.
         unsafe { (self.lib.mpv_wakeup)(self.handle.0) };
         if let Some(t) = self.event_thread.take() {
             let _ = t.join();
         }
+        // SAFETY: No other thread accesses `self.handle.0` after `event_thread.join()`.
         unsafe { (self.lib.mpv_terminate_destroy)(self.handle.0) };
         set_display_keep_awake(false);
     }
 }
 
+/// Scans sibling video files in the same folder for seamless next/prev episode playback.
+#[must_use]
+pub fn scan_sibling_videos(current_path: &str) -> Vec<String> {
+    let p = Path::new(current_path);
+    let Some(dir) = p.parent() else {
+        return vec![current_path.to_string()];
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![current_path.to_string()];
+    };
+    let mut list: Vec<String> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| VIDEO_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    list.sort_by_key(|a| a.to_ascii_lowercase());
+    if list.is_empty() {
+        list.push(current_path.to_string());
+    }
+    list
+}
+
+/// # Safety
+/// `data` must be a non-null pointer to a valid `*const c_char` delivered by `MPV_FORMAT_STRING`.
 unsafe fn read_cstr_prop(data: *mut c_void) -> Option<String> {
-    let str_ptr = unsafe { *(data as *const *const c_char) };
+    // SAFETY: Caller guarantees `data` points to a readable `*const c_char`.
+    let str_ptr = unsafe { *data.cast::<*const c_char>() };
     if str_ptr.is_null() {
         return None;
     }
+    // SAFETY: Non-null NUL-terminated C string from `libmpv`.
     Some(unsafe { CStr::from_ptr(str_ptr).to_string_lossy().into_owned() })
 }
