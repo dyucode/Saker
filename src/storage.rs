@@ -99,8 +99,24 @@ impl WatchHistoryEntry {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&self.title);
-        if !base.contains(' ') && base.matches('.').count() >= 2 {
-            base.replace('.', " ")
+        if base.matches('.').count() >= 2 {
+            // Replace dot-separators between words while preserving decimals like "7.1" / "5.1"
+            let chars: Vec<char> = base.chars().collect();
+            let mut out = String::with_capacity(base.len());
+            for (i, &c) in chars.iter().enumerate() {
+                if c == '.' {
+                    let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+                    let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+                    if prev_digit && next_digit {
+                        out.push('.');
+                    } else {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out.split_whitespace().collect::<Vec<_>>().join(" ")
         } else {
             base.to_string()
         }

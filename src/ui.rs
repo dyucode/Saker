@@ -1,3 +1,4 @@
+use crate::icons::{self, icon};
 use crate::player::{ChapterItem, MediaTrack, MpvEngine, PlaybackSnapshot, scan_sibling_videos};
 use crate::storage::{
     AccentTheme, SakerConfig, WatchHistoryEntry, load_config, load_history, lookup_resume_position,
@@ -7,10 +8,11 @@ use crate::video_host::{NativeVideoHost, WakeSignal};
 use async_channel::{Receiver, Sender};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat, ImageSource,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ScrollWheelEvent, SharedString, Styled, Window,
-    WindowControlArea, div, img, linear_color_stop, linear_gradient, px, rgb, rgba,
+    App, Background, BoxShadow, Context, ExternalPaths, FocusHandle, Focusable, Hsla, Image,
+    ImageFormat, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, hsla, img,
+    linear_color_stop, linear_gradient, point, px, rgb, rgba,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::VecDeque;
@@ -22,22 +24,27 @@ use std::time::{Duration, Instant};
 const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "lrc"];
 const GRAPH_SAMPLES: usize = 36;
 
+// Native Windows 11 Optical Typography Stack
+const FONT_UI: &str = "Segoe UI Variable Text";
+const FONT_DISPLAY: &str = "Segoe UI Variable Display";
+const FONT_MONO: &str = "Cascadia Mono";
+
+// Centered Floating OSC Geometry (shared between layout and pixel-exact seekbar hit-testing)
+const OSC_MAX_WIDTH: f32 = 880.0;
+const OSC_OUTER_PX: f32 = 32.0;
+const OSC_INNER_PX: f32 = 20.0;
+const PIP_OUTER_PX: f32 = 12.0;
+const PIP_INNER_PX: f32 = 14.0;
+
 // Saker Darkroom Optical Design Tokens (synced with assets/brand/BRAND_DESIGN_SYSTEM.md)
 const CANVAS_VOID: u32 = 0x080A0F;
-const GLASS_BG: u32 = 0x0E121BE6;
-const DRAWER_BG: u32 = 0x0E121BF0;
-const SURFACE_SLATE: u32 = 0x141822;
-const SURFACE_CARD: u32 = 0x191F2C;
-const STATS_BG: u32 = 0x0B0F17CC;
-const GLASS_BORDER: u32 = 0xFFFFFF22;
-const GLASS_BORDER_STRONG: u32 = 0xFFFFFF36;
+const SURFACE_SLATE: u32 = 0x131823;
+const SURFACE_CARD: u32 = 0x1A2130;
+const GLASS_BORDER: u32 = 0xFFFFFF20;
+const GLASS_BORDER_STRONG: u32 = 0xFFFFFF30;
 const TEXT_PRIMARY: u32 = 0xF8FAFC;
 const TEXT_SECONDARY: u32 = 0xCBD5E1;
 const TEXT_MUTED: u32 = 0x8B949E;
-
-const CHAPTER_BADGE_COLORS: &[u32] = &[
-    0x0EA5E9, 0xF97316, 0x10B981, 0xA855F7, 0xEC4899, 0xEAB308, 0x6366F1, 0x14B8A6,
-];
 
 const MARK_AMBER_BYTES: &[u8] = include_bytes!("../assets/brand/saker-mark-amber.png");
 const MARK_MONO_32_BYTES: &[u8] = include_bytes!("../assets/brand/saker-mark-mono-32.png");
@@ -54,6 +61,14 @@ enum ActivePopover {
 enum DrawerTab {
     Chapters,
     Queue,
+}
+
+#[derive(Clone)]
+struct OsdMessage {
+    icon_path: &'static str,
+    text: String,
+    bar_ratio: Option<f32>,
+    shown_at: Instant,
 }
 
 pub struct PlayerView {
@@ -80,7 +95,7 @@ pub struct PlayerView {
     drawer_tab: DrawerTab,
     active_popover: ActivePopover,
     last_activity: Instant,
-    osd_text: Option<(String, Instant)>,
+    osd: Option<OsdMessage>,
     last_click: Option<Instant>,
 
     // Smooth seekbar & volume dragging state
@@ -188,7 +203,7 @@ impl PlayerView {
             drawer_tab: DrawerTab::Chapters,
             active_popover: ActivePopover::None,
             last_activity: Instant::now(),
-            osd_text: None,
+            osd: None,
             last_click: None,
             is_dragging_seek: false,
             seek_hover_ratio: None,
@@ -237,7 +252,7 @@ impl PlayerView {
                             && !view.show_stats
                             && !view.drawer_open
                             && view.active_popover == ActivePopover::None
-                            && view.osd_text.is_none()
+                            && view.osd.is_none()
                     })
                     .unwrap_or(false);
 
@@ -262,7 +277,7 @@ impl PlayerView {
                         || view.show_stats
                         || view.drawer_open
                         || view.active_popover != ActivePopover::None
-                        || view.osd_text.is_some()
+                        || view.osd.is_some()
                         || !view.snapshot.has_media
                         || view.snapshot.is_paused;
 
@@ -345,10 +360,10 @@ impl PlayerView {
                         changed = true;
                     }
 
-                    if let Some((_, ts)) = &view.osd_text
-                        && ts.elapsed() > Duration::from_millis(1400)
+                    if let Some(ref osd) = view.osd
+                        && osd.shown_at.elapsed() > Duration::from_millis(1400)
                     {
-                        view.osd_text = None;
+                        view.osd = None;
                         changed = true;
                     }
 
@@ -465,7 +480,7 @@ impl PlayerView {
         self.active_popover = ActivePopover::None;
         self.snapshot = eng.snapshot();
         if let Some(pos) = resume {
-            self.show_osd(format!("已续播 {}", format_time(pos)), cx);
+            self.show_osd(icons::CLOCK, format!("已续播 {}", format_time(pos)), cx);
         }
         self.wake_chrome(cx);
         if let Some(host) = self.video_host.as_ref() {
@@ -480,7 +495,7 @@ impl PlayerView {
             let name = Path::new(&target)
                 .file_name()
                 .map_or_else(|| target.clone(), |n| n.to_string_lossy().into_owned());
-            self.show_osd(format!("正在播放：{name}"), cx);
+            self.show_osd(icons::PLAY, format!("正在播放：{name}"), cx);
         }
     }
 
@@ -494,8 +509,35 @@ impl PlayerView {
         }
     }
 
-    fn show_osd(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        self.osd_text = Some((msg.into(), Instant::now()));
+    fn show_osd(
+        &mut self,
+        icon_path: &'static str,
+        msg: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.osd = Some(OsdMessage {
+            icon_path,
+            text: msg.into(),
+            bar_ratio: None,
+            shown_at: Instant::now(),
+        });
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+        cx.notify();
+    }
+
+    fn show_osd_bar(
+        &mut self,
+        icon_path: &'static str,
+        msg: impl Into<String>,
+        ratio: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.osd = Some(OsdMessage {
+            icon_path,
+            text: msg.into(),
+            bar_ratio: Some(ratio.clamp(0.0, 1.0)),
+            shown_at: Instant::now(),
+        });
         let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
         cx.notify();
     }
@@ -544,6 +586,11 @@ impl PlayerView {
             host.set_pip_mode(self.is_pip);
         }
         self.show_osd(
+            if self.is_pip {
+                icons::PIP_ENTER
+            } else {
+                icons::PIP_EXIT
+            },
             if self.is_pip {
                 "画中画置顶模式"
             } else {
@@ -609,7 +656,7 @@ impl PlayerView {
                             view.playlist.push(s);
                         }
                     }
-                    view.show_osd(format!("已添加 {count} 个文件到播放队列"), cx);
+                    view.show_osd(icons::PLUS, format!("已添加 {count} 个文件到队列"), cx);
                 });
             }
         })
@@ -627,11 +674,15 @@ impl PlayerView {
                 || url.starts_with("\\\\")
             {
                 self.open_media_path(url, true, cx);
-                self.show_osd("正在直连播放剪贴板链接…", cx);
+                self.show_osd(icons::LINK, "正在直连播放剪贴板链接…", cx);
                 return;
             }
         }
-        self.show_osd("请先复制 http(s):// 或 \\\\NAS 视频路径，再按 Ctrl+V", cx);
+        self.show_osd(
+            icons::LINK,
+            "请先复制 http(s):// 或 \\\\NAS 视频路径，再按 Ctrl+V",
+            cx,
+        );
     }
 
     fn handle_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
@@ -649,7 +700,7 @@ impl PlayerView {
                 let name = p
                     .file_name()
                     .map_or_else(|| s.clone(), |n| n.to_string_lossy().into_owned());
-                self.show_osd(format!("已加载外挂字幕：{name}"), cx);
+                self.show_osd(icons::SUBTITLES, format!("已加载外挂字幕：{name}"), cx);
             } else {
                 self.open_media_path(&s, true, cx);
                 break;
@@ -657,14 +708,37 @@ impl PlayerView {
         }
     }
 
-    fn seek_ratio_from_window_x(&self, win_w: f32, mouse_x: f32) -> f32 {
-        let inset = if self.is_pip {
-            12.0 + 16.0
+    fn osc_dock_width(&self, win_w: f32) -> f32 {
+        if self.is_pip {
+            (win_w - PIP_OUTER_PX * 2.0).max(160.0)
         } else {
-            36.0 + 18.0
+            (win_w - OSC_OUTER_PX * 2.0).clamp(320.0, OSC_MAX_WIDTH)
+        }
+    }
+
+    fn seek_ratio_from_window_x(&self, win_w: f32, mouse_x: f32) -> f32 {
+        let dock_w = self.osc_dock_width(win_w);
+        let dock_left = (win_w - dock_w) * 0.5;
+        let inner_px = if self.is_pip {
+            PIP_INNER_PX
+        } else {
+            OSC_INNER_PX
         };
-        let track_w = (win_w - inset * 2.0).max(1.0);
-        ((mouse_x - inset) / track_w).clamp(0.0, 1.0)
+        let track_left = dock_left + inner_px;
+        let track_w = (dock_w - inner_px * 2.0).max(1.0);
+        ((mouse_x - track_left) / track_w).clamp(0.0, 1.0)
+    }
+
+    fn chapter_title_at(&self, secs: f64) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for ch in &self.chapters {
+            if ch.time_secs <= secs + 0.5 {
+                found = Some(ch.title.as_str());
+            } else {
+                break;
+            }
+        }
+        found
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -692,12 +766,12 @@ impl PlayerView {
             "space" => {
                 if let Some(eng) = self.engine.as_ref() {
                     eng.toggle_pause();
-                    let label = if self.snapshot.is_paused {
-                        "播放"
+                    let (ic, label) = if self.snapshot.is_paused {
+                        (icons::PLAY, "播放")
                     } else {
-                        "暂停"
+                        (icons::PAUSE, "暂停")
                     };
-                    self.show_osd(label, cx);
+                    self.show_osd(ic, label, cx);
                     self.wake_chrome(cx);
                 }
             }
@@ -705,7 +779,7 @@ impl PlayerView {
                 if let Some(eng) = self.engine.as_ref() {
                     let delta = if shift { -30.0 } else { -5.0 };
                     eng.seek_relative(delta);
-                    self.show_osd(format!("{delta:+.0}s"), cx);
+                    self.show_osd(icons::REWIND_10, format!("{delta:+.0}s"), cx);
                     self.wake_chrome(cx);
                 }
             }
@@ -713,7 +787,7 @@ impl PlayerView {
                 if let Some(eng) = self.engine.as_ref() {
                     let delta = if shift { 30.0 } else { 5.0 };
                     eng.seek_relative(delta);
-                    self.show_osd(format!("{delta:+.0}s"), cx);
+                    self.show_osd(icons::FORWARD_30, format!("{delta:+.0}s"), cx);
                     self.wake_chrome(cx);
                 }
             }
@@ -721,25 +795,35 @@ impl PlayerView {
                 if let Some(eng) = self.engine.as_ref() {
                     eng.adjust_volume(5.0);
                     let v = (self.snapshot.volume + 5.0).clamp(0.0, 150.0);
-                    self.show_osd(format!("音量 {v:.0}%"), cx);
+                    self.show_osd_bar(
+                        volume_icon_for(false, v),
+                        format!("音量 {v:.0}%"),
+                        (v / 150.0) as f32,
+                        cx,
+                    );
                 }
             }
             "down" => {
                 if let Some(eng) = self.engine.as_ref() {
                     eng.adjust_volume(-5.0);
                     let v = (self.snapshot.volume - 5.0).clamp(0.0, 150.0);
-                    self.show_osd(format!("音量 {v:.0}%"), cx);
+                    self.show_osd_bar(
+                        volume_icon_for(false, v),
+                        format!("音量 {v:.0}%"),
+                        (v / 150.0) as f32,
+                        cx,
+                    );
                 }
             }
             "m" => {
                 if let Some(eng) = self.engine.as_ref() {
                     eng.toggle_mute();
-                    let label = if self.snapshot.is_muted {
-                        "取消静音"
+                    let (ic, label) = if self.snapshot.is_muted {
+                        (icons::VOL_HIGH, "取消静音")
                     } else {
-                        "已静音"
+                        (icons::VOL_MUTE, "已静音")
                     };
-                    self.show_osd(label, cx);
+                    self.show_osd(ic, label, cx);
                 }
             }
             "p" => self.toggle_pip(cx),
@@ -780,50 +864,50 @@ impl PlayerView {
                 if let Some(eng) = self.engine.as_ref() {
                     let next = (self.snapshot.speed - 0.25).clamp(0.25, 4.0);
                     eng.set_speed(next);
-                    self.show_osd(format!("倍速 {next:.2}x"), cx);
+                    self.show_osd(icons::GAUGE, format!("倍速 {next:.2}×"), cx);
                 }
             }
             "]" => {
                 if let Some(eng) = self.engine.as_ref() {
                     let next = (self.snapshot.speed + 0.25).clamp(0.25, 4.0);
                     eng.set_speed(next);
-                    self.show_osd(format!("倍速 {next:.2}x"), cx);
+                    self.show_osd(icons::GAUGE, format!("倍速 {next:.2}×"), cx);
                 }
             }
             "backspace" => {
                 if let Some(eng) = self.engine.as_ref() {
                     eng.set_speed(1.0);
-                    self.show_osd("倍速 1.00x", cx);
+                    self.show_osd(icons::GAUGE, "倍速 1.00×", cx);
                 }
             }
             "," => {
                 if let Some(eng) = self.engine.as_ref() {
                     eng.step_frame(false);
-                    self.show_osd("上一帧", cx);
+                    self.show_osd(icons::PREV, "上一帧", cx);
                 }
             }
             "." => {
                 if let Some(eng) = self.engine.as_ref() {
                     eng.step_frame(true);
-                    self.show_osd("下一帧", cx);
+                    self.show_osd(icons::NEXT, "下一帧", cx);
                 }
             }
             "a" => {
                 if let Some(eng) = self.engine.as_ref() {
                     let msg = eng.cycle_audio();
-                    self.show_osd(msg, cx);
+                    self.show_osd(icons::AUDIO_LINES, msg, cx);
                 }
             }
             "v" => {
                 if let Some(eng) = self.engine.as_ref() {
                     let msg = eng.cycle_subtitle();
-                    self.show_osd(msg, cx);
+                    self.show_osd(icons::SUBTITLES, msg, cx);
                 }
             }
             "s" => {
                 if let Some(eng) = self.engine.as_ref() {
                     let msg = eng.screenshot();
-                    self.show_osd(msg, cx);
+                    self.show_osd(icons::SPARKLES, msg, cx);
                 }
             }
             "q" => {
@@ -833,6 +917,7 @@ impl PlayerView {
                     save_config(&self.config);
                     self.snapshot.hq_mode = hq;
                     self.show_osd(
+                        icons::SPARKLES,
                         if hq {
                             "画质：影院 HQ (Lanczos + 去色带)"
                         } else {
@@ -849,6 +934,7 @@ impl PlayerView {
                     save_config(&self.config);
                     self.snapshot.audio_exclusive = ex;
                     self.show_osd(
+                        icons::AUDIO_LINES,
                         if ex {
                             "音频：WASAPI Exclusive 独占直通"
                         } else {
@@ -865,6 +951,7 @@ impl PlayerView {
                     save_config(&self.config);
                     self.snapshot.display_resample = dr;
                     self.show_osd(
+                        icons::GAUGE,
                         if dr {
                             "高刷锁帧：Display-Resample"
                         } else {
@@ -879,7 +966,7 @@ impl PlayerView {
     }
 
     // =========================================================================
-    // Welcome Screen — FluentMPV Welcome B Luxury Darkroom Layout (0-blocking)
+    // Welcome Screen — Flagship Darkroom Atmosphere (Zero Thumbnail Overhead)
     // =========================================================================
     fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = self.accent();
@@ -889,19 +976,26 @@ impl PlayerView {
         let recent_cards: Vec<WatchHistoryEntry> =
             self.history.iter().skip(1).take(3).cloned().collect();
 
+        // Accent-adaptive darkroom atmospheric wash (pure single-pass GPU gradient, 0% overhead)
+        let wash_start = match self.config.accent {
+            AccentTheme::CinemaAmber => 0x1D1812,
+            AccentTheme::KineticEmerald => 0x0F1C19,
+            AccentTheme::GlacierCyan => 0x0F1826,
+        };
+
         div()
             .size_full()
             .flex()
             .flex_col()
             .justify_between()
             .bg(linear_gradient(
-                145.0,
-                linear_color_stop(rgb(0x131926), 0.0),
-                linear_color_stop(rgb(CANVAS_VOID), 0.65),
+                148.0,
+                linear_color_stop(rgb(wash_start), 0.0),
+                linear_color_stop(rgb(CANVAS_VOID), 0.58),
             ))
-            .pt(px(58.0))
-            .pb(px(26.0))
-            .px(px(36.0))
+            .pt(px(62.0))
+            .pb(px(28.0))
+            .px(px(40.0))
             // Upper Hero Section
             .child(
                 div()
@@ -909,34 +1003,57 @@ impl PlayerView {
                     .flex()
                     .flex_col()
                     .justify_end()
-                    .pb(px(24.0))
-                    .gap(px(12.0))
+                    .pb(px(26.0))
+                    .gap(px(14.0))
+                    // Eyebrow Brand Badge
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(11.0))
                             .child(
                                 img(ImageSource::Image(self.mark_amber.clone()))
-                                    .w(px(34.0))
-                                    .h(px(34.0)),
+                                    .w(px(36.0))
+                                    .h(px(36.0)),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(accent))
-                                    .child(if hero_entry.is_some() {
-                                        "继续观看 · CONTINUE WATCHING"
-                                    } else {
-                                        "ZERO-WAKEUP NATIVE CINEMA · RUST · GPUI · LIBMPV"
-                                    }),
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgba(accent_tint(accent, 0x1A)))
+                                    .border_1()
+                                    .border_color(rgba(accent_tint(accent, 0x38)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(3.0))
+                                            .bg(rgb(accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(accent))
+                                            .child(if hero_entry.is_some() {
+                                                "CONTINUE WATCHING · 继续观看"
+                                            } else {
+                                                "ZERO-COPY CINEMA · RUST · GPUI · LIBMPV"
+                                            }),
+                                    ),
                             ),
                     )
+                    // Hero Display Title
                     .child(
                         div()
-                            .max_w(px(760.0))
-                            .text_size(px(36.0))
+                            .max_w(px(820.0))
+                            .font_family(FONT_DISPLAY)
+                            .text_size(px(38.0))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(TEXT_PRIMARY))
                             .truncate()
@@ -945,28 +1062,67 @@ impl PlayerView {
                                 WatchHistoryEntry::clean_display_title,
                             ))),
                     )
+                    // Metadata Strip
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(SharedString::from(hero_entry.as_ref().map_or_else(
-                                || {
-                                    "拖入任意 4K HDR / MKV / MP4 视频或外挂字幕即可零拷贝秒播 · 100% 无广告零遥测"
-                                        .to_string()
-                                },
-                                |entry| {
-                                    let ext = entry.ext_badge();
-                                    if entry.duration_secs > 1.0 && entry.position_secs >= 3.0 {
-                                        let rem = (entry.duration_secs - entry.position_secs).max(0.0);
-                                        format!("剩余 {}  ·  {}  ·  vo=gpu-next 零拷贝就绪", format_time(rem), ext)
-                                    } else if entry.duration_secs > 1.0 {
-                                        format!("总时长 {}  ·  {}", format_time(entry.duration_secs), ext)
-                                    } else {
-                                        format!("最近播放  ·  {ext}")
-                                    }
-                                },
-                            ))),
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .when_some(hero_entry.as_ref(), |row, entry| {
+                                let ext = entry.ext_badge();
+                                let time_meta = if entry.duration_secs > 1.0
+                                    && entry.position_secs >= 3.0
+                                {
+                                    let rem = (entry.duration_secs - entry.position_secs).max(0.0);
+                                    format!(
+                                        "剩余 {} / {}",
+                                        format_time(rem),
+                                        format_time(entry.duration_secs)
+                                    )
+                                } else if entry.duration_secs > 1.0 {
+                                    format!("总时长 {}", format_time(entry.duration_secs))
+                                } else {
+                                    "最近播放".into()
+                                };
+                                row.child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child(SharedString::from(time_meta)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgba(0xFFFFFF14))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFFFF1C))
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .child(SharedString::from(ext)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child("D3D11VA Zero-Copy · 就绪"),
+                                )
+                            })
+                            .when(hero_entry.is_none(), |row| {
+                                row.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .child("拖入任意 4K HDR / MKV / MP4 视频或外挂字幕即可零拷贝秒播 · 100% 原生纯净无广告"),
+                                )
+                            }),
                     )
+                    // Resume Progress Track
                     .when_some(
                         hero_entry
                             .as_ref()
@@ -975,10 +1131,10 @@ impl PlayerView {
                         |el, pct| {
                             el.child(
                                 div()
-                                    .w(px(300.0))
+                                    .w(px(320.0))
                                     .h(px(4.0))
                                     .rounded(px(2.0))
-                                    .bg(rgba(0xFFFFFF24))
+                                    .bg(rgba(0xFFFFFF20))
                                     .child(
                                         div()
                                             .h_full()
@@ -989,6 +1145,7 @@ impl PlayerView {
                             )
                         },
                     )
+                    // Hero Action Buttons
                     .child(
                         div()
                             .mt(px(4.0))
@@ -997,19 +1154,19 @@ impl PlayerView {
                             .gap(px(10.0))
                             .child({
                                 let hero_path = hero_entry.as_ref().map(|e| e.path.clone());
-                                let label = if hero_path.is_some() {
-                                    "▶  继续播放"
-                                } else {
-                                    "打开本地视频 (O)"
-                                };
+                                let is_resume = hero_path.is_some();
                                 div()
                                     .id("hero-primary-btn")
                                     .cursor_pointer()
                                     .px(px(22.0))
-                                    .py(px(10.0))
-                                    .rounded(px(10.0))
+                                    .h(px(40.0))
+                                    .rounded(px(11.0))
                                     .bg(rgb(accent))
-                                    .hover(|s| s.opacity(0.9))
+                                    .hover(|s| s.opacity(0.92))
+                                    .shadow(accent_glow(accent))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(accent_ink))
@@ -1023,7 +1180,20 @@ impl PlayerView {
                                             }
                                         }),
                                     )
-                                    .child(label)
+                                    .child(icon(
+                                        if is_resume {
+                                            icons::PLAY
+                                        } else {
+                                            icons::FOLDER
+                                        },
+                                        15.0,
+                                        rgb(accent_ink),
+                                    ))
+                                    .child(if is_resume {
+                                        "继续播放"
+                                    } else {
+                                        "打开本地视频"
+                                    })
                             })
                             .when_some(hero_entry.as_ref().map(|e| e.path.clone()), |el, p| {
                                 el.child(
@@ -1031,13 +1201,17 @@ impl PlayerView {
                                         .id("hero-restart-btn")
                                         .cursor_pointer()
                                         .px(px(16.0))
-                                        .py(px(10.0))
-                                        .rounded(px(10.0))
-                                        .bg(rgba(0xFFFFFF18))
-                                        .hover(|s| s.bg(rgba(0xFFFFFF26)))
+                                        .h(px(40.0))
+                                        .rounded(px(11.0))
+                                        .bg(rgba(0xFFFFFF12))
+                                        .hover(|s| s.bg(rgba(0xFFFFFF1F)))
                                         .border_1()
                                         .border_color(rgba(GLASS_BORDER))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
                                         .text_sm()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(rgb(TEXT_PRIMARY))
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -1045,20 +1219,25 @@ impl PlayerView {
                                                 this.open_media_path(&p, false, cx);
                                             }),
                                         )
-                                        .child("↺  从头播放"),
+                                        .child(icon(icons::RESTART, 14.0, rgb(TEXT_SECONDARY)))
+                                        .child("从头播放"),
                                 )
                                 .child(
                                     div()
                                         .id("hero-open-btn")
                                         .cursor_pointer()
                                         .px(px(16.0))
-                                        .py(px(10.0))
-                                        .rounded(px(10.0))
-                                        .bg(rgba(0xFFFFFF14))
-                                        .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                                        .h(px(40.0))
+                                        .rounded(px(11.0))
+                                        .bg(rgba(0xFFFFFF10))
+                                        .hover(|s| s.bg(rgba(0xFFFFFF1C)))
                                         .border_1()
                                         .border_color(rgba(GLASS_BORDER))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
                                         .text_sm()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(rgb(TEXT_PRIMARY))
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -1066,6 +1245,7 @@ impl PlayerView {
                                                 Self::open_file_dialog(cx);
                                             }),
                                         )
+                                        .child(icon(icons::FOLDER, 14.0, rgb(TEXT_SECONDARY)))
                                         .child("打开文件"),
                                 )
                             })
@@ -1074,13 +1254,17 @@ impl PlayerView {
                                     .id("hero-url-btn")
                                     .cursor_pointer()
                                     .px(px(16.0))
-                                    .py(px(10.0))
-                                    .rounded(px(10.0))
-                                    .bg(rgba(0xFFFFFF12))
-                                    .hover(|s| s.bg(rgba(0xFFFFFF20)))
+                                    .h(px(40.0))
+                                    .rounded(px(11.0))
+                                    .bg(rgba(0xFFFFFF0E))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF1A)))
                                     .border_1()
                                     .border_color(rgba(GLASS_BORDER))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
                                     .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(TEXT_PRIMARY))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1088,7 +1272,8 @@ impl PlayerView {
                                             this.open_clipboard_url(cx);
                                         }),
                                     )
-                                    .child("剪贴板直链 (Ctrl+V)"),
+                                    .child(icon(icons::LINK, 14.0, rgb(TEXT_SECONDARY)))
+                                    .child("剪贴板直链"),
                             ),
                     )
                     .when_some(err, |el, msg| {
@@ -1096,25 +1281,26 @@ impl PlayerView {
                             div()
                                 .px(px(14.0))
                                 .py(px(8.0))
-                                .rounded(px(8.0))
-                                .bg(rgba(0xF8717122))
+                                .rounded(px(9.0))
+                                .bg(rgba(0xF8717120))
                                 .border_1()
-                                .border_color(rgba(0xF8717166))
+                                .border_color(rgba(0xF8717155))
                                 .text_xs()
                                 .text_color(rgb(0xFCA5A5))
                                 .child(SharedString::from(msg)),
                         )
                     }),
             )
-            // Lower Frosted Glass Shelf (FluentMPV Welcome B — Recent Cards + Quick Actions)
+            // Lower Elevated Frosted Glass Shelf
             .child(
                 div()
                     .w_full()
-                    .p(px(20.0))
-                    .rounded(px(16.0))
-                    .bg(rgba(0x101520CC))
+                    .p(px(22.0))
+                    .rounded(px(18.0))
+                    .bg(glass_surface())
                     .border_1()
                     .border_color(rgba(GLASS_BORDER))
+                    .shadow(elevated_shadow())
                     .flex()
                     .gap(px(24.0))
                     // Left: Recent Playback Cards
@@ -1123,7 +1309,7 @@ impl PlayerView {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
+                            .gap(px(14.0))
                             .child(
                                 div()
                                     .flex()
@@ -1131,20 +1317,30 @@ impl PlayerView {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .child("最近播放"),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(icon(icons::CLOCK, 14.0, rgb(accent)))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                    .child("最近播放"),
+                                            ),
                                     )
                                     .when(!self.history.is_empty(), |el| {
                                         el.child(
                                             div()
                                                 .id("clear-history-btn")
                                                 .cursor_pointer()
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(6.0))
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(7.0))
                                                 .hover(|s| s.bg(rgba(0xFFFFFF14)))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
                                                 .text_xs()
                                                 .text_color(rgb(TEXT_MUTED))
                                                 .on_mouse_down(
@@ -1152,9 +1348,14 @@ impl PlayerView {
                                                     cx.listener(|this, _, _, cx| {
                                                         this.history.clear();
                                                         save_history(&this.history);
-                                                        this.show_osd("已清除观看记录", cx);
+                                                        this.show_osd(
+                                                            icons::TRASH,
+                                                            "已清除观看记录",
+                                                            cx,
+                                                        );
                                                     }),
                                                 )
+                                                .child(icon(icons::TRASH, 12.0, rgb(TEXT_MUTED)))
                                                 .child("清除记录"),
                                         )
                                     }),
@@ -1162,27 +1363,42 @@ impl PlayerView {
                             .when(recent_cards.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .h(px(126.0))
+                                        .h(px(142.0))
                                         .rounded(px(12.0))
-                                        .bg(rgba(0xFFFFFF08))
+                                        .bg(rgba(0xFFFFFF06))
                                         .border_1()
-                                        .border_color(rgba(0xFFFFFF16))
+                                        .border_color(rgba(0xFFFFFF12))
                                         .flex()
                                         .flex_col()
                                         .items_center()
                                         .justify_center()
-                                        .gap(px(6.0))
+                                        .gap(px(8.0))
                                         .child(
                                             div()
-                                                .text_sm()
-                                                .text_color(rgb(TEXT_SECONDARY))
-                                                .child("将本地视频、4K REMUX 或字幕文件直接拖入窗口即可播放"),
+                                                .w(px(38.0))
+                                                .h(px(38.0))
+                                                .rounded(px(19.0))
+                                                .bg(rgba(accent_tint(accent, 0x18)))
+                                                .border_1()
+                                                .border_color(rgba(accent_tint(accent, 0x35)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon(icons::PLAY, 15.0, rgb(accent))),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(TEXT_SECONDARY))
+                                                .child("拖入本地视频、4K REMUX 或外挂字幕即可零拷贝播放"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.0))
                                                 .text_color(rgb(TEXT_MUTED))
-                                                .child("Space 暂停 · I 实时遥测 · L 章节队列 · P 画中画 · Q 画质模式"),
+                                                .child("Space 暂停 · I 实时遥测 · L 章节队列 · P 画中画 · Q 画质"),
                                         ),
                                 )
                             })
@@ -1196,6 +1412,7 @@ impl PlayerView {
                                                 let path_clone = item.path.clone();
                                                 let title = item.clean_display_title();
                                                 let ext = item.ext_badge();
+                                                let tags = detect_media_badges(&item.path);
                                                 let ratio = item.progress_ratio();
                                                 let meta = if item.duration_secs > 1.0
                                                     && item.position_secs >= 3.0
@@ -1211,10 +1428,11 @@ impl PlayerView {
                                                 div()
                                                     .id(("recent-card", i))
                                                     .flex_1()
+                                                    .max_w(px(252.0))
                                                     .cursor_pointer()
                                                     .flex()
                                                     .flex_col()
-                                                    .gap(px(7.0))
+                                                    .gap(px(8.0))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(move |this, _, _, cx| {
@@ -1225,12 +1443,13 @@ impl PlayerView {
                                                         div()
                                                             .relative()
                                                             .w_full()
-                                                            .h(px(108.0))
-                                                            .rounded(px(10.0))
+                                                            .h(px(124.0))
+                                                            .rounded(px(12.0))
+                                                            .overflow_hidden()
                                                             .bg(linear_gradient(
                                                                 135.0,
-                                                                linear_color_stop(rgb(0x1C2333), 0.0),
-                                                                linear_color_stop(rgb(0x10141E), 1.0),
+                                                                linear_color_stop(rgb(0x20293D), 0.0),
+                                                                linear_color_stop(rgb(0x0D111A), 1.0),
                                                             ))
                                                             .border_1()
                                                             .border_color(rgba(GLASS_BORDER))
@@ -1238,25 +1457,91 @@ impl PlayerView {
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
+                                                            // Frosted Circular Play Emblem
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(22.0))
-                                                                    .text_color(rgba(0xFFFFFF38))
-                                                                    .child("▶"),
+                                                                    .w(px(40.0))
+                                                                    .h(px(40.0))
+                                                                    .rounded(px(20.0))
+                                                                    .bg(rgba(0xFFFFFF16))
+                                                                    .border_1()
+                                                                    .border_color(rgba(0xFFFFFF2A))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .pl(px(2.0))
+                                                                    .child(icon(
+                                                                        icons::PLAY,
+                                                                        15.0,
+                                                                        rgb(TEXT_PRIMARY),
+                                                                    )),
                                                             )
+                                                            // Zero-cost optical spec badges (4K / HDR / Atmos)
+                                                            .when(!tags.is_empty(), |card| {
+                                                                card.child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .top(px(8.0))
+                                                                        .left(px(8.0))
+                                                                        .flex()
+                                                                        .gap(px(4.0))
+                                                                        .children(tags.into_iter().map(
+                                                                            |tag| {
+                                                                                div()
+                                                                                    .px(px(6.0))
+                                                                                    .py(px(2.0))
+                                                                                    .rounded(px(5.0))
+                                                                                    .bg(rgba(
+                                                                                        accent_tint(
+                                                                                            accent,
+                                                                                            0x24,
+                                                                                        ),
+                                                                                    ))
+                                                                                    .border_1()
+                                                                                    .border_color(
+                                                                                        rgba(
+                                                                                            accent_tint(
+                                                                                                accent,
+                                                                                                0x45,
+                                                                                            ),
+                                                                                        ),
+                                                                                    )
+                                                                                    .font_family(
+                                                                                        FONT_MONO,
+                                                                                    )
+                                                                                    .text_size(px(
+                                                                                        9.5,
+                                                                                    ))
+                                                                                    .font_weight(
+                                                                                        gpui::FontWeight::BOLD,
+                                                                                    )
+                                                                                    .text_color(rgb(
+                                                                                        accent,
+                                                                                    ))
+                                                                                    .child(tag)
+                                                                            },
+                                                                        )),
+                                                                )
+                                                            })
+                                                            // Container Format Badge
                                                             .child(
                                                                 div()
                                                                     .absolute()
-                                                                    .top(px(7.0))
-                                                                    .right(px(7.0))
+                                                                    .top(px(8.0))
+                                                                    .right(px(8.0))
                                                                     .px(px(6.0))
                                                                     .py(px(2.0))
-                                                                    .rounded(px(4.0))
-                                                                    .bg(rgba(0x00000099))
-                                                                    .text_xs()
+                                                                    .rounded(px(5.0))
+                                                                    .bg(rgba(0x05070CB8))
+                                                                    .border_1()
+                                                                    .border_color(rgba(0xFFFFFF18))
+                                                                    .font_family(FONT_MONO)
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                                                     .text_color(rgb(TEXT_PRIMARY))
                                                                     .child(SharedString::from(ext)),
                                                             )
+                                                            // Bottom Progress Bar
                                                             .when(ratio > 0.005, |card| {
                                                                 card.child(
                                                                     div()
@@ -1264,8 +1549,8 @@ impl PlayerView {
                                                                         .bottom_0()
                                                                         .left_0()
                                                                         .right_0()
-                                                                        .h(px(3.0))
-                                                                        .bg(rgba(0xFFFFFF22))
+                                                                        .h(px(3.5))
+                                                                        .bg(rgba(0xFFFFFF20))
                                                                         .child(
                                                                             div()
                                                                                 .h_full()
@@ -1285,7 +1570,8 @@ impl PlayerView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(11.0))
                                                             .text_color(rgb(TEXT_MUTED))
                                                             .child(SharedString::from(meta)),
                                                     )
@@ -1294,41 +1580,44 @@ impl PlayerView {
                                 )
                             }),
                     )
-                    // Right: Quick Sources & Performance Shortcuts
+                    // Right: Quick Sources with Tinted Icon Badges
                     .child(
                         div()
-                            .w(px(240.0))
+                            .w(px(268.0))
                             .flex_shrink_0()
-                            .pl(px(20.0))
+                            .pl(px(22.0))
                             .border_l_1()
-                            .border_color(rgba(0xFFFFFF16))
+                            .border_color(rgba(0xFFFFFF14))
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .mb(px(4.0))
+                                    .mb(px(2.0))
                                     .child("快速入口"),
                             )
                             .child(self.quick_action_row(
                                 "qa-local",
+                                icons::FOLDER,
                                 "本地视频",
-                                "浏览电脑中的 4K / MKV / MP4",
+                                "浏览 4K HDR / MKV / MP4",
                                 cx.listener(|_this, _, _, cx| Self::open_file_dialog(cx)),
                             ))
                             .child(self.quick_action_row(
                                 "qa-url",
+                                icons::LINK,
                                 "网络直链 / SMB 文件",
-                                "粘贴剪贴板 http(s) 或 \\\\NAS 路径",
+                                "粘贴 http(s) 或 \\\\NAS 路径",
                                 cx.listener(|this, _, _, cx| this.open_clipboard_url(cx)),
                             ))
                             .child(self.quick_action_row(
                                 "qa-settings",
+                                icons::SETTINGS,
                                 "偏好与强调色",
-                                "琥珀 · 翡翠 · 冰青 / 画质 / WASAPI",
+                                "琥珀 · 翡翠 · 冰青 / 画质",
                                 cx.listener(|this, _, _, cx| {
                                     this.toggle_popover(ActivePopover::Settings, cx);
                                 }),
@@ -1340,40 +1629,67 @@ impl PlayerView {
     fn quick_action_row(
         &self,
         id: &'static str,
+        icon_path: &'static str,
         title: &'static str,
         subtitle: &'static str,
         on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
-        let _ = self;
+        let accent = self.accent();
         div()
             .id(id)
             .cursor_pointer()
             .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(8.0))
-            .hover(|s| s.bg(rgba(0xFFFFFF14)))
+            .py(px(8.0))
+            .rounded(px(10.0))
+            .bg(rgba(0xFFFFFF06))
+            .border_1()
+            .border_color(rgba(0xFFFFFF0E))
+            .hover(|s| s.bg(rgba(0xFFFFFF12)).border_color(rgba(GLASS_BORDER)))
             .flex()
-            .flex_col()
-            .gap(px(1.0))
+            .items_center()
+            .gap(px(11.0))
             .on_mouse_down(MouseButton::Left, on_click)
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .child(title),
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .flex_shrink_0()
+                    .rounded(px(8.0))
+                    .bg(rgba(accent_tint(accent, 0x1C)))
+                    .border_1()
+                    .border_color(rgba(accent_tint(accent, 0x34)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(icon_path, 15.0, rgb(accent))),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .truncate()
-                    .child(subtitle),
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .truncate()
+                            .child(subtitle),
+                    ),
             )
+            .child(icon(icons::CHEVRON_RIGHT, 13.0, rgba(0xFFFFFF55)))
     }
 
     // =========================================================================
-    // Draggable YouTube-Style Stats for Nerds with Live Bar/Area Graphs
+    // Draggable YouTube-Style Stats for Nerds (Tabular Cascadia Mono Telemetry)
     // =========================================================================
     fn render_stats_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.snapshot;
@@ -1443,18 +1759,20 @@ impl PlayerView {
                 .text_xs()
                 .child(
                     div()
-                        .w(px(86.0))
+                        .w(px(80.0))
                         .flex_shrink_0()
                         .flex()
                         .justify_end()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgba(0xFFFFFFC2))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT_MUTED))
                         .child(label),
                 )
                 .child(
                     div()
                         .flex_1()
                         .truncate()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.5))
                         .text_color(if highlight {
                             rgb(accent)
                         } else {
@@ -1479,32 +1797,37 @@ impl PlayerView {
                 .text_xs()
                 .child(
                     div()
-                        .w(px(86.0))
+                        .w(px(80.0))
                         .flex_shrink_0()
                         .flex()
                         .justify_end()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgba(0xFFFFFFC2))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT_MUTED))
                         .child(label),
                 )
                 .child(
                     div()
-                        .w(px(172.0))
-                        .h(px(14.0))
-                        .px(px(2.0))
-                        .rounded(px(3.0))
-                        .bg(rgba(0x00000055))
+                        .w(px(174.0))
+                        .h(px(16.0))
+                        .px(px(3.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(0x05080F99))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF12))
                         .flex()
                         .items_end()
                         .gap(px(1.5))
                         .children(bars.into_iter().map(|h| {
-                            let bh = if h <= 0.01 { 1.0 } else { (h * 12.0).max(2.0) };
+                            let bh = if h <= 0.01 { 1.5 } else { (h * 11.0).max(2.0) };
                             div().w(px(3.0)).h(px(bh)).rounded(px(1.0)).bg(rgb(accent))
                         })),
                 )
                 .child(
                     div()
                         .flex_1()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.5))
                         .text_color(rgb(TEXT_PRIMARY))
                         .child(SharedString::from(text)),
                 )
@@ -1517,16 +1840,17 @@ impl PlayerView {
             .absolute()
             .left(px(self.stats_pos.0))
             .top(px(self.stats_pos.1))
-            .w(px(476.0))
-            .px(px(16.0))
-            .py(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgba(STATS_BG))
+            .w(px(484.0))
+            .px(px(18.0))
+            .py(px(14.0))
+            .rounded(px(14.0))
+            .bg(glass_surface())
             .border_1()
-            .border_color(rgba(GLASS_BORDER))
+            .border_color(rgba(GLASS_BORDER_STRONG))
+            .shadow(elevated_shadow())
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -1543,28 +1867,42 @@ impl PlayerView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .mb(px(3.0))
+                    .pb(px(6.0))
+                    .mb(px(2.0))
+                    .border_b_1()
+                    .border_color(rgba(0xFFFFFF14))
                     .cursor_grab()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("播放信息 · Saker Optical Telemetry（按住拖动）"),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon(icons::ACTIVITY, 14.0, rgb(accent)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Saker Optical Telemetry"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("按住拖动"),
+                            ),
                     )
                     .child(
                         div()
                             .id("close-stats-btn")
                             .cursor_pointer()
-                            .w(px(24.0))
-                            .h(px(24.0))
+                            .w(px(26.0))
+                            .h(px(26.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(6.0))
-                            .hover(|st| st.bg(rgba(0xFFFFFF22)))
-                            .text_xs()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .rounded(px(7.0))
+                            .hover(|st| st.bg(rgba(0xFFFFFF1C)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -1574,7 +1912,7 @@ impl PlayerView {
                                     cx.notify();
                                 }),
                             )
-                            .child("✕"),
+                            .child(icon(icons::CLOSE, 13.0, rgb(TEXT_SECONDARY))),
                     ),
             )
             .child(stat_row("渲染管线", dec_label, true))
@@ -1604,31 +1942,36 @@ impl PlayerView {
                     .text_xs()
                     .child(
                         div()
-                            .w(px(86.0))
+                            .w(px(80.0))
                             .flex_shrink_0()
                             .flex()
                             .justify_end()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgba(0xFFFFFFC2))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT_MUTED))
                             .child("缓冲健康"),
                     )
                     .child(
                         div()
-                            .w(px(172.0))
+                            .w(px(174.0))
                             .h(px(10.0))
-                            .rounded(px(3.0))
-                            .bg(rgba(0x00000055))
+                            .p(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(rgba(0x05080F99))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF12))
                             .child(
                                 div()
                                     .h_full()
                                     .w(gpui::relative(buf_ratio))
-                                    .rounded(px(3.0))
+                                    .rounded(px(2.5))
                                     .bg(rgb(accent)),
                             ),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
                             .text_color(rgb(TEXT_PRIMARY))
                             .child(SharedString::from(format!("{:.2} s", s.cache_ahead_secs))),
                     ),
@@ -1637,7 +1980,7 @@ impl PlayerView {
     }
 
     // =========================================================================
-    // Right Slide-Over Glass Drawer (Chapters + Playlist Queue)
+    // Right Slide-Over Glass Drawer (True Vertical Scroll — Unlimited Chapters & Queue)
     // =========================================================================
     fn render_right_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = self.accent();
@@ -1648,15 +1991,16 @@ impl PlayerView {
         div()
             .id("right-drawer")
             .absolute()
-            .top(px(52.0))
-            .bottom(px(104.0))
-            .right(px(16.0))
-            .w(px(304.0))
-            .p(px(16.0))
-            .rounded(px(14.0))
-            .bg(rgba(DRAWER_BG))
+            .top(px(54.0))
+            .bottom(px(112.0))
+            .right(px(18.0))
+            .w(px(320.0))
+            .p(px(18.0))
+            .rounded(px(16.0))
+            .bg(glass_surface())
             .border_1()
-            .border_color(rgba(GLASS_BORDER))
+            .border_color(rgba(GLASS_BORDER_STRONG))
+            .shadow(elevated_shadow())
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -1670,20 +2014,37 @@ impl PlayerView {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(1.0))
+                            .items_center()
+                            .gap(px(9.0))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("章节与队列"),
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgba(accent_tint(accent, 0x1E)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(icons::CHAPTERS, 14.0, rgb(accent))),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("点击章节或剧集无缝跳转"),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child("章节与队列"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child("滚轮浏览 · 点击即刻跳转"),
+                                    ),
                             ),
                     )
                     .child(
@@ -1695,10 +2056,8 @@ impl PlayerView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(6.0))
+                            .rounded(px(7.0))
                             .hover(|st| st.bg(rgba(0xFFFFFF18)))
-                            .text_xs()
-                            .text_color(rgb(TEXT_PRIMARY))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -1707,15 +2066,17 @@ impl PlayerView {
                                     cx.notify();
                                 }),
                             )
-                            .child("✕"),
+                            .child(icon(icons::CLOSE, 13.0, rgb(TEXT_SECONDARY))),
                     ),
             )
             // Segmented Tabs
             .child(
                 div()
                     .p(px(3.0))
-                    .rounded(px(9.0))
-                    .bg(rgba(0xFFFFFF0E))
+                    .rounded(px(10.0))
+                    .bg(rgba(0x05080F88))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF12))
                     .flex()
                     .gap(px(4.0))
                     .child(
@@ -1726,9 +2087,9 @@ impl PlayerView {
                             .py(px(6.0))
                             .rounded(px(7.0))
                             .bg(rgba(if tab == DrawerTab::Chapters {
-                                0xFFFFFF20
+                                accent_tint(accent, 0x24)
                             } else {
-                                0x00000000
+                                0x0000_0000
                             }))
                             .flex()
                             .justify_center()
@@ -1760,9 +2121,9 @@ impl PlayerView {
                             .py(px(6.0))
                             .rounded(px(7.0))
                             .bg(rgba(if tab == DrawerTab::Queue {
-                                0xFFFFFF20
+                                accent_tint(accent, 0x24)
                             } else {
-                                0x00000000
+                                0x0000_0000
                             }))
                             .flex()
                             .justify_center()
@@ -1787,11 +2148,13 @@ impl PlayerView {
                             ))),
                     ),
             )
-            // Tab Body
+            // Scrollable Tab Body (Supports Unlimited Chapters & Episodes!)
             .child(
                 div()
+                    .id("drawer-scroll-body")
                     .flex_1()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
+                    .pr(px(2.0))
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
@@ -1800,29 +2163,41 @@ impl PlayerView {
                         el.when(chs.is_empty(), |inner| {
                             inner.child(
                                 div()
-                                    .py(px(24.0))
+                                    .py(px(32.0))
                                     .flex()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("当前影片未嵌入章节标记"),
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon(icons::CHAPTERS, 20.0, rgba(0xFFFFFF35)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child("当前影片未嵌入章节标记"),
+                                    ),
                             )
                         })
-                        .children(chs.into_iter().take(16).map(|ch| {
+                        .children(chs.into_iter().map(|ch| {
                             let target_t = ch.time_secs;
                             let active = cur_ch >= 0 && cur_ch as usize == ch.index;
-                            let badge_color = CHAPTER_BADGE_COLORS
-                                .get(ch.index % CHAPTER_BADGE_COLORS.len())
-                                .copied()
-                                .unwrap_or(accent);
                             div()
                                 .id(("drawer-ch", ch.index))
                                 .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(7.0))
-                                .rounded(px(8.0))
-                                .bg(rgba(if active { 0xFFFFFF1C } else { 0xFFFFFF08 }))
-                                .hover(|st| st.bg(rgba(0xFFFFFF1A)))
+                                .px(px(9.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(rgba(if active {
+                                    accent_tint(accent, 0x1E)
+                                } else {
+                                    0xFFFFFF07
+                                }))
+                                .border_1()
+                                .border_color(rgba(if active {
+                                    accent_tint(accent, 0x44)
+                                } else {
+                                    0x0000_0000
+                                }))
+                                .hover(|st| st.bg(rgba(0xFFFFFF16)))
                                 .flex()
                                 .items_center()
                                 .gap(px(10.0))
@@ -1837,16 +2212,26 @@ impl PlayerView {
                                 )
                                 .child(
                                     div()
-                                        .w(px(34.0))
+                                        .w(px(30.0))
                                         .h(px(24.0))
+                                        .flex_shrink_0()
                                         .rounded(px(6.0))
-                                        .bg(rgb(badge_color))
+                                        .bg(if active {
+                                            rgb(accent)
+                                        } else {
+                                            rgb(SURFACE_CARD)
+                                        })
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_xs()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(11.0))
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(if active {
+                                            rgb(accent_ink)
+                                        } else {
+                                            rgb(TEXT_SECONDARY)
+                                        })
                                         .child(SharedString::from(format!("{:02}", ch.index + 1))),
                                 )
                                 .child(
@@ -1855,6 +2240,7 @@ impl PlayerView {
                                         .flex()
                                         .flex_col()
                                         .overflow_hidden()
+                                        .gap(px(1.0))
                                         .child(
                                             div()
                                                 .text_xs()
@@ -1873,7 +2259,8 @@ impl PlayerView {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.5))
                                                 .text_color(rgb(TEXT_MUTED))
                                                 .child(SharedString::from(format_time(target_t))),
                                         ),
@@ -1883,7 +2270,7 @@ impl PlayerView {
                     .when(tab == DrawerTab::Queue, |el| {
                         let list = self.playlist.clone();
                         let cur_idx = self.playlist_index;
-                        el.children(list.into_iter().enumerate().take(16).map(|(i, p)| {
+                        el.children(list.into_iter().enumerate().map(|(i, p)| {
                             let active = i == cur_idx;
                             let name = Path::new(&p)
                                 .file_name()
@@ -1893,12 +2280,22 @@ impl PlayerView {
                                 .cursor_pointer()
                                 .px(px(10.0))
                                 .py(px(8.0))
-                                .rounded(px(8.0))
-                                .bg(rgba(if active { 0xFFFFFF1C } else { 0xFFFFFF08 }))
-                                .hover(|st| st.bg(rgba(0xFFFFFF1A)))
+                                .rounded(px(9.0))
+                                .bg(rgba(if active {
+                                    accent_tint(accent, 0x1E)
+                                } else {
+                                    0xFFFFFF07
+                                }))
+                                .border_1()
+                                .border_color(rgba(if active {
+                                    accent_tint(accent, 0x44)
+                                } else {
+                                    0x0000_0000
+                                }))
+                                .hover(|st| st.bg(rgba(0xFFFFFF16)))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(9.0))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -1906,13 +2303,24 @@ impl PlayerView {
                                         cx.stop_propagation();
                                     }),
                                 )
-                                .child(
-                                    div().w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(if active {
-                                        rgb(accent)
-                                    } else {
-                                        rgb(0x2A3040)
-                                    }),
-                                )
+                                .child(if active {
+                                    div()
+                                        .w(px(20.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_center()
+                                        .child(icon(icons::PLAY, 11.0, rgb(accent)))
+                                } else {
+                                    div()
+                                        .w(px(20.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_center()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child(SharedString::from(format!("{:02}", i + 1)))
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -1937,6 +2345,9 @@ impl PlayerView {
             .when(tab == DrawerTab::Queue, |el| {
                 el.child(
                     div()
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(rgba(0xFFFFFF12))
                         .flex()
                         .gap(px(8.0))
                         .child(
@@ -1944,11 +2355,14 @@ impl PlayerView {
                                 .id("queue-add-btn")
                                 .flex_1()
                                 .cursor_pointer()
-                                .py(px(7.0))
-                                .rounded(px(8.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
                                 .bg(rgb(accent))
+                                .hover(|st| st.opacity(0.92))
                                 .flex()
+                                .items_center()
                                 .justify_center()
+                                .gap(px(6.0))
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(rgb(accent_ink))
@@ -1959,17 +2373,23 @@ impl PlayerView {
                                         cx.stop_propagation();
                                     }),
                                 )
-                                .child("+ 添加视频"),
+                                .child(icon(icons::PLUS, 13.0, rgb(accent_ink)))
+                                .child("添加视频"),
                         )
                         .child(
                             div()
                                 .id("queue-clear-btn")
                                 .cursor_pointer()
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(8.0))
-                                .bg(rgba(0xFFFFFF14))
-                                .hover(|st| st.bg(rgba(0xFFFFFF22)))
+                                .px(px(13.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(rgba(0xFFFFFF10))
+                                .border_1()
+                                .border_color(rgba(GLASS_BORDER))
+                                .hover(|st| st.bg(rgba(0xFFFFFF1C)))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .text_xs()
                                 .text_color(rgb(TEXT_PRIMARY))
                                 .on_mouse_down(
@@ -1983,10 +2403,11 @@ impl PlayerView {
                                         } else {
                                             this.playlist.clear();
                                         }
-                                        this.show_osd("已清空其余队列", cx);
+                                        this.show_osd(icons::TRASH, "已清空其余队列", cx);
                                         cx.stop_propagation();
                                     }),
                                 )
+                                .child(icon(icons::TRASH, 12.0, rgb(TEXT_SECONDARY)))
                                 .child("清空"),
                         ),
                 )
@@ -1994,13 +2415,11 @@ impl PlayerView {
     }
 
     // =========================================================================
-    // Popovers: Tracks, Speed & Centered Luxury Settings Modal (with About)
+    // Dock-Anchored Popovers (Speed & Tracks) — Responsive on Every Display Width!
     // =========================================================================
-    fn render_active_popover(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_dock_popover(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let accent = self.accent();
-        let accent_ink = self.accent_ink();
         match self.active_popover {
-            ActivePopover::None => None,
             ActivePopover::Speed => {
                 let speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
                 let cur = self.snapshot.speed;
@@ -2008,26 +2427,34 @@ impl PlayerView {
                     div()
                         .id("speed-popover")
                         .absolute()
-                        .bottom(px(108.0))
-                        .right(px(164.0))
-                        .w(px(136.0))
+                        .bottom(px(96.0))
+                        .right(px(116.0))
+                        .w(px(144.0))
                         .p(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(rgba(DRAWER_BG))
+                        .rounded(px(14.0))
+                        .bg(glass_surface())
                         .border_1()
-                        .border_color(rgba(GLASS_BORDER))
+                        .border_color(rgba(GLASS_BORDER_STRONG))
+                        .shadow(elevated_shadow())
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(3.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .px(px(6.0))
-                                .pb(px(4.0))
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("播放倍速"),
+                                .px(px(8.0))
+                                .pb(px(5.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon(icons::GAUGE, 12.0, rgb(TEXT_MUTED)))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child("播放倍速"),
+                                ),
                         )
                         .children(speeds.into_iter().enumerate().map(|(i, sp)| {
                             let active = (cur - sp).abs() < 0.05;
@@ -2036,11 +2463,17 @@ impl PlayerView {
                                 .cursor_pointer()
                                 .px(px(10.0))
                                 .py(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(rgba(if active { 0xFFFFFF1C } else { 0x00000000 }))
-                                .hover(|st| st.bg(rgba(0xFFFFFF1A)))
+                                .rounded(px(8.0))
+                                .bg(rgba(if active {
+                                    accent_tint(accent, 0x22)
+                                } else {
+                                    0x0000_0000
+                                }))
+                                .hover(|st| st.bg(rgba(0xFFFFFF18)))
                                 .flex()
+                                .items_center()
                                 .justify_between()
+                                .font_family(FONT_MONO)
                                 .text_xs()
                                 .font_weight(if active {
                                     gpui::FontWeight::BOLD
@@ -2059,12 +2492,12 @@ impl PlayerView {
                                             eng.set_speed(sp);
                                         }
                                         this.active_popover = ActivePopover::None;
-                                        this.show_osd(format!("倍速 {sp:.2}×"), cx);
+                                        this.show_osd(icons::GAUGE, format!("倍速 {sp:.2}×"), cx);
                                         cx.stop_propagation();
                                     }),
                                 )
                                 .child(SharedString::from(format!("{sp:.2}×")))
-                                .when(active, |r| r.child("✓"))
+                                .when(active, |r| r.child(icon(icons::CHECK, 13.0, rgb(accent))))
                         })),
                 )
             }
@@ -2081,434 +2514,559 @@ impl PlayerView {
                     .filter(|t| t.kind == "sub")
                     .cloned()
                     .collect();
+                let no_sub_selected = !subs.iter().any(|t| t.selected);
                 Some(
                     div()
                         .id("tracks-popover")
                         .absolute()
-                        .bottom(px(108.0))
-                        .right(px(52.0))
-                        .w(px(320.0))
+                        .bottom(px(96.0))
+                        .right(px(0.0))
+                        .w(px(336.0))
                         .p(px(14.0))
-                        .rounded(px(12.0))
-                        .bg(rgba(DRAWER_BG))
+                        .rounded(px(14.0))
+                        .bg(glass_surface())
                         .border_1()
-                        .border_color(rgba(GLASS_BORDER))
+                        .border_color(rgba(GLASS_BORDER_STRONG))
+                        .shadow(elevated_shadow())
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("音轨 · AUDIO"),
-                        )
-                        .children(audio.into_iter().enumerate().map(|(i, t)| {
-                            let id = t.id;
-                            let sel = t.selected;
-                            div()
-                                .id(("aud-track", i))
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(rgba(if sel { 0xFFFFFF18 } else { 0x00000000 }))
-                                .hover(|st| st.bg(rgba(0xFFFFFF1C)))
-                                .flex()
-                                .justify_between()
-                                .text_xs()
-                                .text_color(if sel { rgb(accent) } else { rgb(TEXT_PRIMARY) })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Some(eng) = this.engine.as_ref() {
-                                            eng.select_audio_track(id);
-                                            this.tracks = eng.query_tracks();
-                                        }
-                                        this.active_popover = ActivePopover::None;
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(div().flex_1().truncate().child(SharedString::from(t.label)))
-                                .when(sel, |r| r.child("✓"))
-                        }))
-                        .child(
-                            div()
-                                .mt(px(4.0))
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("字幕 · SUBTITLES"),
-                        )
-                        .child(
-                            div()
-                                .id("sub-off-item")
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .hover(|st| st.bg(rgba(0xFFFFFF1C)))
-                                .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(eng) = this.engine.as_ref() {
-                                            eng.select_sub_track(0);
-                                        }
-                                        this.active_popover = ActivePopover::None;
-                                        this.show_osd("已关闭字幕", cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("关闭字幕"),
-                        )
-                        .children(subs.into_iter().enumerate().map(|(i, t)| {
-                            let id = t.id;
-                            let sel = t.selected;
-                            div()
-                                .id(("sub-track", i))
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(rgba(if sel { 0xFFFFFF18 } else { 0x00000000 }))
-                                .hover(|st| st.bg(rgba(0xFFFFFF1C)))
-                                .flex()
-                                .justify_between()
-                                .text_xs()
-                                .text_color(if sel { rgb(accent) } else { rgb(TEXT_PRIMARY) })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Some(eng) = this.engine.as_ref() {
-                                            eng.select_sub_track(id);
-                                            this.tracks = eng.query_tracks();
-                                        }
-                                        this.active_popover = ActivePopover::None;
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(div().flex_1().truncate().child(SharedString::from(t.label)))
-                                .when(sel, |r| r.child("✓"))
-                        })),
-                )
-            }
-            ActivePopover::Settings => {
-                let themes = [
-                    AccentTheme::CinemaAmber,
-                    AccentTheme::KineticEmerald,
-                    AccentTheme::GlacierCyan,
-                ];
-                let cfg = &self.config;
-                Some(
-                    // Centered Modal Backdrop + FluentMPV-grade Dark Frosted Settings Dialog
-                    div()
-                        .id("settings-modal-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x04060AAA))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.active_popover = ActivePopover::None;
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id("settings-modal-card")
-                                .w(px(472.0))
-                                .p(px(24.0))
-                                .rounded(px(16.0))
-                                .bg(rgba(DRAWER_BG))
-                                .border_1()
-                                .border_color(rgba(GLASS_BORDER_STRONG))
+                                .id("tracks-scroll")
+                                .max_h(px(320.0))
+                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
-                                .gap(px(16.0))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                // Title Header
+                                .gap(px(4.0))
                                 .child(
                                     div()
+                                        .px(px(6.0))
+                                        .pb(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(icon(icons::AUDIO_LINES, 12.0, rgb(TEXT_MUTED)))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("音轨 · AUDIO"),
+                                        ),
+                                )
+                                .children(audio.into_iter().enumerate().map(|(i, t)| {
+                                    let id = t.id;
+                                    let sel = t.selected;
+                                    div()
+                                        .id(("aud-track", i))
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgba(if sel {
+                                            accent_tint(accent, 0x20)
+                                        } else {
+                                            0x0000_0000
+                                        }))
+                                        .hover(|st| st.bg(rgba(0xFFFFFF18)))
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .child(
-                                            div()
-                                                .text_lg()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(rgb(TEXT_PRIMARY))
-                                                .child("Saker 设置"),
+                                        .gap(px(8.0))
+                                        .text_xs()
+                                        .font_weight(if sel {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(if sel {
+                                            rgb(accent)
+                                        } else {
+                                            rgb(TEXT_PRIMARY)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(eng) = this.engine.as_ref() {
+                                                    eng.select_audio_track(id);
+                                                    this.tracks = eng.query_tracks();
+                                                }
+                                                this.active_popover = ActivePopover::None;
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
                                         )
                                         .child(
                                             div()
-                                                .id("close-settings-btn")
-                                                .cursor_pointer()
-                                                .w(px(30.0))
-                                                .h(px(30.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(px(7.0))
-                                                .hover(|st| st.bg(rgba(0xFFFFFF1A)))
-                                                .text_xs()
-                                                .text_color(rgb(TEXT_PRIMARY))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.active_popover = ActivePopover::None;
-                                                        cx.stop_propagation();
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child("✕"),
+                                                .flex_1()
+                                                .truncate()
+                                                .child(SharedString::from(t.label)),
+                                        )
+                                        .when(sel, |r| {
+                                            r.child(icon(icons::CHECK, 13.0, rgb(accent)))
+                                        })
+                                }))
+                                .child(
+                                    div()
+                                        .mt(px(6.0))
+                                        .pt(px(8.0))
+                                        .px(px(6.0))
+                                        .pb(px(3.0))
+                                        .border_t_1()
+                                        .border_color(rgba(0xFFFFFF12))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(icon(icons::SUBTITLES, 12.0, rgb(TEXT_MUTED)))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("字幕 · SUBTITLES"),
                                         ),
                                 )
-                                // Accent Swatches
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(TEXT_MUTED))
-                                                .child("强调色 · OFFICIAL ACCENT"),
-                                        )
-                                        .child(div().flex().gap(px(10.0)).children(
-                                            themes.into_iter().enumerate().map(|(i, th)| {
-                                                let active = cfg.accent == th;
-                                                div()
-                                                    .id(("accent-swatch", i))
-                                                    .flex_1()
-                                                    .cursor_pointer()
-                                                    .px(px(12.0))
-                                                    .py(px(8.0))
-                                                    .rounded(px(10.0))
-                                                    .bg(if active {
-                                                        rgb(th.hex())
-                                                    } else {
-                                                        rgb(SURFACE_SLATE)
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if active {
-                                                        rgb(th.hex())
-                                                    } else {
-                                                        rgba(GLASS_BORDER)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .gap(px(7.0))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.config.accent = th;
-                                                            save_config(&this.config);
-                                                            this.show_osd(
-                                                                format!("强调色：{}", th.label()),
-                                                                cx,
-                                                            );
-                                                            cx.stop_propagation();
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(10.0))
-                                                            .h(px(10.0))
-                                                            .rounded(px(5.0))
-                                                            .bg(if active {
-                                                                rgb(th.ink())
-                                                            } else {
-                                                                rgb(th.hex())
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(if active {
-                                                                rgb(th.ink())
-                                                            } else {
-                                                                rgb(TEXT_PRIMARY)
-                                                            })
-                                                            .child(th.label()),
-                                                    )
-                                            }),
-                                        )),
-                                )
-                                // Crisp Toggle Switches
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(TEXT_MUTED))
-                                                .child("性能与播放体验"),
-                                        )
-                                        .child(self.setting_toggle_row(
-                                            "sw-hq",
-                                            "影院 HQ 画质 (Lanczos + 去色带)",
-                                            "关闭时保持极速零拷贝最低功耗 (Q)",
-                                            cfg.hq_mode,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(eng) = this.engine.as_ref() {
-                                                    let next = eng.toggle_hq_mode();
-                                                    this.config.hq_mode = next;
-                                                    save_config(&this.config);
-                                                    this.snapshot.hq_mode = next;
-                                                    cx.notify();
-                                                }
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
-                                        .child(self.setting_toggle_row(
-                                            "sw-dr",
-                                            "高刷屏无抖动锁帧 (Display-Resample)",
-                                            "对齐 120Hz/144Hz VSync 消除 24p 抖动 (R)",
-                                            cfg.display_resample,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(eng) = this.engine.as_ref() {
-                                                    let next = eng.toggle_display_resample();
-                                                    this.config.display_resample = next;
-                                                    save_config(&this.config);
-                                                    this.snapshot.display_resample = next;
-                                                    cx.notify();
-                                                }
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
-                                        .child(self.setting_toggle_row(
-                                            "sw-wasapi",
-                                            "WASAPI 独占音频直通",
-                                            "绕过系统混音器输出无损原声 (E)",
-                                            cfg.audio_exclusive,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(eng) = this.engine.as_ref() {
-                                                    let next = eng.toggle_audio_exclusive();
-                                                    this.config.audio_exclusive = next;
-                                                    save_config(&this.config);
-                                                    this.snapshot.audio_exclusive = next;
-                                                    cx.notify();
-                                                }
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
-                                        .child(self.setting_toggle_row(
-                                            "sw-resume",
-                                            "自动记忆并恢复上次观看进度",
-                                            "下次打开影片自动续播至离开位置",
-                                            cfg.auto_resume,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.config.auto_resume = !this.config.auto_resume;
-                                                save_config(&this.config);
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
-                                        .child(self.setting_toggle_row(
-                                            "sw-folder",
-                                            "同目录剧集自动加入播放队列",
-                                            "打开本地视频时自动扫描同文件夹其余影片",
-                                            cfg.auto_folder_playlist,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.config.auto_folder_playlist =
-                                                    !this.config.auto_folder_playlist;
-                                                save_config(&this.config);
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        )),
-                                )
-                                // Integrated About Saker Card (No titlebar icon needed!)
-                                .child(
-                                    div()
-                                        .p(px(12.0))
-                                        .rounded(px(10.0))
-                                        .bg(rgb(SURFACE_SLATE))
-                                        .border_1()
-                                        .border_color(rgba(0xFFFFFF14))
+                                        .id("sub-off-item")
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgba(if no_sub_selected {
+                                            0xFFFFFF12
+                                        } else {
+                                            0x0000_0000
+                                        }))
+                                        .hover(|st| st.bg(rgba(0xFFFFFF18)))
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(12.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .child(
-                                                    img(ImageSource::Image(self.mark_amber.clone()))
-                                                        .w(px(32.0))
-                                                        .h(px(32.0)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(1.0))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(gpui::FontWeight::BOLD)
-                                                                .text_color(rgb(TEXT_PRIMARY))
-                                                                .child("Saker v0.2.0 · Zero-Copy Cinema"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(rgb(TEXT_MUTED))
-                                                                .child("Rust · GPUI · libmpv · GPL-3.0 · 零广告"),
-                                                        ),
-                                                ),
+                                        .text_xs()
+                                        .text_color(if no_sub_selected {
+                                            rgb(TEXT_PRIMARY)
+                                        } else {
+                                            rgb(TEXT_MUTED)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(eng) = this.engine.as_ref() {
+                                                    eng.select_sub_track(0);
+                                                    this.tracks = eng.query_tracks();
+                                                }
+                                                this.active_popover = ActivePopover::None;
+                                                this.show_osd(icons::SUBTITLES, "已关闭字幕", cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("关闭字幕")
+                                        .when(no_sub_selected, |r| {
+                                            r.child(icon(icons::CHECK, 13.0, rgb(TEXT_SECONDARY)))
+                                        }),
+                                )
+                                .children(subs.into_iter().enumerate().map(|(i, t)| {
+                                    let id = t.id;
+                                    let sel = t.selected;
+                                    div()
+                                        .id(("sub-track", i))
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgba(if sel {
+                                            accent_tint(accent, 0x20)
+                                        } else {
+                                            0x0000_0000
+                                        }))
+                                        .hover(|st| st.bg(rgba(0xFFFFFF18)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .text_xs()
+                                        .font_weight(if sel {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(if sel {
+                                            rgb(accent)
+                                        } else {
+                                            rgb(TEXT_PRIMARY)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(eng) = this.engine.as_ref() {
+                                                    eng.select_sub_track(id);
+                                                    this.tracks = eng.query_tracks();
+                                                }
+                                                this.active_popover = ActivePopover::None;
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
                                         )
                                         .child(
                                             div()
-                                                .id("default-app-btn")
-                                                .cursor_pointer()
-                                                .px(px(12.0))
-                                                .py(px(6.0))
-                                                .rounded(px(8.0))
-                                                .bg(rgb(accent))
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(rgb(accent_ink))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    let _ = std::process::Command::new("cmd")
-                                                        .args([
-                                                            "/C",
-                                                            "start",
-                                                            "ms-settings:defaultapps?registeredAppUser=Saker",
-                                                        ])
-                                                        .spawn();
-                                                    cx.stop_propagation();
-                                                })
-                                                .child("设为默认播放器"),
-                                        ),
-                                ),
+                                                .flex_1()
+                                                .truncate()
+                                                .child(SharedString::from(t.label)),
+                                        )
+                                        .when(sel, |r| {
+                                            r.child(icon(icons::CHECK, 13.0, rgb(accent)))
+                                        })
+                                })),
                         ),
                 )
             }
+            ActivePopover::None | ActivePopover::Settings => None,
         }
+    }
+
+    // =========================================================================
+    // Centered Luxury Settings Modal (Accent Themes + Performance Toggles + About)
+    // =========================================================================
+    fn render_settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = self.accent();
+        let accent_ink = self.accent_ink();
+        let themes = [
+            AccentTheme::CinemaAmber,
+            AccentTheme::KineticEmerald,
+            AccentTheme::GlacierCyan,
+        ];
+        let cfg = &self.config;
+
+        div()
+            .id("settings-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0406_0AB8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.active_popover = ActivePopover::None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("settings-modal-card")
+                    .w(px(492.0))
+                    .p(px(24.0))
+                    .rounded(px(18.0))
+                    .bg(glass_surface())
+                    .border_1()
+                    .border_color(rgba(GLASS_BORDER_STRONG))
+                    .shadow(elevated_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Modal Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgba(accent_tint(accent, 0x20)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(icons::SETTINGS, 15.0, rgb(accent))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child("Saker 偏好设置"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("close-settings-btn")
+                                    .cursor_pointer()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(8.0))
+                                    .hover(|st| st.bg(rgba(0xFFFFFF1A)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_popover = ActivePopover::None;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(icon(icons::CLOSE, 14.0, rgb(TEXT_SECONDARY))),
+                            ),
+                    )
+                    // Official Accent Swatches
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("强调色 · OFFICIAL SAKER ACCENT"),
+                            )
+                            .child(div().flex().gap(px(10.0)).children(
+                                themes.into_iter().enumerate().map(|(i, th)| {
+                                    let active = cfg.accent == th;
+                                    div()
+                                        .id(("accent-swatch", i))
+                                        .flex_1()
+                                        .cursor_pointer()
+                                        .px(px(12.0))
+                                        .py(px(9.0))
+                                        .rounded(px(10.0))
+                                        .bg(if active {
+                                            rgb(th.hex())
+                                        } else {
+                                            rgb(SURFACE_SLATE)
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            rgb(th.hex())
+                                        } else {
+                                            rgba(GLASS_BORDER)
+                                        })
+                                        .hover(
+                                            |st| {
+                                                if active { st } else { st.bg(rgb(SURFACE_CARD)) }
+                                            },
+                                        )
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(7.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.config.accent = th;
+                                                save_config(&this.config);
+                                                this.show_osd(
+                                                    icons::SPARKLES,
+                                                    format!("强调色：{}", th.label()),
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(
+                                            div().w(px(10.0)).h(px(10.0)).rounded(px(5.0)).bg(
+                                                if active { rgb(th.ink()) } else { rgb(th.hex()) },
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if active {
+                                                    rgb(th.ink())
+                                                } else {
+                                                    rgb(TEXT_PRIMARY)
+                                                })
+                                                .child(th.label()),
+                                        )
+                                }),
+                            )),
+                    )
+                    // Performance & Playback Toggles with Crisp Vector Icons
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("性能与播放体验 · ENGINE"),
+                            )
+                            .child(self.setting_toggle_row(
+                                "sw-hq",
+                                icons::SPARKLES,
+                                "影院 HQ 画质 (Lanczos + 去色带)",
+                                "关闭时保持极速零拷贝最低功耗 (Q)",
+                                cfg.hq_mode,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(eng) = this.engine.as_ref() {
+                                        let next = eng.toggle_hq_mode();
+                                        this.config.hq_mode = next;
+                                        save_config(&this.config);
+                                        this.snapshot.hq_mode = next;
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(self.setting_toggle_row(
+                                "sw-dr",
+                                icons::GAUGE,
+                                "高刷屏无抖动锁帧 (Display-Resample)",
+                                "对齐 120Hz/144Hz VSync 消除 24p 抖动 (R)",
+                                cfg.display_resample,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(eng) = this.engine.as_ref() {
+                                        let next = eng.toggle_display_resample();
+                                        this.config.display_resample = next;
+                                        save_config(&this.config);
+                                        this.snapshot.display_resample = next;
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(self.setting_toggle_row(
+                                "sw-wasapi",
+                                icons::AUDIO_LINES,
+                                "WASAPI 独占音频直通",
+                                "绕过系统混音器输出无损原声 (E)",
+                                cfg.audio_exclusive,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(eng) = this.engine.as_ref() {
+                                        let next = eng.toggle_audio_exclusive();
+                                        this.config.audio_exclusive = next;
+                                        save_config(&this.config);
+                                        this.snapshot.audio_exclusive = next;
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(self.setting_toggle_row(
+                                "sw-resume",
+                                icons::CLOCK,
+                                "自动记忆并恢复上次观看进度",
+                                "下次打开影片自动续播至离开位置",
+                                cfg.auto_resume,
+                                cx.listener(|this, _, _, cx| {
+                                    this.config.auto_resume = !this.config.auto_resume;
+                                    save_config(&this.config);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(self.setting_toggle_row(
+                                "sw-folder",
+                                icons::LAYERS,
+                                "同目录剧集自动加入播放队列",
+                                "打开本地视频时自动扫描同文件夹其余影片",
+                                cfg.auto_folder_playlist,
+                                cx.listener(|this, _, _, cx| {
+                                    this.config.auto_folder_playlist =
+                                        !this.config.auto_folder_playlist;
+                                    save_config(&this.config);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )),
+                    )
+                    // Integrated About Saker Card
+                    .child(
+                        div()
+                            .p(px(13.0))
+                            .rounded(px(12.0))
+                            .bg(rgb(SURFACE_SLATE))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF16))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(11.0))
+                                    .child(
+                                        img(ImageSource::Image(self.mark_amber.clone()))
+                                            .w(px(34.0))
+                                            .h(px(34.0)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                    .child("Saker v0.2.0 · Zero-Copy Cinema"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child("Rust · GPUI · libmpv · GPL-3.0"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("default-app-btn")
+                                    .cursor_pointer()
+                                    .px(px(13.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(accent))
+                                    .hover(|st| st.opacity(0.9))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(accent_ink))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        let _ = std::process::Command::new("cmd")
+                                            .args([
+                                                "/C",
+                                                "start",
+                                                "ms-settings:defaultapps?registeredAppUser=Saker",
+                                            ])
+                                            .spawn();
+                                        cx.stop_propagation();
+                                    })
+                                    .child("设为默认播放器"),
+                            ),
+                    ),
+            )
     }
 
     fn setting_toggle_row(
         &self,
         id: &'static str,
+        icon_path: &'static str,
         title: &'static str,
         subtitle: &'static str,
         is_on: bool,
@@ -2522,7 +3080,9 @@ impl PlayerView {
             .py(px(9.0))
             .rounded(px(10.0))
             .bg(rgb(SURFACE_SLATE))
-            .hover(|st| st.bg(rgb(SURFACE_CARD)))
+            .border_1()
+            .border_color(rgba(0xFFFFFF10))
+            .hover(|st| st.bg(rgb(SURFACE_CARD)).border_color(rgba(GLASS_BORDER)))
             .flex()
             .items_center()
             .justify_between()
@@ -2531,40 +3091,77 @@ impl PlayerView {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(1.0))
+                    .items_center()
+                    .gap(px(11.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(title),
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .bg(rgba(if is_on {
+                                accent_tint(accent, 0x1E)
+                            } else {
+                                0xFFFFFF0D
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(
+                                icon_path,
+                                14.0,
+                                if is_on {
+                                    rgb(accent)
+                                } else {
+                                    rgb(TEXT_SECONDARY)
+                                },
+                            )),
                     )
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(subtitle)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(subtitle),
+                            ),
+                    ),
             )
             // Fluent Pill Toggle Switch
             .child(
                 div()
                     .w(px(38.0))
-                    .h(px(20.0))
+                    .h(px(21.0))
                     .px(px(3.0))
+                    .flex_shrink_0()
                     .rounded(px(999.0))
-                    .bg(if is_on { rgb(accent) } else { rgba(0xFFFFFF24) })
+                    .bg(if is_on { rgb(accent) } else { rgba(0xFFFFFF22) })
                     .flex()
                     .items_center()
                     .when(is_on, gpui::Styled::justify_end)
                     .child(
                         div()
-                            .w(px(14.0))
-                            .h(px(14.0))
-                            .rounded(px(7.0))
-                            .bg(rgb(0xFFFFFF)),
+                            .w(px(15.0))
+                            .h(px(15.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(0xFFFFFF))
+                            .shadow(subtle_shadow()),
                     ),
             )
     }
 
     // =========================================================================
-    // Top Optical Chrome (Vignette + Pills + 100% Working Win11 Min/Max/Close)
+    // Top Optical Chrome (Vignette + Technical Pills + Pixel-Exact Win11 Captions)
     // =========================================================================
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.snapshot;
@@ -2604,12 +3201,12 @@ impl PlayerView {
             .top_0()
             .left_0()
             .right_0()
-            .h(px(if s.has_media { 92.0 } else { 44.0 }))
+            .h(px(if s.has_media { 100.0 } else { 44.0 }))
             .when(s.has_media, |el| {
                 el.bg(linear_gradient(
                     180.0,
-                    linear_color_stop(rgba(0x05070CC4), 0.0),
-                    linear_color_stop(rgba(0x05070C00), 1.0),
+                    linear_color_stop(rgba(0x0507_0CD2), 0.0),
+                    linear_color_stop(rgba(0x0507_0C00), 1.0),
                 ))
             })
             .child(
@@ -2633,12 +3230,13 @@ impl PlayerView {
                                     div()
                                         .id("back-welcome-btn")
                                         .cursor_pointer()
-                                        .px(px(6.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded(px(7.0))
                                         .hover(|st| st.bg(rgba(0xFFFFFF1C)))
-                                        .text_xs()
-                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
@@ -2646,7 +3244,7 @@ impl PlayerView {
                                                 cx.stop_propagation();
                                             }),
                                         )
-                                        .child("←"),
+                                        .child(icon(icons::BACK, 14.0, rgb(TEXT_SECONDARY))),
                                 )
                             })
                             .child(
@@ -2656,9 +3254,9 @@ impl PlayerView {
                             )
                             .child(
                                 div()
-                                    .max_w(px(420.0))
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .max_w(px(440.0))
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
                                     .truncate()
                                     .child(SharedString::from(title)),
@@ -2666,50 +3264,70 @@ impl PlayerView {
                             .when_some(chapter_pill, |el, ch| {
                                 el.child(
                                     div()
-                                        .px(px(8.0))
-                                        .py(px(2.0))
+                                        .px(px(9.0))
+                                        .py(px(3.0))
                                         .rounded(px(999.0))
-                                        .bg(rgba(0xFFFFFF1A))
+                                        .bg(rgba(0x0E12_1BB0))
                                         .border_1()
-                                        .border_color(rgba(0xFFFFFF1A))
-                                        .text_xs()
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .max_w(px(180.0))
-                                        .truncate()
-                                        .child(SharedString::from(ch)),
+                                        .border_color(rgba(GLASS_BORDER))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .max_w(px(200.0))
+                                        .child(
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(5.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(3.0))
+                                                .bg(rgb(accent)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .truncate()
+                                                .child(SharedString::from(ch)),
+                                        ),
                                 )
                             })
                             .when_some(spec_badge, |el, b| {
                                 el.child(
                                     div()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
                                         .rounded(px(6.0))
-                                        .bg(rgba(0xFFFFFF16))
+                                        .bg(rgba(accent_tint(accent, 0x1A)))
                                         .border_1()
-                                        .border_color(rgba(0xFFFFFF18))
-                                        .text_xs()
+                                        .border_color(rgba(accent_tint(accent, 0x36)))
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(accent))
                                         .child(SharedString::from(b)),
                                 )
                             }),
                     )
-                    // Right: Utility Pills + Explicit Win11 Min/Max/Close (100% reliable in all modes!)
+                    // Right: Pure-Icon Utility Controls + Native Win11 1px Caption Buttons
                     .child(
                         div()
                             .h_full()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .when(self.is_pip, |el| {
                                 el.child(
                                     div()
                                         .id("exit-pip-top-btn")
                                         .cursor_pointer()
                                         .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
+                                        .h(px(28.0))
+                                        .rounded(px(8.0))
                                         .bg(rgb(accent))
+                                        .hover(|st| st.opacity(0.9))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(rgb(self.accent_ink()))
@@ -2720,61 +3338,27 @@ impl PlayerView {
                                                 cx.stop_propagation();
                                             }),
                                         )
-                                        .child("↩ 返回主窗口"),
+                                        .child(icon(icons::PIP_EXIT, 13.0, rgb(self.accent_ink())))
+                                        .child("返回主窗口"),
                                 )
                             })
                             .when(s.has_media && !self.is_pip, |el| {
                                 el.child(
                                     div()
-                                        .id("top-drawer-btn")
-                                        .cursor_pointer()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(8.0))
-                                        .bg(rgba(if self.drawer_open {
-                                            0xFFFFFF24
-                                        } else {
-                                            0xFFFFFF14
-                                        }))
-                                        .border_1()
-                                        .border_color(rgba(GLASS_BORDER))
-                                        .hover(|st| st.bg(rgba(0xFFFFFF28)))
-                                        .text_xs()
-                                        .text_color(if self.drawer_open {
-                                            rgb(accent)
-                                        } else {
-                                            rgb(TEXT_PRIMARY)
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.toggle_drawer(cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child("☰ 章节"),
-                                )
-                                .child(
-                                    div()
                                         .id("stats-pill-btn")
                                         .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(4.0))
+                                        .w(px(32.0))
+                                        .h(px(30.0))
                                         .rounded(px(8.0))
                                         .bg(rgba(if self.show_stats {
-                                            0xFFFFFF24
+                                            accent_tint(accent, 0x22)
                                         } else {
-                                            0xFFFFFF14
+                                            0x0000_0000
                                         }))
-                                        .border_1()
-                                        .border_color(rgba(GLASS_BORDER))
-                                        .hover(|st| st.bg(rgba(0xFFFFFF28)))
-                                        .text_xs()
-                                        .text_color(if self.show_stats {
-                                            rgb(accent)
-                                        } else {
-                                            rgb(TEXT_PRIMARY)
-                                        })
+                                        .hover(|st| st.bg(rgba(0xFFFFFF1C)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
@@ -2792,26 +3376,33 @@ impl PlayerView {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child("Stats"),
+                                        .child(icon(
+                                            icons::ACTIVITY,
+                                            15.0,
+                                            if self.show_stats {
+                                                rgb(accent)
+                                            } else {
+                                                rgb(TEXT_PRIMARY)
+                                            },
+                                        )),
                                 )
                             })
                             .child(
                                 div()
                                     .id("settings-gear-btn")
                                     .cursor_pointer()
-                                    .w(px(34.0))
-                                    .h(px(32.0))
+                                    .w(px(32.0))
+                                    .h(px(30.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgba(if self.active_popover == ActivePopover::Settings {
+                                        accent_tint(accent, 0x22)
+                                    } else {
+                                        0x0000_0000
+                                    }))
+                                    .hover(|st| st.bg(rgba(0xFFFFFF1C)))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(6.0))
-                                    .hover(|st| st.bg(rgba(0xFFFFFF1A)))
-                                    .text_sm()
-                                    .text_color(if self.active_popover == ActivePopover::Settings {
-                                        rgb(accent)
-                                    } else {
-                                        rgb(TEXT_PRIMARY)
-                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -2819,9 +3410,25 @@ impl PlayerView {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child("⚙"),
+                                    .child(icon(
+                                        icons::SETTINGS,
+                                        15.0,
+                                        if self.active_popover == ActivePopover::Settings {
+                                            rgb(accent)
+                                        } else {
+                                            rgb(TEXT_PRIMARY)
+                                        },
+                                    )),
                             )
-                            // Win11-exact caption buttons with explicit handlers (work in Fullscreen, PiP, Windowed!)
+                            // Hairline separator before Win11 Caption Cluster
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h(px(16.0))
+                                    .mx(px(4.0))
+                                    .bg(rgba(0xFFFFFF1A)),
+                            )
+                            // Native Win11 1px Vector Caption Buttons (100% reliable in Fullscreen, PiP, Windowed!)
                             .child(
                                 div()
                                     .id("win-min-btn")
@@ -2832,13 +3439,11 @@ impl PlayerView {
                                     .items_center()
                                     .justify_center()
                                     .hover(|st| st.bg(rgba(0xFFFFFF1C)))
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_PRIMARY))
                                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                         window.minimize_window();
                                         cx.stop_propagation();
                                     })
-                                    .child("—"),
+                                    .child(icon(icons::WIN_MIN, 12.0, rgb(TEXT_PRIMARY))),
                             )
                             .child(
                                 div()
@@ -2850,8 +3455,6 @@ impl PlayerView {
                                     .items_center()
                                     .justify_center()
                                     .hover(|st| st.bg(rgba(0xFFFFFF1C)))
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_PRIMARY))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
@@ -2866,11 +3469,15 @@ impl PlayerView {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(if window.is_maximized() || window.is_fullscreen() {
-                                        "❐"
-                                    } else {
-                                        "□"
-                                    }),
+                                    .child(icon(
+                                        if window.is_maximized() || window.is_fullscreen() {
+                                            icons::WIN_RESTORE
+                                        } else {
+                                            icons::WIN_MAX
+                                        },
+                                        12.0,
+                                        rgb(TEXT_PRIMARY),
+                                    )),
                             )
                             .child(
                                 div()
@@ -2882,8 +3489,6 @@ impl PlayerView {
                                     .items_center()
                                     .justify_center()
                                     .hover(|st| st.bg(rgb(0xE81123)))
-                                    .text_xs()
-                                    .text_color(rgb(0xFFFFFF))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
@@ -2891,19 +3496,27 @@ impl PlayerView {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child("✕"),
+                                    .child(icon(icons::WIN_CLOSE, 12.0, rgb(0xFFFFFF))),
                             ),
                     ),
             )
     }
 
     // =========================================================================
-    // Bottom Floating Glass Capsule OSC (FluentMPV signature polish!)
+    // Centered Floating Icon-Only Glass OSC Dock (IINA / Infuse / FluentMPV Craft)
     // =========================================================================
     fn render_bottom_osc(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.snapshot;
         let accent = self.accent();
         let duration = s.duration;
+        let win_w = f32::from(window.viewport_size().width);
+        let dock_w = self.osc_dock_width(win_w);
+        let inner_px = if self.is_pip {
+            PIP_INNER_PX
+        } else {
+            OSC_INNER_PX
+        };
+
         let live_pct = if duration > 0.1 {
             (s.position / duration).clamp(0.0, 1.0) as f32
         } else {
@@ -2915,8 +3528,13 @@ impl PlayerView {
         } else {
             s.position
         };
-        let time_label = format!("{} / {}", format_time(display_secs), format_time(duration));
-        let speed_label = format!("{:.2}×", s.speed);
+        let cur_time_str = format_time(display_secs);
+        let dur_time_str = format_time(duration);
+        let speed_label = if (s.speed - s.speed.round()).abs() < 0.01 {
+            format!("{:.0}×", s.speed)
+        } else {
+            format!("{:.2}×", s.speed)
+        };
         let vol_ratio = if s.is_muted {
             0.0_f32
         } else {
@@ -2940,17 +3558,31 @@ impl PlayerView {
             Vec::new()
         };
 
-        let osc_btn = |id: &'static str, text: &'static str| {
+        let icon_btn = |id: &'static str, path: &'static str, size_px: f32, active: bool| {
             div()
                 .id(id)
                 .cursor_pointer()
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .hover(|st| st.bg(rgba(0xFFFFFF1E)))
-                .text_xs()
-                .text_color(rgb(TEXT_PRIMARY))
-                .child(text)
+                .w(px(34.0))
+                .h(px(32.0))
+                .rounded(px(9.0))
+                .bg(rgba(if active {
+                    accent_tint(accent, 0x22)
+                } else {
+                    0x0000_0000
+                }))
+                .hover(|st| st.bg(rgba(0xFFFFFF1C)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(
+                    path,
+                    size_px,
+                    if active {
+                        rgb(accent)
+                    } else {
+                        rgb(TEXT_PRIMARY)
+                    },
+                ))
         };
 
         div()
@@ -2958,53 +3590,75 @@ impl PlayerView {
             .bottom_0()
             .left_0()
             .right_0()
-            .h(px(136.0))
+            .h(px(if self.is_pip { 112.0 } else { 150.0 }))
             .bg(linear_gradient(
                 0.0,
-                linear_color_stop(rgba(0x05070CC8), 0.0),
-                linear_color_stop(rgba(0x05070C00), 1.0),
+                linear_color_stop(rgba(0x0507_0CE0), 0.0),
+                linear_color_stop(rgba(0x0507_0C00), 1.0),
             ))
             .flex()
-            .flex_col()
-            .justify_end()
-            .pb(px(18.0))
-            .px(px(if self.is_pip { 12.0 } else { 36.0 }))
+            .items_end()
+            .justify_center()
+            .pb(px(if self.is_pip { 12.0 } else { 20.0 }))
             .child(
                 div()
                     .id("bottom-osc-capsule")
                     .relative()
-                    .w_full()
-                    .px(px(18.0))
-                    .py(px(11.0))
-                    .rounded(px(16.0))
-                    .bg(rgba(GLASS_BG))
+                    .w(px(dock_w))
+                    .px(px(inner_px))
+                    .py(px(if self.is_pip { 10.0 } else { 12.0 }))
+                    .rounded(px(if self.is_pip { 14.0 } else { 18.0 }))
+                    .bg(glass_surface())
                     .border_1()
                     .border_color(rgba(GLASS_BORDER))
+                    .shadow(elevated_shadow())
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(9.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Hover Timestamp Preview Pill right above seekbar!
+                    // Dock-Anchored Popovers (Speed / Tracks) — always perfectly aligned!
+                    .when_some(self.render_dock_popover(cx), gpui::ParentElement::child)
+                    // Hover Timestamp + Chapter Preview Pill right above seekbar
                     .when_some(hover_ratio.filter(|_| duration > 1.0), |el, hr| {
-                        let preview_str = format_time(f64::from(hr) * duration);
+                        let hover_secs = f64::from(hr) * duration;
+                        let preview_str = format_time(hover_secs);
+                        let ch_name = self.chapter_title_at(hover_secs).map(ToString::to_string);
                         el.child(
                             div()
                                 .absolute()
-                                .top(px(-30.0))
-                                .left(gpui::relative(hr.clamp(0.04, 0.92)))
-                                .px(px(9.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .bg(rgba(DRAWER_BG))
+                                .top(px(-36.0))
+                                .left(gpui::relative(hr.clamp(0.03, 0.84)))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(8.0))
+                                .bg(glass_surface())
                                 .border_1()
-                                .border_color(rgba(GLASS_BORDER))
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(accent))
-                                .child(SharedString::from(preview_str)),
+                                .border_color(rgba(GLASS_BORDER_STRONG))
+                                .shadow(subtle_shadow())
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(accent))
+                                        .child(SharedString::from(preview_str)),
+                                )
+                                .when_some(ch_name, |pill, title| {
+                                    pill.child(
+                                        div()
+                                            .max_w(px(160.0))
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .child(SharedString::from(title)),
+                                    )
+                                }),
                         )
                     })
-                    // Interactive Scrubbable Seekbar with Chapter Ticks & Glowing Thumb
+                    // Row 1: Scrubbable Timeline with Chapter Ticks & Elevated Thumb
                     .child(
                         div()
                             .id("seekbar-hit")
@@ -3014,9 +3668,9 @@ impl PlayerView {
                             .flex()
                             .items_center()
                             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                                let win_w = f32::from(window.viewport_size().width);
+                                let w = f32::from(window.viewport_size().width);
                                 let rel =
-                                    this.seek_ratio_from_window_x(win_w, f32::from(ev.position.x));
+                                    this.seek_ratio_from_window_x(w, f32::from(ev.position.x));
                                 this.seek_hover_ratio = Some(rel);
                                 this.wake_chrome(cx);
                                 cx.notify();
@@ -3024,9 +3678,9 @@ impl PlayerView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    let win_w = f32::from(window.viewport_size().width);
-                                    let rel = this
-                                        .seek_ratio_from_window_x(win_w, f32::from(ev.position.x));
+                                    let w = f32::from(window.viewport_size().width);
+                                    let rel =
+                                        this.seek_ratio_from_window_x(w, f32::from(ev.position.x));
                                     this.is_dragging_seek = true;
                                     this.seek_drag_ratio = Some(rel);
                                     if duration > 0.1
@@ -3045,8 +3699,8 @@ impl PlayerView {
                                     .w_full()
                                     .h(px(if track_thick { 6.0 } else { 4.0 }))
                                     .rounded(px(3.0))
-                                    .bg(rgba(0xFFFFFF2A))
-                                    // Subtle hover track highlight
+                                    .bg(rgba(0xFFFFFF24))
+                                    // Subtle hover preview highlight
                                     .when_some(hover_ratio, |bar, hr| {
                                         bar.child(
                                             div()
@@ -3067,7 +3721,7 @@ impl PlayerView {
                                             .rounded(px(3.0))
                                             .bg(rgb(accent)),
                                     )
-                                    // Chapter Tick Breaks
+                                    // Chapter Notch Breaks
                                     .children(chapters_for_ticks.into_iter().map(|r| {
                                         div()
                                             .absolute()
@@ -3077,72 +3731,84 @@ impl PlayerView {
                                             .w(px(2.0))
                                             .bg(rgb(CANVAS_VOID))
                                     }))
-                                    // Scrubber Thumb Dot
+                                    // Elevated Scrubber Thumb
                                     .when(track_thick, |bar| {
                                         bar.child(
                                             div()
                                                 .absolute()
-                                                .top(px(-3.0))
+                                                .top(px(-3.5))
                                                 .left(gpui::relative(display_pct))
-                                                .ml(px(-6.0))
-                                                .w(px(12.0))
-                                                .h(px(12.0))
-                                                .rounded(px(6.0))
+                                                .ml(px(-6.5))
+                                                .w(px(13.0))
+                                                .h(px(13.0))
+                                                .rounded(px(7.0))
                                                 .bg(rgb(0xFFFFFF))
                                                 .border_2()
-                                                .border_color(rgb(accent)),
+                                                .border_color(rgb(accent))
+                                                .shadow(subtle_shadow()),
                                         )
                                     }),
                             ),
                     )
-                    // Main Control Bar
+                    // Row 2: Balanced Icon-Only Controls
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            // Left Transport + Volume + Tabular Timecode
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(4.0))
                                     .when(has_queue && !self.is_pip, |el| {
-                                        el.child(osc_btn("prev-ep", "⏮").on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.play_playlist_delta(-1, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
+                                        el.child(
+                                            icon_btn("prev-ep", icons::PREV, 15.0, false)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.play_playlist_delta(-1, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                        )
                                     })
                                     .when(!self.is_pip, |el| {
-                                        el.child(osc_btn("seek-back", "↺10").on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(eng) = this.engine.as_ref() {
-                                                    eng.seek_relative(-10.0);
-                                                    this.show_osd("-10s", cx);
-                                                }
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
+                                        el.child(
+                                            icon_btn("seek-back", icons::REWIND_10, 20.0, false)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        if let Some(eng) = this.engine.as_ref() {
+                                                            eng.seek_relative(-10.0);
+                                                            this.show_osd(
+                                                                icons::REWIND_10,
+                                                                "-10s",
+                                                                cx,
+                                                            );
+                                                        }
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                        )
                                     })
-                                    // Signature FluentMPV 38x38 Pure White Circular Play/Pause Button
+                                    // Signature 38x38 Pure-White Circular Play/Pause Button
                                     .child(
                                         div()
                                             .id("play-btn")
                                             .cursor_pointer()
-                                            .w(px(36.0))
-                                            .h(px(36.0))
-                                            .rounded(px(18.0))
+                                            .mx(px(2.0))
+                                            .w(px(38.0))
+                                            .h(px(38.0))
+                                            .rounded(px(19.0))
                                             .bg(rgb(0xFFFFFF))
-                                            .hover(|st| st.bg(rgb(0xE8ECF2)))
+                                            .hover(|st| st.bg(rgb(0xE8EEF5)))
+                                            .shadow(subtle_shadow())
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(CANVAS_VOID))
+                                            .when(s.is_paused, |b| b.pl(px(1.5)))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -3153,70 +3819,85 @@ impl PlayerView {
                                                     cx.stop_propagation();
                                                 }),
                                             )
-                                            .child(if s.is_paused { "▶" } else { "❚❚" }),
+                                            .child(icon(
+                                                if s.is_paused {
+                                                    icons::PLAY
+                                                } else {
+                                                    icons::PAUSE
+                                                },
+                                                16.0,
+                                                rgb(CANVAS_VOID),
+                                            )),
                                     )
                                     .when(!self.is_pip, |el| {
-                                        el.child(osc_btn("seek-fwd", "↻30").on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(eng) = this.engine.as_ref() {
-                                                    eng.seek_relative(30.0);
-                                                    this.show_osd("+30s", cx);
-                                                }
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
+                                        el.child(
+                                            icon_btn("seek-fwd", icons::FORWARD_30, 20.0, false)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        if let Some(eng) = this.engine.as_ref() {
+                                                            eng.seek_relative(30.0);
+                                                            this.show_osd(
+                                                                icons::FORWARD_30,
+                                                                "+30s",
+                                                                cx,
+                                                            );
+                                                        }
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                        )
                                     })
                                     .when(has_queue && !self.is_pip, |el| {
-                                        el.child(osc_btn("next-ep", "⏭").on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.play_playlist_delta(1, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
+                                        el.child(
+                                            icon_btn("next-ep", icons::NEXT, 15.0, false)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.play_playlist_delta(1, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                        )
                                     })
-                                    // Mute Button + Interactive Volume Slider
+                                    // Subtle Vertical Divider + Dynamic Volume Cluster
                                     .when(!self.is_pip, |el| {
                                         el.child(
                                             div()
-                                                .ml(px(4.0))
+                                                .w(px(1.0))
+                                                .h(px(18.0))
+                                                .mx(px(5.0))
+                                                .bg(rgba(0xFFFFFF18)),
+                                        )
+                                        .child(
+                                            div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(5.0))
                                                 .child(
-                                                    div()
-                                                        .id("mute-btn")
-                                                        .cursor_pointer()
-                                                        .px(px(6.0))
-                                                        .py(px(5.0))
-                                                        .rounded(px(7.0))
-                                                        .hover(|st| st.bg(rgba(0xFFFFFF1A)))
-                                                        .text_sm()
-                                                        .text_color(rgb(TEXT_PRIMARY))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                if let Some(eng) =
-                                                                    this.engine.as_ref()
-                                                                {
-                                                                    eng.toggle_mute();
-                                                                }
-                                                                cx.stop_propagation();
-                                                            }),
-                                                        )
-                                                        .child(if s.is_muted || s.volume < 1.0 {
-                                                            "🔇"
-                                                        } else {
-                                                            "🔊"
+                                                    icon_btn(
+                                                        "mute-btn",
+                                                        volume_icon_for(s.is_muted, s.volume),
+                                                        16.0,
+                                                        s.is_muted,
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            if let Some(eng) = this.engine.as_ref()
+                                                            {
+                                                                eng.toggle_mute();
+                                                            }
+                                                            cx.stop_propagation();
                                                         }),
+                                                    ),
                                                 )
                                                 .child(
                                                     div()
                                                         .id("vol-slider")
                                                         .cursor_pointer()
-                                                        .w(px(76.0))
-                                                        .h(px(16.0))
+                                                        .w(px(74.0))
+                                                        .h(px(18.0))
                                                         .flex()
                                                         .items_center()
                                                         .on_mouse_down(
@@ -3242,7 +3923,7 @@ impl PlayerView {
                                                                 .w_full()
                                                                 .h(px(4.0))
                                                                 .rounded(px(2.0))
-                                                                .bg(rgba(0xFFFFFF2A))
+                                                                .bg(rgba(0xFFFFFF24))
                                                                 .child(
                                                                     div()
                                                                         .h_full()
@@ -3263,45 +3944,67 @@ impl PlayerView {
                                                                         .w(px(10.0))
                                                                         .h(px(10.0))
                                                                         .rounded(px(5.0))
-                                                                        .bg(rgb(0xFFFFFF)),
+                                                                        .bg(rgb(0xFFFFFF))
+                                                                        .shadow(subtle_shadow()),
                                                                 ),
                                                         ),
                                                 ),
                                         )
                                     })
+                                    // Two-Tone Tabular Timecode (Zero Horizontal Jitter!)
                                     .child(
                                         div()
-                                            .ml(px(8.0))
-                                            .text_xs()
-                                            .text_color(rgb(TEXT_SECONDARY))
-                                            .child(SharedString::from(time_label)),
+                                            .ml(px(10.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(12.0))
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                    .child(SharedString::from(cur_time_str)),
+                                            )
+                                            .child(div().text_color(rgba(0xFFFFFF44)).child("/"))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child(SharedString::from(dur_time_str)),
+                                            ),
                                     ),
                             )
-                            // Right Controls
+                            // Right Pure-Icon Controls Cluster
                             .when(!self.is_pip, |el| {
+                                let speed_active = self.active_popover == ActivePopover::Speed
+                                    || (s.speed - 1.0).abs() > 0.05;
+                                let tracks_active = self.active_popover == ActivePopover::Tracks;
                                 el.child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
+                                        .gap(px(4.0))
+                                        // Speed Pill
                                         .child(
                                             div()
                                                 .id("speed-btn")
                                                 .cursor_pointer()
                                                 .px(px(9.0))
-                                                .py(px(5.0))
-                                                .rounded(px(8.0))
-                                                .bg(rgba(
-                                                    if self.active_popover == ActivePopover::Speed {
-                                                        0xFFFFFF20
-                                                    } else {
-                                                        0x00000000
-                                                    },
-                                                ))
-                                                .hover(|st| st.bg(rgba(0xFFFFFF1E)))
+                                                .h(px(32.0))
+                                                .rounded(px(9.0))
+                                                .bg(rgba(if speed_active {
+                                                    accent_tint(accent, 0x22)
+                                                } else {
+                                                    0x0000_0000
+                                                }))
+                                                .hover(|st| st.bg(rgba(0xFFFFFF1C)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .font_family(FONT_MONO)
                                                 .text_xs()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(if (s.speed - 1.0).abs() > 0.05 {
+                                                .text_color(if speed_active {
                                                     rgb(accent)
                                                 } else {
                                                     rgb(TEXT_PRIMARY)
@@ -3318,25 +4021,24 @@ impl PlayerView {
                                                 )
                                                 .child(SharedString::from(speed_label)),
                                         )
+                                        // Subtitles & Audio Tracks Icon with Active Accent Dot
                                         .child(
                                             div()
                                                 .id("tracks-btn")
                                                 .relative()
                                                 .cursor_pointer()
-                                                .px(px(9.0))
-                                                .py(px(5.0))
-                                                .rounded(px(8.0))
-                                                .bg(rgba(
-                                                    if self.active_popover == ActivePopover::Tracks
-                                                    {
-                                                        0xFFFFFF20
-                                                    } else {
-                                                        0x00000000
-                                                    },
-                                                ))
-                                                .hover(|st| st.bg(rgba(0xFFFFFF1E)))
-                                                .text_xs()
-                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .w(px(34.0))
+                                                .h(px(32.0))
+                                                .rounded(px(9.0))
+                                                .bg(rgba(if tracks_active {
+                                                    accent_tint(accent, 0x22)
+                                                } else {
+                                                    0x0000_0000
+                                                }))
+                                                .hover(|st| st.bg(rgba(0xFFFFFF1C)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
@@ -3347,13 +4049,21 @@ impl PlayerView {
                                                         cx.stop_propagation();
                                                     }),
                                                 )
-                                                .child("字幕/音轨")
+                                                .child(icon(
+                                                    icons::SUBTITLES,
+                                                    17.0,
+                                                    if tracks_active {
+                                                        rgb(accent)
+                                                    } else {
+                                                        rgb(TEXT_PRIMARY)
+                                                    },
+                                                ))
                                                 .when(has_active_sub, |btn| {
                                                     btn.child(
                                                         div()
                                                             .absolute()
-                                                            .bottom(px(3.0))
-                                                            .right(px(3.0))
+                                                            .bottom(px(4.0))
+                                                            .right(px(5.0))
                                                             .w(px(5.0))
                                                             .h(px(5.0))
                                                             .rounded(px(3.0))
@@ -3361,17 +4071,44 @@ impl PlayerView {
                                                     )
                                                 }),
                                         )
-                                        .child(osc_btn("pip-btn", "画中画").on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.toggle_pip(cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
+                                        // Chapters & Queue Drawer Icon
                                         .child(
-                                            osc_btn(
+                                            icon_btn(
+                                                "osc-drawer-btn",
+                                                icons::CHAPTERS,
+                                                17.0,
+                                                self.drawer_open,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_drawer(cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            ),
+                                        )
+                                        // Picture-in-Picture Icon
+                                        .child(
+                                            icon_btn("pip-btn", icons::PIP_ENTER, 17.0, false)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.toggle_pip(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                        )
+                                        // Fullscreen Toggle Icon
+                                        .child(
+                                            icon_btn(
                                                 "fs-btn",
-                                                if is_fs { "退出全屏" } else { "全屏" },
+                                                if is_fs {
+                                                    icons::FS_EXIT
+                                                } else {
+                                                    icons::FS_ENTER
+                                                },
+                                                16.0,
+                                                is_fs,
                                             )
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -3400,16 +4137,18 @@ impl Focusable for PlayerView {
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_media = self.snapshot.has_media;
+        let accent = self.accent();
         let show_chrome = self.show_chrome
             || !has_media
             || self.snapshot.is_paused
             || self.drawer_open
             || self.active_popover != ActivePopover::None;
-        let osd = self.osd_text.as_ref().map(|(s, _)| s.clone());
+        let osd = self.osd.clone();
 
         div()
             .id("saker-root")
             .track_focus(&self.focus_handle)
+            .font_family(FONT_UI)
             .size_full()
             .relative()
             .bg(if has_media {
@@ -3442,13 +4181,18 @@ impl Render for PlayerView {
                         eng.set_volume(next);
                     }
                     this.snapshot.volume = next;
-                    this.show_osd(format!("音量 {next:.0}%"), cx);
+                    this.show_osd_bar(
+                        volume_icon_for(false, next),
+                        format!("音量 {next:.0}%"),
+                        (next / 150.0) as f32,
+                        cx,
+                    );
                     return;
                 }
                 if this.is_dragging_stats {
                     let win_size = window.viewport_size();
-                    let max_x = (f32::from(win_size.width) - 480.0).max(0.0);
-                    let max_y = (f32::from(win_size.height) - 240.0).max(46.0);
+                    let max_x = (f32::from(win_size.width) - 492.0).max(0.0);
+                    let max_y = (f32::from(win_size.height) - 260.0).max(46.0);
                     this.stats_pos = (
                         (f32::from(ev.position.x) - this.stats_drag_anchor.0).clamp(8.0, max_x),
                         (f32::from(ev.position.y) - this.stats_drag_anchor.1).clamp(46.0, max_y),
@@ -3457,7 +4201,7 @@ impl Render for PlayerView {
                     return;
                 }
                 if this.seek_hover_ratio.is_some()
-                    && f32::from(ev.position.y) < f32::from(window.viewport_size().height) - 110.0
+                    && f32::from(ev.position.y) < f32::from(window.viewport_size().height) - 115.0
                 {
                     this.seek_hover_ratio = None;
                     cx.notify();
@@ -3496,7 +4240,12 @@ impl Render for PlayerView {
                     let delta = if dy > 0.0 { 5.0 } else { -5.0 };
                     eng.adjust_volume(delta);
                     let v = (this.snapshot.volume + delta).clamp(0.0, 150.0);
-                    this.show_osd(format!("音量 {v:.0}%"), cx);
+                    this.show_osd_bar(
+                        volume_icon_for(false, v),
+                        format!("音量 {v:.0}%"),
+                        (v / 150.0) as f32,
+                        cx,
+                    );
                 }
             }))
             // Dedicated Video Click Layer (starts below 44px Top Bar so Titlebar Drag/Min/Max/Close NEVER pause!)
@@ -3557,25 +4306,132 @@ impl Render for PlayerView {
                 el.child(self.render_stats_overlay(cx))
             })
             .when(show_chrome, |el| el.child(self.render_top_bar(window, cx)))
-            .when_some(self.render_active_popover(cx), gpui::ParentElement::child)
+            .when(self.active_popover == ActivePopover::Settings, |el| {
+                el.child(self.render_settings_modal(cx))
+            })
+            // Elevated Icon + Progress Bar OSD Pill
             .when_some(osd, |el, msg| {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(58.0))
+                        .top(px(56.0))
                         .right(px(22.0))
                         .px(px(14.0))
-                        .py(px(7.0))
+                        .py(px(8.0))
                         .rounded(px(999.0))
-                        .bg(rgba(GLASS_BG))
+                        .bg(glass_surface())
                         .border_1()
-                        .border_color(rgba(GLASS_BORDER))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child(SharedString::from(msg)),
+                        .border_color(rgba(GLASS_BORDER_STRONG))
+                        .shadow(subtle_shadow())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon(msg.icon_path, 14.0, rgb(accent)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child(SharedString::from(msg.text)),
+                        )
+                        .when_some(msg.bar_ratio, |pill, ratio| {
+                            pill.child(
+                                div()
+                                    .w(px(64.0))
+                                    .h(px(4.0))
+                                    .rounded(px(2.0))
+                                    .bg(rgba(0xFFFFFF24))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(ratio))
+                                            .rounded(px(2.0))
+                                            .bg(rgb(accent)),
+                                    ),
+                            )
+                        }),
                 )
             })
+    }
+}
+
+// =============================================================================
+// Visual Craft Helpers (Single-Pass GPU Glass & Elevation — Zero Perf Loss)
+// =============================================================================
+
+fn glass_surface() -> Background {
+    linear_gradient(
+        180.0,
+        linear_color_stop(rgba(0x161D_2BEC), 0.0),
+        linear_color_stop(rgba(0x0B0F_18F2), 1.0),
+    )
+}
+
+fn elevated_shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.62),
+            offset: point(px(0.0), px(16.0)),
+            blur_radius: px(40.0),
+            spread_radius: px(-6.0),
+        },
+        BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.44),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(-2.0),
+        },
+    ]
+}
+
+fn subtle_shadow() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: hsla(0.0, 0.0, 0.0, 0.48),
+        offset: point(px(0.0), px(6.0)),
+        blur_radius: px(18.0),
+        spread_radius: px(-3.0),
+    }]
+}
+
+fn accent_glow(accent_hex: u32) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: Hsla::from(rgba(accent_tint(accent_hex, 0x45))),
+        offset: point(px(0.0), px(8.0)),
+        blur_radius: px(24.0),
+        spread_radius: px(-4.0),
+    }]
+}
+
+const fn accent_tint(hex: u32, alpha: u32) -> u32 {
+    (hex << 8) | (alpha & 0xFF)
+}
+
+/// Zero-I/O filename optical badge extraction (4K / HDR / DV / Atmos) for Welcome cards.
+fn detect_media_badges(path: &str) -> Vec<&'static str> {
+    let up = path.to_ascii_uppercase();
+    let mut badges = Vec::with_capacity(2);
+    if up.contains("2160P") || up.contains("4K") || up.contains("UHD") {
+        badges.push("4K");
+    } else if up.contains("1080P") {
+        badges.push("1080P");
+    }
+    if up.contains("DOLBY") || up.contains(".DV.") || up.contains("DOVI") {
+        badges.push("DV");
+    } else if up.contains("HDR") {
+        badges.push("HDR");
+    } else if up.contains("ATMOS") {
+        badges.push("ATMOS");
+    }
+    badges
+}
+
+fn volume_icon_for(muted: bool, volume: f64) -> &'static str {
+    if muted || volume < 1.0 {
+        icons::VOL_MUTE
+    } else if volume <= 60.0 {
+        icons::VOL_LOW
+    } else {
+        icons::VOL_HIGH
     }
 }
 
