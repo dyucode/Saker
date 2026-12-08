@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 const VIDEO_EXTS: &[&str] = &[
@@ -44,6 +44,7 @@ pub struct HotPlaybackState {
     pub speed_bits: AtomicU64,
     pub video_width: AtomicU32,
     pub video_height: AtomicU32,
+    pub current_chapter: AtomicI64,
     pub hq_mode: AtomicBool,
     pub audio_exclusive: AtomicBool,
     pub display_resample: AtomicBool,
@@ -61,6 +62,7 @@ impl HotPlaybackState {
             speed_bits: AtomicU64::new(1.0f64.to_bits()),
             video_width: AtomicU32::new(0),
             video_height: AtomicU32::new(0),
+            current_chapter: AtomicI64::new(-1),
             hq_mode: AtomicBool::new(cfg.hq_mode),
             audio_exclusive: AtomicBool::new(cfg.audio_exclusive),
             display_resample: AtomicBool::new(cfg.display_resample),
@@ -111,6 +113,7 @@ pub struct PlaybackSnapshot {
     pub speed: f64,
     pub video_width: u32,
     pub video_height: u32,
+    pub current_chapter: i64,
     pub title: String,
     pub file_path: String,
     pub current_vo: String,
@@ -124,6 +127,7 @@ pub struct PlaybackSnapshot {
     pub display_fps: f64,
     pub dropped_frames: i64,
     pub video_bitrate_kbps: f64,
+    pub read_speed_kbs: f64,
     pub cache_ahead_secs: f64,
     pub av_sync: f64,
     pub cpu_percent: f32,
@@ -145,6 +149,7 @@ impl Default for PlaybackSnapshot {
             speed: 1.0,
             video_width: 0,
             video_height: 0,
+            current_chapter: -1,
             title: String::new(),
             file_path: String::new(),
             current_vo: "gpu-next".into(),
@@ -158,6 +163,7 @@ impl Default for PlaybackSnapshot {
             display_fps: 0.0,
             dropped_frames: 0,
             video_bitrate_kbps: 0.0,
+            read_speed_kbs: 0.0,
             cache_ahead_secs: 0.0,
             av_sync: 0.0,
             cpu_percent: 0.0,
@@ -196,6 +202,7 @@ pub struct MpvEngine {
     shutdown: Arc<AtomicBool>,
     pub hot: Arc<HotPlaybackState>,
     cold: Arc<Mutex<ColdMediaMetadata>>,
+    pending_resume_secs: Arc<Mutex<Option<f64>>>,
     metrics: Mutex<ProcessMetricsSampler>,
     event_thread: Option<JoinHandle<()>>,
 }
@@ -309,6 +316,7 @@ impl MpvEngine {
             lib.observe(handle, 12, "video-params/primaries", MPV_FORMAT_STRING);
             lib.observe(handle, 13, "video-params/gamma", MPV_FORMAT_STRING);
             lib.observe(handle, 14, "video-params/pixelformat", MPV_FORMAT_STRING);
+            lib.observe(handle, 15, "chapter", MPV_FORMAT_INT64);
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -317,12 +325,14 @@ impl MpvEngine {
             current_vo: "gpu-next".into(),
             ..Default::default()
         }));
+        let pending_resume_secs = Arc::new(Mutex::new(None));
 
         let ev_lib = lib.clone();
         let ev_handle = SendPtr(handle);
         let ev_shutdown = shutdown.clone();
         let ev_hot = hot.clone();
         let ev_cold = cold.clone();
+        let ev_resume = pending_resume_secs.clone();
         let ev_wake_tx = wake_tx;
         let event_thread = thread::Builder::new()
             .name("saker-mpv-events".into())
@@ -343,6 +353,16 @@ impl MpvEngine {
                         MPV_EVENT_SHUTDOWN => break,
                         MPV_EVENT_FILE_LOADED => {
                             ev_hot.has_media.store(true, Ordering::Release);
+                            if let Some(pos) = ev_resume.lock().take()
+                                && pos >= 5.0
+                            {
+                                let val = format!("{pos:.2}");
+                                // SAFETY: `raw_handle` is valid; universal seek-on-load resume works on every libmpv version.
+                                unsafe {
+                                    ev_lib
+                                        .command(raw_handle, &["seek", &val, "absolute", "exact"]);
+                                }
+                            }
                             set_display_keep_awake(!ev_hot.is_paused.load(Ordering::Relaxed));
                             let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                         }
@@ -405,6 +425,11 @@ impl MpvEngine {
                                     let h = unsafe { *prop.data.cast::<i64>() }.max(0) as u32;
                                     ev_hot.video_height.store(h, Ordering::Relaxed);
                                 }
+                                ("chapter", MPV_FORMAT_INT64) => {
+                                    // SAFETY: `MPV_FORMAT_INT64` carries a valid `i64` pointer.
+                                    let ch = unsafe { *prop.data.cast::<i64>() };
+                                    ev_hot.current_chapter.store(ch, Ordering::Relaxed);
+                                }
                                 ("media-title", MPV_FORMAT_STRING) => {
                                     // SAFETY: `MPV_FORMAT_STRING` carries `*const *const c_char`.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
@@ -457,9 +482,25 @@ impl MpvEngine {
             shutdown,
             hot,
             cold,
+            pending_resume_secs,
             metrics: Mutex::new(ProcessMetricsSampler::new()),
             event_thread: Some(event_thread),
         })
+    }
+
+    /// Immediately silences audio, stops playback, and signals `libmpv` to shut down asynchronously
+    /// without blocking the Win32 UI message pump.
+    pub fn stop_for_exit(&self) {
+        self.hot.is_paused.store(true, Ordering::SeqCst);
+        self.shutdown.store(true, Ordering::SeqCst);
+        // SAFETY: Valid `mpv_handle`; async commands never deadlock with the Win32 UI thread.
+        unsafe {
+            self.lib.set_prop_flag(self.handle.0, "mute", true);
+            self.lib.command(self.handle.0, &["stop"]);
+            self.lib.command(self.handle.0, &["quit"]);
+            (self.lib.mpv_wakeup)(self.handle.0);
+        }
+        set_display_keep_awake(false);
     }
 
     #[must_use]
@@ -475,6 +516,7 @@ impl MpvEngine {
             speed: self.hot.speed(),
             video_width: self.hot.video_width.load(Ordering::Relaxed),
             video_height: self.hot.video_height.load(Ordering::Relaxed),
+            current_chapter: self.hot.current_chapter.load(Ordering::Relaxed),
             hq_mode: self.hot.hq_mode.load(Ordering::Relaxed),
             audio_exclusive: self.hot.audio_exclusive.load(Ordering::Relaxed),
             display_resample: self.hot.display_resample.load(Ordering::Relaxed),
@@ -501,6 +543,7 @@ impl MpvEngine {
             display_fps,
             dropped,
             bitrate_bps,
+            read_bps,
             cache_ahead,
             av_sync,
         ) = unsafe {
@@ -518,6 +561,7 @@ impl MpvEngine {
                 self.lib.get_prop_double(h, "display-fps").unwrap_or(0.0),
                 self.lib.get_prop_i64(h, "frame-drop-count").unwrap_or(0),
                 self.lib.get_prop_double(h, "video-bitrate").unwrap_or(0.0),
+                self.lib.get_prop_double(h, "cache-speed").unwrap_or(0.0),
                 self.lib
                     .get_prop_double(h, "demuxer-cache-duration")
                     .unwrap_or(0.0),
@@ -532,6 +576,7 @@ impl MpvEngine {
         s.display_fps = display_fps;
         s.dropped_frames = dropped;
         s.video_bitrate_kbps = bitrate_bps / 1000.0;
+        s.read_speed_kbs = read_bps / 1024.0;
         s.cache_ahead_secs = cache_ahead;
         s.av_sync = av_sync;
         s.cpu_percent = cpu;
@@ -641,6 +686,8 @@ impl MpvEngine {
     pub fn load_file(&self, path: &str, start_secs: Option<f64>) {
         self.hot.has_media.store(true, Ordering::Release);
         self.hot.is_paused.store(false, Ordering::Release);
+        self.hot.current_chapter.store(-1, Ordering::Relaxed);
+        *self.pending_resume_secs.lock() = start_secs.filter(|&p| p >= 5.0);
         {
             let mut c = self.cold.lock();
             c.file_path = path.to_string();
@@ -649,18 +696,12 @@ impl MpvEngine {
                 .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
         }
         let is_http = path.starts_with("http://") || path.starts_with("https://");
-        // SAFETY: Valid `mpv_handle`.
+        // SAFETY: Valid `mpv_handle`; universal 3-arg `loadfile` works on every `libmpv` version.
         unsafe {
             self.lib
                 .set_prop_string(self.handle.0, "ytdl", if is_http { "yes" } else { "no" });
-            if let Some(pos) = start_secs.filter(|&p| p >= 5.0) {
-                let opt = format!("start=+{pos:.1}");
-                self.lib
-                    .command(self.handle.0, &["loadfile", path, "replace", "0", &opt]);
-            } else {
-                self.lib
-                    .command(self.handle.0, &["loadfile", path, "replace"]);
-            }
+            self.lib
+                .command(self.handle.0, &["loadfile", path, "replace"]);
             self.lib.set_prop_flag(self.handle.0, "pause", false);
         }
         set_display_keep_awake(true);
@@ -748,6 +789,15 @@ impl MpvEngine {
         }
     }
 
+    pub fn seek_exact(&self, seconds: f64) {
+        let val = format!("{:.3}", seconds.max(0.0));
+        // SAFETY: Valid `mpv_handle`.
+        unsafe {
+            self.lib
+                .command(self.handle.0, &["seek", &val, "absolute", "exact"]);
+        }
+    }
+
     pub fn set_volume(&self, volume: f64) {
         let clamped = volume.clamp(0.0, 150.0);
         // SAFETY: Valid `mpv_handle`.
@@ -775,7 +825,7 @@ impl MpvEngine {
         unsafe { self.lib.command(self.handle.0, &["cycle", "audio"]) };
         // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.get_prop_string(self.handle.0, "aid") }
-            .map_or_else(|| "Audio Cycled".into(), |id| format!("Audio Track #{id}"))
+            .map_or_else(|| "已切换音轨".into(), |id| format!("音轨 #{id}"))
     }
 
     pub fn cycle_subtitle(&self) -> String {
@@ -783,12 +833,12 @@ impl MpvEngine {
         unsafe { self.lib.command(self.handle.0, &["cycle", "sub"]) };
         // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.get_prop_string(self.handle.0, "sid") }.map_or_else(
-            || "Subtitle Cycled".into(),
+            || "已切换字幕".into(),
             |id| {
                 if id == "no" {
-                    "Subtitles Off".into()
+                    "字幕：关闭".into()
                 } else {
-                    format!("Subtitle #{id}")
+                    format!("字幕 #{id}")
                 }
             },
         )
@@ -815,20 +865,29 @@ impl MpvEngine {
             self.lib
                 .command(self.handle.0, &["screenshot", "subtitles"]);
         }
-        format!("Screenshot saved to {dir}")
+        format!("已保存截图至 {dir}")
     }
 }
 
 impl Drop for MpvEngine {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        // SAFETY: Wake and join the event thread before destroying `mpv_handle`.
+        // SAFETY: Wake and join the event thread before handing off `mpv_handle` teardown.
         unsafe { (self.lib.mpv_wakeup)(self.handle.0) };
         if let Some(t) = self.event_thread.take() {
             let _ = t.join();
         }
-        // SAFETY: No other thread accesses `self.handle.0` after `event_thread.join()`.
-        unsafe { (self.lib.mpv_terminate_destroy)(self.handle.0) };
+        // Destroy `mpv_handle` off the Win32 UI thread so `vo=gpu-next` D3D11 teardown can never
+        // deadlock against `SendMessageW(video_hwnd)` on the UI message pump!
+        let lib = self.lib.clone();
+        let raw_handle = SendPtr(self.handle.0);
+        let _ = thread::Builder::new()
+            .name("saker-mpv-teardown".into())
+            .spawn(move || {
+                let h = raw_handle;
+                // SAFETY: Exclusive ownership after `event_thread.join()` and `Drop`.
+                unsafe { (lib.mpv_terminate_destroy)(h.0) };
+            });
         set_display_keep_awake(false);
     }
 }

@@ -25,7 +25,15 @@ fn main() {
     single_instance::spawn_listener(ipc_tx);
 
     Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1180.0), px(680.0)), cx);
+        // Guarantee clean process exit whenever the last window closes (no zombie background process!)
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1200.0), px(700.0)), cx);
         let file_for_window = initial_file.clone();
         let rx_for_window = ipc_rx.clone();
 

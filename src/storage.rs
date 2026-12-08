@@ -36,19 +36,22 @@ impl AccentTheme {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::CinemaAmber => "Cinema Amber",
-            Self::KineticEmerald => "Kinetic Emerald",
-            Self::GlacierCyan => "Glacier Cyan",
+            Self::CinemaAmber => "影院暖琥珀",
+            Self::KineticEmerald => "极光翡翠绿",
+            Self::GlacierCyan => "冰川激光青",
         }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SakerConfig {
     pub accent: AccentTheme,
     pub hq_mode: bool,
     pub audio_exclusive: bool,
     pub display_resample: bool,
+    pub auto_resume: bool,
+    pub auto_folder_playlist: bool,
 }
 
 impl Default for SakerConfig {
@@ -58,6 +61,8 @@ impl Default for SakerConfig {
             hq_mode: false,
             audio_exclusive: false,
             display_resample: true,
+            auto_resume: true,
+            auto_folder_playlist: true,
         }
     }
 }
@@ -77,6 +82,27 @@ impl WatchHistoryEntry {
             (self.position_secs / self.duration_secs).clamp(0.0, 1.0) as f32
         } else {
             0.0
+        }
+    }
+
+    #[must_use]
+    pub fn ext_badge(&self) -> String {
+        Path::new(&self.path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map_or_else(|| "MEDIA".into(), str::to_ascii_uppercase)
+    }
+
+    #[must_use]
+    pub fn clean_display_title(&self) -> String {
+        let base = Path::new(&self.title)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.title);
+        if !base.contains(' ') && base.matches('.').count() >= 2 {
+            base.replace('.', " ")
+        } else {
+            base.to_string()
         }
     }
 }
@@ -141,7 +167,6 @@ pub fn record_watch_progress(
         title.trim().to_string()
     };
 
-    // Reset resume position if user finished >= 96% of the video
     let saved_pos = if duration_secs > 10.0 && position_secs / duration_secs >= 0.96 {
         0.0
     } else {
