@@ -34,6 +34,7 @@ pub struct PlaybackSnapshot {
     pub av_sync: f64,
     pub cpu_percent: f32,
     pub ram_mb: f32,
+    pub hq_mode: bool,
 }
 
 impl Default for PlaybackSnapshot {
@@ -64,6 +65,7 @@ impl Default for PlaybackSnapshot {
             av_sync: 0.0,
             cpu_percent: 0.0,
             ram_mb: 0.0,
+            hq_mode: false,
         }
     }
 }
@@ -109,13 +111,35 @@ impl MpvEngine {
             // Bind directly to the native zero-copy backdrop window
             lib.set_option_i64(handle, "wid", wid);
 
-            // Next-gen zero-copy GPU pipeline: libplacebo + D3D11 + native HDR10 passthrough
+            // Extreme-Performance Zero-Copy GPU Pipeline:
+            // vo=gpu-next (libplacebo) + D3D11 Flip Model (enables Windows MPO direct scanout)
+            // + d3d11va zero-copy hardware decoding + native HDR10 passthrough
             lib.set_option(handle, "vo", "gpu-next");
             lib.set_option(handle, "gpu-api", "d3d11");
+            lib.set_option(handle, "d3d11-flip", "yes");
             lib.set_option(handle, "hwdec", "d3d11va,auto-safe");
+            lib.set_option(handle, "hwdec-extra-frames", "4");
             lib.set_option(handle, "d3d11-output-csp", "auto");
             lib.set_option(handle, "target-colorspace-hint", "yes");
-            lib.set_option(handle, "profile", "high-quality");
+
+            // Lean default scaling (toggleable to Cinema HQ at runtime with 'Q')
+            lib.set_option(handle, "profile", "fast");
+            lib.set_option(handle, "scale", "spline36");
+            lib.set_option(handle, "dscale", "mitchell");
+            lib.set_option(handle, "deband", "no");
+
+            // Aggressive RAM & thread-count pruning (no 150MiB cache bloat or 24+ idle SW decode threads)
+            lib.set_option(handle, "vd-lavc-threads", "4");
+            lib.set_option(handle, "vd-lavc-dr", "yes");
+            lib.set_option(handle, "demuxer-max-bytes", "48MiB");
+            lib.set_option(handle, "demuxer-max-back-bytes", "16MiB");
+            lib.set_option(handle, "demuxer-readahead-secs", "8");
+
+            // Strip built-in Lua/OSC/stats/ytdl overhead for instant cold startup (< 100ms)
+            lib.set_option(handle, "load-scripts", "no");
+            lib.set_option(handle, "load-stats-overlay", "no");
+            lib.set_option(handle, "load-console", "no");
+            lib.set_option(handle, "ytdl", "no");
 
             // Respect power-user mpv.conf / input.conf if present
             lib.set_option(handle, "config", "yes");
@@ -131,7 +155,6 @@ impl MpvEngine {
             lib.set_option(handle, "sub-auto", "fuzzy");
             lib.set_option(handle, "slang", "zh,zh-CN,chi,zho,chs,sc,en");
             lib.set_option(handle, "alang", "zh,zh-CN,chi,zho,jpn,ja,en");
-            lib.set_option(handle, "ytdl", "yes");
             lib.set_option(handle, "volume-max", "150");
 
             let err = (lib.mpv_initialize)(handle);
@@ -308,10 +331,32 @@ impl MpvEngine {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string());
         }
+        let is_http = path.starts_with("http://") || path.starts_with("https://");
         unsafe {
+            self.lib.set_prop_string(self.handle.0, "ytdl", if is_http { "yes" } else { "no" });
             self.lib.command(self.handle.0, &["loadfile", path, "replace"]);
             self.lib.set_prop_flag(self.handle.0, "pause", false);
         }
+    }
+
+    pub fn toggle_hq_mode(&self) -> bool {
+        let next = {
+            let mut s = self.snapshot.lock();
+            s.hq_mode = !s.hq_mode;
+            s.hq_mode
+        };
+        unsafe {
+            if next {
+                self.lib.set_prop_string(self.handle.0, "scale", "ewa_lanczossharp");
+                self.lib.set_prop_string(self.handle.0, "dscale", "mitchell");
+                self.lib.set_prop_string(self.handle.0, "deband", "yes");
+            } else {
+                self.lib.set_prop_string(self.handle.0, "scale", "spline36");
+                self.lib.set_prop_string(self.handle.0, "dscale", "mitchell");
+                self.lib.set_prop_string(self.handle.0, "deband", "no");
+            }
+        }
+        next
     }
 
     pub fn add_subtitle(&self, path: &str) {

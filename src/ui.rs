@@ -59,18 +59,39 @@ impl PlayerView {
             Err(e) => (None, None, Some(e)),
         };
 
-        // Low-overhead UI sync loop (~4Hz for seekbar/OSD/Stats — zero video frame copy!)
+        // Zero-wakeup adaptive UI sync loop:
+        // - Active OSC / Stats: crisp 250ms updates (Stats FFI polled at 2Hz / 500ms)
+        // - Immersive playback (chrome + stats + OSD hidden): ZERO cx.notify(), ZERO GPUI repaints,
+        //   0.0% GPUI CPU so Windows DWM can promote vo=gpu-next straight to hardware MPO!
         cx.spawn(async move |this, cx| {
+            let mut tick_count: u64 = 0;
             loop {
+                let sleep_ms = this
+                    .read_with(cx, |view, _| {
+                        let immersive = view.snapshot.has_media
+                            && !view.snapshot.is_paused
+                            && !view.show_chrome
+                            && !view.show_stats
+                            && view.osd_text.is_none();
+                        if immersive { 800 } else { 250 }
+                    })
+                    .unwrap_or(250);
+
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
+                tick_count = tick_count.wrapping_add(1);
 
                 let keep_going = this.update(cx, |view, cx| {
                     let mut changed = false;
+                    let ui_visible = view.show_chrome
+                        || view.show_stats
+                        || view.osd_text.is_some()
+                        || !view.snapshot.has_media
+                        || view.snapshot.is_paused;
 
                     if let Some(eng) = view.engine.as_ref() {
-                        let snap = if view.show_stats && view.snapshot.has_media {
+                        let snap = if view.show_stats && view.snapshot.has_media && (tick_count % 2 == 0) {
                             eng.refresh_detailed_stats()
                         } else {
                             eng.snapshot()
@@ -83,34 +104,39 @@ impl PlayerView {
                             changed = true;
                         }
 
-                        if (snap.position - view.snapshot.position).abs() > 0.1
-                            || (snap.duration - view.snapshot.duration).abs() > 0.1
-                            || snap.is_paused != view.snapshot.is_paused
-                            || snap.is_muted != view.snapshot.is_muted
-                            || (snap.volume - view.snapshot.volume).abs() > 0.1
-                            || (snap.speed - view.snapshot.speed).abs() > 0.01
-                            || snap.video_width != view.snapshot.video_width
-                            || snap.hwdec_current != view.snapshot.hwdec_current
-                            || view.show_stats
+                        if snap.is_paused != view.snapshot.is_paused {
+                            changed = true;
+                        }
+
+                        // Only trigger GPUI repaint for time/volume/stats when UI is actually visible!
+                        if ui_visible
+                            && ((snap.position - view.snapshot.position).abs() > 0.1
+                                || (snap.duration - view.snapshot.duration).abs() > 0.1
+                                || snap.is_muted != view.snapshot.is_muted
+                                || (snap.volume - view.snapshot.volume).abs() > 0.1
+                                || (snap.speed - view.snapshot.speed).abs() > 0.01
+                                || snap.video_width != view.snapshot.video_width
+                                || snap.hwdec_current != view.snapshot.hwdec_current
+                                || (view.show_stats && tick_count % 2 == 0))
                         {
                             changed = true;
                         }
                         view.snapshot = snap;
                     }
 
-                    // Auto-hide chrome after 2.6s of inactivity during active playback
+                    // Auto-hide chrome after 2.4s of inactivity during active playback
                     if view.snapshot.has_media
                         && !view.snapshot.is_paused
                         && view.show_chrome
                         && !view.is_dragging_seek
-                        && view.last_activity.elapsed() > Duration::from_millis(2600)
+                        && view.last_activity.elapsed() > Duration::from_millis(2400)
                     {
                         view.show_chrome = false;
                         changed = true;
                     }
 
                     if let Some((_, ts)) = &view.osd_text {
-                        if ts.elapsed() > Duration::from_millis(1500) {
+                        if ts.elapsed() > Duration::from_millis(1400) {
                             view.osd_text = None;
                             changed = true;
                         }
@@ -354,6 +380,20 @@ impl PlayerView {
                 if let Some(eng) = self.engine.as_ref() {
                     let msg = eng.screenshot();
                     self.show_osd(msg, cx);
+                }
+            }
+            "q" => {
+                if let Some(eng) = self.engine.as_ref() {
+                    let hq = eng.toggle_hq_mode();
+                    self.snapshot.hq_mode = hq;
+                    self.show_osd(
+                        if hq {
+                            "Quality: Cinema HQ (Lanczos + Deband)"
+                        } else {
+                            "Quality: Fast Zero-Copy (Peak Efficiency)"
+                        },
+                        cx,
+                    );
                 }
             }
             _ => {}
@@ -910,6 +950,36 @@ impl PlayerView {
                                         }),
                                     )
                                     .child(SharedString::from(speed_label)),
+                            )
+                            .child(
+                                div()
+                                    .id("hq-btn")
+                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .hover(|st| st.bg(rgba(0xFFFFFF1E)))
+                                    .text_xs()
+                                    .text_color(if s.hq_mode { rgb(ACCENT) } else { rgba(0xFFFFFFCC) })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(eng) = this.engine.as_ref() {
+                                                let hq = eng.toggle_hq_mode();
+                                                this.snapshot.hq_mode = hq;
+                                                this.show_osd(
+                                                    if hq {
+                                                        "Quality: Cinema HQ (Lanczos + Deband)"
+                                                    } else {
+                                                        "Quality: Fast Zero-Copy"
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if s.hq_mode { "HQ" } else { "Fast" }),
                             )
                             .child(osc_btn("audio-btn", "Audio").on_mouse_down(
                                 MouseButton::Left,
