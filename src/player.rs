@@ -1,14 +1,11 @@
 use crate::mpv_ffi::*;
-use gpui::RenderImage;
-use image::{Frame, ImageBuffer, Rgba};
-use parking_lot::{Condvar, Mutex};
-use smallvec::SmallVec;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use crate::video_host::ProcessMetricsSampler;
+use parking_lot::Mutex;
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct PlaybackSnapshot {
@@ -22,8 +19,21 @@ pub struct PlaybackSnapshot {
     pub video_width: u32,
     pub video_height: u32,
     pub title: String,
-    pub fps_rendered: f32,
-    pub frame_seq: u64,
+    pub file_path: String,
+    pub current_vo: String,
+    pub hwdec_current: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub pixel_format: String,
+    pub color_primaries: String,
+    pub color_gamma: String,
+    pub fps: f64,
+    pub dropped_frames: i64,
+    pub video_bitrate_kbps: f64,
+    pub cache_ahead_secs: f64,
+    pub av_sync: f64,
+    pub cpu_percent: f32,
+    pub ram_mb: f32,
 }
 
 impl Default for PlaybackSnapshot {
@@ -39,53 +49,55 @@ impl Default for PlaybackSnapshot {
             video_width: 0,
             video_height: 0,
             title: String::new(),
-            fps_rendered: 0.0,
-            frame_seq: 0,
+            file_path: String::new(),
+            current_vo: "gpu-next".into(),
+            hwdec_current: String::new(),
+            video_codec: String::new(),
+            audio_codec: String::new(),
+            pixel_format: String::new(),
+            color_primaries: String::new(),
+            color_gamma: String::new(),
+            fps: 0.0,
+            dropped_frames: 0,
+            video_bitrate_kbps: 0.0,
+            cache_ahead_secs: 0.0,
+            av_sync: 0.0,
+            cpu_percent: 0.0,
+            ram_mb: 0.0,
         }
     }
 }
 
-pub struct RenderedFrame {
-    pub image: Arc<RenderImage>,
-    pub width: u32,
-    pub height: u32,
-}
-
-struct RenderSignal {
-    dirty: Mutex<bool>,
-    cv: Condvar,
-}
-
-unsafe extern "C" fn on_mpv_render_update(cb_ctx: *mut c_void) {
-    if cb_ctx.is_null() {
-        return;
+impl PlaybackSnapshot {
+    pub fn is_hdr(&self) -> bool {
+        let g = self.color_gamma.to_ascii_lowercase();
+        let p = self.color_primaries.to_ascii_lowercase();
+        g.contains("pq") || g.contains("hlg") || p.contains("2020")
     }
-    let signal = unsafe { &*(cb_ctx as *const RenderSignal) };
-    let mut dirty = signal.dirty.lock();
-    *dirty = true;
-    signal.cv.notify_one();
+
+    pub fn is_zero_copy(&self) -> bool {
+        let h = self.hwdec_current.to_ascii_lowercase();
+        !h.is_empty() && !h.contains("copy") && h != "no"
+    }
 }
 
 struct SendPtr(*mut c_void);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
+/// Zero-copy `libmpv` engine running native `vo=gpu-next` + `hwdec=d3d11va` straight into a native HWND.
+/// Zero CPU frame copies, zero per-frame heap allocations, native HDR10 & libplacebo tone-mapping.
 pub struct MpvEngine {
     lib: Arc<MpvLib>,
     handle: SendPtr,
-    render_ctx: SendPtr,
     shutdown: Arc<AtomicBool>,
-    signal: Arc<RenderSignal>,
-    target_w: Arc<AtomicU32>,
-    target_h: Arc<AtomicU32>,
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
-    latest_frame: Arc<Mutex<Option<Arc<RenderedFrame>>>>,
+    metrics: Mutex<ProcessMetricsSampler>,
     event_thread: Option<JoinHandle<()>>,
-    render_thread: Option<JoinHandle<()>>,
 }
 
 impl MpvEngine {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(wid: i64) -> Result<Self, String> {
         let lib = Arc::new(MpvLib::load()?);
 
         let handle = unsafe { (lib.mpv_create)() };
@@ -94,13 +106,26 @@ impl MpvEngine {
         }
 
         unsafe {
-            lib.set_option(handle, "vo", "libmpv");
-            // Use auto-copy so RTX/D3D11VA hardware-decodes frames and hands them to the SW render context at peak speed
-            lib.set_option(handle, "hwdec", "auto-copy");
+            // Bind directly to the native zero-copy backdrop window
+            lib.set_option_i64(handle, "wid", wid);
+
+            // Next-gen zero-copy GPU pipeline: libplacebo + D3D11 + native HDR10 passthrough
+            lib.set_option(handle, "vo", "gpu-next");
+            lib.set_option(handle, "gpu-api", "d3d11");
+            lib.set_option(handle, "hwdec", "d3d11va,auto-safe");
+            lib.set_option(handle, "d3d11-output-csp", "auto");
+            lib.set_option(handle, "target-colorspace-hint", "yes");
+            lib.set_option(handle, "profile", "high-quality");
+
+            // Respect power-user mpv.conf / input.conf if present
+            lib.set_option(handle, "config", "yes");
+
+            // Clean player UX defaults
             lib.set_option(handle, "keep-open", "yes");
             lib.set_option(handle, "osc", "no");
             lib.set_option(handle, "osd-level", "0");
             lib.set_option(handle, "input-default-bindings", "no");
+            lib.set_option(handle, "input-vo-keyboard", "no");
             lib.set_option(handle, "hr-seek", "yes");
             lib.set_option(handle, "audio-pitch-correction", "yes");
             lib.set_option(handle, "sub-auto", "fuzzy");
@@ -108,15 +133,15 @@ impl MpvEngine {
             lib.set_option(handle, "alang", "zh,zh-CN,chi,zho,jpn,ja,en");
             lib.set_option(handle, "ytdl", "yes");
             lib.set_option(handle, "volume-max", "150");
-            lib.set_option(handle, "sws-scaler", "fast-bilinear");
 
             let err = (lib.mpv_initialize)(handle);
             if err < 0 {
                 let msg = lib.error_string(err);
                 (lib.mpv_terminate_destroy)(handle);
-                return Err(format!("mpv_initialize failed: {msg}"));
+                return Err(format!("mpv_initialize(gpu-next) failed: {msg}"));
             }
 
+            // Core playback properties
             lib.observe(handle, 1, "pause", MPV_FORMAT_FLAG);
             lib.observe(handle, 2, "time-pos", MPV_FORMAT_DOUBLE);
             lib.observe(handle, 3, "duration", MPV_FORMAT_DOUBLE);
@@ -126,51 +151,16 @@ impl MpvEngine {
             lib.observe(handle, 7, "media-title", MPV_FORMAT_STRING);
             lib.observe(handle, 8, "video-params/w", MPV_FORMAT_INT64);
             lib.observe(handle, 9, "video-params/h", MPV_FORMAT_INT64);
-        }
-
-        // Create software render context (renders directly to 64-byte aligned BGRA buffer)
-        let api_type = CString::new("sw").unwrap();
-        let params = [
-            MpvRenderParam {
-                param_type: MPV_RENDER_PARAM_API_TYPE,
-                data: api_type.as_ptr() as *mut c_void,
-            },
-            MpvRenderParam {
-                param_type: MPV_RENDER_PARAM_INVALID,
-                data: std::ptr::null_mut(),
-            },
-        ];
-
-        let mut render_ctx: *mut c_void = std::ptr::null_mut();
-        let err = unsafe { (lib.mpv_render_context_create)(&mut render_ctx, handle, params.as_ptr()) };
-        if err < 0 || render_ctx.is_null() {
-            let msg = unsafe { lib.error_string(err) };
-            unsafe { (lib.mpv_terminate_destroy)(handle) };
-            return Err(format!("mpv_render_context_create(sw) failed: {msg}"));
+            lib.observe(handle, 10, "hwdec-current", MPV_FORMAT_STRING);
+            lib.observe(handle, 11, "current-vo", MPV_FORMAT_STRING);
+            lib.observe(handle, 12, "video-params/primaries", MPV_FORMAT_STRING);
+            lib.observe(handle, 13, "video-params/gamma", MPV_FORMAT_STRING);
+            lib.observe(handle, 14, "video-params/pixelformat", MPV_FORMAT_STRING);
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let signal = Arc::new(RenderSignal {
-            dirty: Mutex::new(false),
-            cv: Condvar::new(),
-        });
-        let target_w = Arc::new(AtomicU32::new(1280));
-        let target_h = Arc::new(AtomicU32::new(720));
         let snapshot = Arc::new(Mutex::new(PlaybackSnapshot::default()));
-        let latest_frame: Arc<Mutex<Option<Arc<RenderedFrame>>>> = Arc::new(Mutex::new(None));
-        let frame_counter = Arc::new(AtomicU64::new(0));
 
-        // Register render update callback
-        let signal_ptr = Arc::as_ptr(&signal) as *mut c_void;
-        unsafe {
-            (lib.mpv_render_context_set_update_callback)(
-                render_ctx,
-                Some(on_mpv_render_update),
-                signal_ptr,
-            );
-        }
-
-        // Spawn Event Loop thread
         let ev_lib = lib.clone();
         let ev_handle = SendPtr(handle);
         let ev_shutdown = shutdown.clone();
@@ -222,9 +212,8 @@ impl MpvEngine {
                                     s.speed = unsafe { *(prop.data as *const f64) };
                                 }
                                 ("media-title", MPV_FORMAT_STRING) => {
-                                    let str_ptr = unsafe { *(prop.data as *const *const c_char) };
-                                    if !str_ptr.is_null() {
-                                        s.title = unsafe { CStr::from_ptr(str_ptr).to_string_lossy().into_owned() };
+                                    if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
+                                        s.title = v;
                                     }
                                 }
                                 ("video-params/w", MPV_FORMAT_INT64) => {
@@ -232,6 +221,31 @@ impl MpvEngine {
                                 }
                                 ("video-params/h", MPV_FORMAT_INT64) => {
                                     s.video_height = unsafe { *(prop.data as *const i64) }.max(0) as u32;
+                                }
+                                ("hwdec-current", MPV_FORMAT_STRING) => {
+                                    if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
+                                        s.hwdec_current = v;
+                                    }
+                                }
+                                ("current-vo", MPV_FORMAT_STRING) => {
+                                    if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
+                                        s.current_vo = v;
+                                    }
+                                }
+                                ("video-params/primaries", MPV_FORMAT_STRING) => {
+                                    if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
+                                        s.color_primaries = v;
+                                    }
+                                }
+                                ("video-params/gamma", MPV_FORMAT_STRING) => {
+                                    if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
+                                        s.color_gamma = v;
+                                    }
+                                }
+                                ("video-params/pixelformat", MPV_FORMAT_STRING) => {
+                                    if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
+                                        s.pixel_format = v;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -242,301 +256,162 @@ impl MpvEngine {
             })
             .map_err(|e| format!("Failed to spawn event thread: {e}"))?;
 
-        // Spawn Dedicated High-Performance Render Thread
-        let ren_lib = lib.clone();
-        let ren_ctx = SendPtr(render_ctx);
-        let ren_shutdown = shutdown.clone();
-        let ren_signal = signal.clone();
-        let ren_w = target_w.clone();
-        let ren_h = target_h.clone();
-        let ren_frame = latest_frame.clone();
-        let ren_counter = frame_counter.clone();
-        let ren_snapshot = snapshot.clone();
-        let render_thread = thread::Builder::new()
-            .name("velo-mpv-render".into())
-            .spawn(move || {
-                let ren_ctx = ren_ctx;
-                let raw_rctx = ren_ctx.0;
-                let format_cstr = CString::new("bgr0").unwrap();
-                let mut fps_window_start = Instant::now();
-                let mut fps_frames = 0u32;
-
-                while !ren_shutdown.load(Ordering::Relaxed) {
-                    {
-                        let mut dirty = ren_signal.dirty.lock();
-                        if !*dirty {
-                            ren_signal.cv.wait_for(&mut dirty, Duration::from_millis(50));
-                        }
-                        if ren_shutdown.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if !*dirty {
-                            continue;
-                        }
-                        *dirty = false;
-                    }
-
-                    let flags = unsafe { (ren_lib.mpv_render_context_update)(raw_rctx) };
-                    if (flags & MPV_RENDER_UPDATE_FRAME) == 0 {
-                        continue;
-                    }
-
-                    // Keep render target dimensions even and capped cleanly for silky frame upload
-                    let mut w = ren_w.load(Ordering::Relaxed).clamp(160, 1920) & !1;
-                    let mut h = ren_h.load(Ordering::Relaxed).clamp(90, 1080) & !1;
-                    if w == 0 { w = 1280; }
-                    if h == 0 { h = 720; }
-
-                    let stride: usize = (w as usize) * 4;
-                    let byte_len = stride * (h as usize);
-                    let mut buf = vec![0u8; byte_len];
-
-                    let mut size: [c_int; 2] = [w as c_int, h as c_int];
-                    let mut stride_val = stride;
-
-                    let render_params = [
-                        MpvRenderParam {
-                            param_type: MPV_RENDER_PARAM_SW_SIZE,
-                            data: size.as_mut_ptr() as *mut c_void,
-                        },
-                        MpvRenderParam {
-                            param_type: MPV_RENDER_PARAM_SW_FORMAT,
-                            data: format_cstr.as_ptr() as *mut c_void,
-                        },
-                        MpvRenderParam {
-                            param_type: MPV_RENDER_PARAM_SW_STRIDE,
-                            data: &mut stride_val as *mut usize as *mut c_void,
-                        },
-                        MpvRenderParam {
-                            param_type: MPV_RENDER_PARAM_SW_POINTER,
-                            data: buf.as_mut_ptr() as *mut c_void,
-                        },
-                        MpvRenderParam {
-                            param_type: MPV_RENDER_PARAM_INVALID,
-                            data: std::ptr::null_mut(),
-                        },
-                    ];
-
-                    let err = unsafe { (ren_lib.mpv_render_context_render)(raw_rctx, render_params.as_ptr()) };
-                    if err < 0 {
-                        continue;
-                    }
-
-                    // Force alpha channel = 0xFF (BGR0 -> opaque BGRA for GPUI DX11 sprite atlas)
-                    // LLVM auto-vectorizes this loop with AVX2 (~0.08ms for 720p)
-                    for px in buf.chunks_exact_mut(4) {
-                        px[3] = 0xFF;
-                    }
-
-                    if let Some(img_buf) = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, buf) {
-                        let frames: SmallVec<[Frame; 1]> = SmallVec::from_elem(Frame::new(img_buf), 1);
-                        let render_image = Arc::new(RenderImage::new(frames));
-                        let seq = ren_counter.fetch_add(1, Ordering::Relaxed) + 1;
-
-                        *ren_frame.lock() = Some(Arc::new(RenderedFrame {
-                            image: render_image,
-                            width: w,
-                            height: h,
-                        }));
-
-                        fps_frames += 1;
-                        let elapsed = fps_window_start.elapsed().as_secs_f32();
-                        if elapsed >= 0.5 {
-                            let fps = fps_frames as f32 / elapsed;
-                            let mut s = ren_snapshot.lock();
-                            s.fps_rendered = fps;
-                            s.frame_seq = seq;
-                            fps_frames = 0;
-                            fps_window_start = Instant::now();
-                        } else {
-                            ren_snapshot.lock().frame_seq = seq;
-                        }
-                    }
-                }
-            })
-            .map_err(|e| format!("Failed to spawn render thread: {e}"))?;
-
         Ok(Self {
             lib,
             handle: SendPtr(handle),
-            render_ctx: SendPtr(render_ctx),
             shutdown,
-            signal,
-            target_w,
-            target_h,
             snapshot,
-            latest_frame,
+            metrics: Mutex::new(ProcessMetricsSampler::new()),
             event_thread: Some(event_thread),
-            render_thread: Some(render_thread),
         })
-    }
-
-    pub fn set_render_size(&self, w: u32, h: u32) {
-        let clamped_w = w.clamp(160, 1920) & !1;
-        let clamped_h = h.clamp(90, 1080) & !1;
-        let old_w = self.target_w.swap(clamped_w, Ordering::Relaxed);
-        let old_h = self.target_h.swap(clamped_h, Ordering::Relaxed);
-        if old_w != clamped_w || old_h != clamped_h {
-            self.request_redraw();
-        }
-    }
-
-    pub fn request_redraw(&self) {
-        let mut dirty = self.signal.dirty.lock();
-        *dirty = true;
-        self.signal.cv.notify_one();
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.snapshot.lock().clone()
     }
 
-    pub fn latest_frame(&self) -> Option<Arc<RenderedFrame>> {
-        self.latest_frame.lock().clone()
+    /// Polls detailed telemetry (only called when Stats for Nerds is open, ~2Hz) + live CPU/RAM.
+    pub fn refresh_detailed_stats(&self) -> PlaybackSnapshot {
+        let (cpu, ram) = self.metrics.lock().sample();
+        let h = self.handle.0;
+        let video_codec = unsafe { self.lib.get_prop_string(h, "video-codec") }.unwrap_or_default();
+        let audio_codec = unsafe { self.lib.get_prop_string(h, "audio-codec-name") }.unwrap_or_default();
+        let fps = unsafe { self.lib.get_prop_double(h, "estimated-vf-fps") }
+            .or_else(|| unsafe { self.lib.get_prop_double(h, "container-fps") })
+            .unwrap_or(0.0);
+        let dropped = unsafe { self.lib.get_prop_i64(h, "frame-drop-count") }.unwrap_or(0);
+        let bitrate_bps = unsafe { self.lib.get_prop_double(h, "video-bitrate") }.unwrap_or(0.0);
+        let cache_ahead = unsafe { self.lib.get_prop_double(h, "demuxer-cache-duration") }.unwrap_or(0.0);
+        let av_sync = unsafe { self.lib.get_prop_double(h, "avsync") }.unwrap_or(0.0);
+
+        let mut s = self.snapshot.lock();
+        s.video_codec = video_codec;
+        s.audio_codec = audio_codec;
+        s.fps = fps;
+        s.dropped_frames = dropped;
+        s.video_bitrate_kbps = bitrate_bps / 1000.0;
+        s.cache_ahead_secs = cache_ahead;
+        s.av_sync = av_sync;
+        s.cpu_percent = cpu;
+        s.ram_mb = ram;
+        s.clone()
     }
 
     pub fn load_file(&self, path: &str) {
-        if path.trim().is_empty() {
-            return;
-        }
         {
             let mut s = self.snapshot.lock();
             s.has_media = true;
-            if s.title.is_empty() {
-                s.title = Path::new(path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string());
-            }
+            s.is_paused = false;
+            s.file_path = path.to_string();
+            s.title = Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string());
         }
         unsafe {
-            self.lib.command_async(self.handle.0, &["loadfile", path, "replace"]);
-            self.lib.set_property_flag(self.handle.0, "pause", false);
+            self.lib.command(self.handle.0, &["loadfile", path, "replace"]);
+            self.lib.set_prop_flag(self.handle.0, "pause", false);
         }
     }
 
     pub fn add_subtitle(&self, path: &str) {
         unsafe {
-            self.lib.command_async(self.handle.0, &["sub-add", path, "select"]);
+            self.lib.command(self.handle.0, &["sub-add", path, "select"]);
         }
     }
 
     pub fn toggle_pause(&self) {
-        let snap = self.snapshot();
-        if !snap.has_media {
-            return;
-        }
-        if snap.is_paused && snap.duration > 0.0 && snap.position >= snap.duration - 0.3 {
-            self.seek_absolute(0.0);
-        }
+        let paused = self.snapshot.lock().is_paused;
+        unsafe { self.lib.set_prop_flag(self.handle.0, "pause", !paused) };
+    }
+
+    pub fn seek_relative(&self, seconds: f64) {
+        let val = format!("{seconds:.2}");
         unsafe {
-            self.lib.set_property_flag(self.handle.0, "pause", !snap.is_paused);
+            self.lib.command(self.handle.0, &["seek", &val, "relative"]);
         }
     }
 
-    pub fn seek_relative(&self, delta: f64) {
-        let s = format!("{delta:.3}");
+    pub fn seek_absolute(&self, seconds: f64) {
+        let val = format!("{:.3}", seconds.max(0.0));
         unsafe {
-            self.lib.command_async(self.handle.0, &["seek", &s, "relative"]);
+            self.lib.command(self.handle.0, &["seek", &val, "absolute", "exact"]);
         }
     }
 
-    pub fn seek_absolute(&self, pos: f64) {
-        let snap = self.snapshot();
-        let clamped = pos.clamp(0.0, snap.duration.max(0.0));
-        let s = format!("{clamped:.3}");
-        unsafe {
-            self.lib.command_async(self.handle.0, &["seek", &s, "absolute"]);
-        }
+    pub fn set_volume(&self, volume: f64) {
+        let clamped = volume.clamp(0.0, 150.0);
+        unsafe { self.lib.set_prop_double(self.handle.0, "volume", clamped) };
     }
 
-    pub fn set_volume(&self, vol: f64) {
-        let clamped = vol.clamp(0.0, 150.0);
-        unsafe {
-            self.lib.set_property_double(self.handle.0, "volume", clamped);
-            if clamped > 0.0 {
-                self.lib.set_property_flag(self.handle.0, "mute", false);
-            }
-        }
+    pub fn adjust_volume(&self, delta: f64) {
+        let cur = self.snapshot.lock().volume;
+        self.set_volume(cur + delta);
     }
 
     pub fn toggle_mute(&self) {
-        let muted = self.snapshot().is_muted;
-        unsafe {
-            self.lib.set_property_flag(self.handle.0, "mute", !muted);
-        }
+        let muted = self.snapshot.lock().is_muted;
+        unsafe { self.lib.set_prop_flag(self.handle.0, "mute", !muted) };
     }
 
     pub fn set_speed(&self, speed: f64) {
         let clamped = speed.clamp(0.25, 4.0);
-        unsafe {
-            self.lib.set_property_double(self.handle.0, "speed", clamped);
-        }
+        unsafe { self.lib.set_prop_double(self.handle.0, "speed", clamped) };
     }
 
-    pub fn cycle_audio(&self) {
-        unsafe {
-            self.lib.command_async(self.handle.0, &["cycle", "audio"]);
-        }
+    pub fn cycle_audio(&self) -> String {
+        unsafe { self.lib.command(self.handle.0, &["cycle", "audio"]) };
+        unsafe { self.lib.get_prop_string(self.handle.0, "aid") }
+            .map(|id| format!("Audio Track #{id}"))
+            .unwrap_or_else(|| "Audio Cycled".into())
     }
 
-    pub fn cycle_sub(&self) {
-        unsafe {
-            self.lib.command_async(self.handle.0, &["cycle", "sub"]);
-        }
+    pub fn cycle_subtitle(&self) -> String {
+        unsafe { self.lib.command(self.handle.0, &["cycle", "sub"]) };
+        unsafe { self.lib.get_prop_string(self.handle.0, "sid") }
+            .map(|id| {
+                if id == "no" {
+                    "Subtitles Off".into()
+                } else {
+                    format!("Subtitle #{id}")
+                }
+            })
+            .unwrap_or_else(|| "Subtitle Cycled".into())
     }
 
-    pub fn frame_step(&self) {
-        unsafe {
-            self.lib.command_async(self.handle.0, &["frame-step"]);
-        }
+    pub fn step_frame(&self, forward: bool) {
+        let cmd = if forward { "frame-step" } else { "frame-back-step" };
+        unsafe { self.lib.command(self.handle.0, &[cmd]) };
     }
 
-    pub fn frame_back_step(&self) {
-        unsafe {
-            self.lib.command_async(self.handle.0, &["frame-back-step"]);
-        }
-    }
-
-    pub fn take_screenshot(&self) -> String {
+    pub fn screenshot(&self) -> String {
         let dir = std::env::var("USERPROFILE")
             .map(|u| format!("{u}\\Pictures\\VeloMPV"))
             .unwrap_or_else(|_| ".".into());
         let _ = std::fs::create_dir_all(&dir);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = format!("{dir}\\velo_{ts}.png");
         unsafe {
-            self.lib
-                .command_async(self.handle.0, &["screenshot-to-file", &path, "subtitles"]);
+            self.lib.set_prop_string(self.handle.0, "screenshot-directory", &dir);
+            self.lib.command(self.handle.0, &["screenshot", "subtitles"]);
         }
-        path
+        format!("Screenshot saved to {dir}")
     }
 }
 
 impl Drop for MpvEngine {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        {
-            let mut dirty = self.signal.dirty.lock();
-            *dirty = true;
-            self.signal.cv.notify_all();
-        }
-        unsafe {
-            (self.lib.mpv_render_context_set_update_callback)(self.render_ctx.0, None, std::ptr::null_mut());
-            (self.lib.mpv_wakeup)(self.handle.0);
-        }
-        if let Some(t) = self.render_thread.take() {
-            let _ = t.join();
-        }
+        self.shutdown.store(true, Ordering::SeqCst);
+        unsafe { (self.lib.mpv_wakeup)(self.handle.0) };
         if let Some(t) = self.event_thread.take() {
             let _ = t.join();
         }
-        unsafe {
-            (self.lib.mpv_render_context_free)(self.render_ctx.0);
-            (self.lib.mpv_terminate_destroy)(self.handle.0);
-        }
+        unsafe { (self.lib.mpv_terminate_destroy)(self.handle.0) };
     }
+}
+
+unsafe fn read_cstr_prop(data: *mut c_void) -> Option<String> {
+    let str_ptr = unsafe { *(data as *const *const c_char) };
+    if str_ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(str_ptr).to_string_lossy().into_owned() })
 }
