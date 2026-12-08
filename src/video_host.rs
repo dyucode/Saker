@@ -13,8 +13,18 @@
 //!   GPUI region in <0.1ms and wakes the UI.
 //! - Includes Windows MMCSS (`AvSetMmThreadCharacteristicsW("Playback")`) and anti-sleep power control.
 
+use async_channel::Sender;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+/// Zero-allocation wake signal pushed from Win32 video backdrop or libmpv events
+/// so the GPUI sync coroutine stays 100% parked (0 wakeups/sec) during immersive playback.
+#[derive(Clone, Copy, Debug)]
+pub enum WakeSignal {
+    MouseWake,
+    ClickTogglePause,
+    StateChanged,
+}
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
@@ -52,8 +62,7 @@ struct SharedHostState {
     video_hwnd: HWND,
     visible: AtomicBool,
     mpo_passthrough: AtomicBool,
-    wake_requested: AtomicBool,
-    click_requested: AtomicBool,
+    wake_tx: Sender<WakeSignal>,
     last_mouse_packed: AtomicI32,
 }
 
@@ -70,7 +79,10 @@ unsafe impl Sync for NativeVideoHost {}
 
 impl NativeVideoHost {
     #[cfg(target_os = "windows")]
-    pub fn attach_to_gpui_window(gpui_hwnd_raw: isize) -> Result<Self, String> {
+    pub fn attach_to_gpui_window(
+        gpui_hwnd_raw: isize,
+        wake_tx: Sender<WakeSignal>,
+    ) -> Result<Self, String> {
         let gpui_hwnd = gpui_hwnd_raw as HWND;
         if gpui_hwnd.is_null() {
             return Err("Invalid GPUI HWND (null)".into());
@@ -121,8 +133,7 @@ impl NativeVideoHost {
             video_hwnd,
             visible: AtomicBool::new(false),
             mpo_passthrough: AtomicBool::new(false),
-            wake_requested: AtomicBool::new(false),
-            click_requested: AtomicBool::new(false),
+            wake_tx,
             last_mouse_packed: AtomicI32::new(i32::MIN),
         });
         let state_raw = Arc::into_raw(state.clone());
@@ -196,20 +207,6 @@ impl NativeVideoHost {
                     SetWindowRgn(self.state.gpui_hwnd, std::ptr::null_mut(), 1);
                 }
             }
-        }
-    }
-
-    /// Returns `(wake_chrome, toggle_pause)` if user interacted with the raw video surface during MPO mode.
-    pub fn poll_wake_events(&self) -> (bool, bool) {
-        #[cfg(target_os = "windows")]
-        {
-            let wake = self.state.wake_requested.swap(false, Ordering::AcqRel);
-            let click = self.state.click_requested.swap(false, Ordering::AcqRel);
-            (wake, click)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            (false, false)
         }
     }
 
@@ -376,7 +373,7 @@ unsafe extern "system" fn video_backdrop_wndproc(
                     if prev != i32::MIN && prev != packed {
                         state.mpo_passthrough.store(false, Ordering::SeqCst);
                         unsafe { SetWindowRgn(state.gpui_hwnd, std::ptr::null_mut(), 1) };
-                        state.wake_requested.store(true, Ordering::Release);
+                        let _ = state.wake_tx.try_send(WakeSignal::MouseWake);
                     }
                 }
             }
@@ -388,9 +385,10 @@ unsafe extern "system" fn video_backdrop_wndproc(
                 if state.mpo_passthrough.swap(false, Ordering::SeqCst) {
                     unsafe { SetWindowRgn(state.gpui_hwnd, std::ptr::null_mut(), 1) };
                 }
-                state.wake_requested.store(true, Ordering::Release);
                 if msg == WM_LBUTTONDOWN {
-                    state.click_requested.store(true, Ordering::Release);
+                    let _ = state.wake_tx.try_send(WakeSignal::ClickTogglePause);
+                } else {
+                    let _ = state.wake_tx.try_send(WakeSignal::MouseWake);
                 }
             }
         }

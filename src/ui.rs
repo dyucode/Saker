@@ -1,5 +1,6 @@
 use crate::player::{MpvEngine, PlaybackSnapshot};
-use crate::video_host::NativeVideoHost;
+use crate::video_host::{NativeVideoHost, WakeSignal};
+use async_channel::Sender;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Context, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -22,6 +23,7 @@ const GLASS_BORDER: u32 = 0xFFFFFF24;
 pub struct PlayerView {
     video_host: Option<Arc<NativeVideoHost>>,
     engine: Option<Arc<MpvEngine>>,
+    wake_tx: Sender<WakeSignal>,
     init_error: Option<String>,
     snapshot: PlaybackSnapshot,
     focus_handle: FocusHandle,
@@ -38,11 +40,13 @@ impl PlayerView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
 
+        let (wake_tx, wake_rx) = async_channel::bounded::<WakeSignal>(16);
+
         let (video_host, engine, init_error) = match extract_win32_hwnd(window) {
-            Ok(hwnd) => match NativeVideoHost::attach_to_gpui_window(hwnd) {
+            Ok(hwnd) => match NativeVideoHost::attach_to_gpui_window(hwnd, wake_tx.clone()) {
                 Ok(host) => {
                     let host = Arc::new(host);
-                    match MpvEngine::new(host.wid()) {
+                    match MpvEngine::new(host.wid(), wake_tx.clone()) {
                         Ok(eng) => {
                             let eng = Arc::new(eng);
                             if let Some(ref file) = initial_file {
@@ -59,11 +63,10 @@ impl PlayerView {
             Err(e) => (None, None, Some(e)),
         };
 
-        // Zero-wakeup adaptive UI sync loop + Hardware MPO 1px passthrough:
-        // - Immersive mode (chrome + stats + OSD hidden): shrinks GPUI's DWM region to 1x1px so
-        //   Windows promotes vo=gpu-next straight to Hardware MPO (0 DWM alpha-blend, 0 GPUI repaints!).
-        //   Polls a single atomic wake flag every 100ms (nanoseconds, 0 Mutex, 0 allocations).
-        // - Active UI mode (OSC / Stats visible): crisp 250ms updates (Stats FFI polled at 2Hz / 500ms).
+        // True 0-wakeups/sec event-driven UI sync loop + Hardware MPO 1px passthrough:
+        // - Immersive mode (chrome + stats + OSD hidden): parks completely on `wake_rx.recv().await`
+        //   with ZERO timers, ZERO polling, ZERO GPUI repaints, and full CPU C-state sleep!
+        // - Active UI mode (OSC / Stats / OSD visible): crisp 250ms seekbar/Stats updates.
         cx.spawn(async move |this, cx| {
             let mut tick_count: u64 = 0;
             loop {
@@ -77,29 +80,53 @@ impl PlayerView {
                     })
                     .unwrap_or(false);
 
-                cx.background_executor()
-                    .timer(Duration::from_millis(if immersive { 100 } else { 250 }))
-                    .await;
+                let mut woken_by_mouse = false;
+                let mut woken_by_click = false;
+
+                if immersive {
+                    // 0 timers, 0 polling — blocks until Win32 mouse/click or mpv state change!
+                    match wake_rx.recv().await {
+                        Ok(WakeSignal::MouseWake) => woken_by_mouse = true,
+                        Ok(WakeSignal::ClickTogglePause) => {
+                            woken_by_mouse = true;
+                            woken_by_click = true;
+                        }
+                        Ok(WakeSignal::StateChanged) => {}
+                        Err(_) => break,
+                    }
+                } else {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                }
+
+                // Drain any coalesced signals
+                while let Ok(sig) = wake_rx.try_recv() {
+                    match sig {
+                        WakeSignal::MouseWake => woken_by_mouse = true,
+                        WakeSignal::ClickTogglePause => {
+                            woken_by_mouse = true;
+                            woken_by_click = true;
+                        }
+                        WakeSignal::StateChanged => {}
+                    }
+                }
                 tick_count = tick_count.wrapping_add(1);
 
                 let keep_going = this.update(cx, |view, cx| {
                     let mut changed = false;
 
-                    // 1. Check instant wake events from raw video backdrop during Hardware MPO mode
-                    if let Some(host) = view.video_host.as_ref() {
-                        let (wake, clicked) = host.poll_wake_events();
-                        if wake {
-                            view.last_activity = Instant::now();
-                            if !view.show_chrome {
-                                view.show_chrome = true;
-                                changed = true;
-                            }
+                    if woken_by_mouse {
+                        view.last_activity = Instant::now();
+                        if !view.show_chrome {
+                            view.show_chrome = true;
+                            changed = true;
                         }
-                        if clicked {
-                            if let Some(eng) = view.engine.as_ref() {
-                                eng.toggle_pause();
-                                changed = true;
-                            }
+                    }
+                    if woken_by_click {
+                        if let Some(eng) = view.engine.as_ref() {
+                            eng.toggle_pause();
+                            changed = true;
                         }
                     }
 
@@ -193,6 +220,7 @@ impl PlayerView {
         Self {
             video_host,
             engine,
+            wake_tx,
             init_error,
             snapshot: PlaybackSnapshot {
                 has_media: has_initial,
@@ -213,6 +241,7 @@ impl PlayerView {
             host.set_mpo_passthrough(false);
         }
         self.osd_text = Some((msg.into(), Instant::now()));
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
         cx.notify();
     }
 
@@ -223,6 +252,7 @@ impl PlayerView {
         }
         if !self.show_chrome {
             self.show_chrome = true;
+            let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
             cx.notify();
         }
     }
@@ -311,6 +341,7 @@ impl PlayerView {
                     if let Some(eng) = self.engine.as_ref() {
                         self.snapshot = eng.refresh_detailed_stats();
                     }
+                    let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
                 }
                 cx.notify();
             }
@@ -454,6 +485,20 @@ impl PlayerView {
                     );
                 }
             }
+            "r" => {
+                if let Some(eng) = self.engine.as_ref() {
+                    let dr = eng.toggle_display_resample();
+                    self.snapshot.display_resample = dr;
+                    self.show_osd(
+                        if dr {
+                            "Sync: Display-Resample (Zero-Jitter High-Hz)"
+                        } else {
+                            "Sync: Audio Clock (Standard)"
+                        },
+                        cx,
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -551,7 +596,15 @@ impl PlayerView {
             format!("{} · Software", s.current_vo)
         };
         let res_str = if s.video_width > 0 {
-            format!("{}×{} @ {:.3} fps", s.video_width, s.video_height, s.fps)
+            if s.display_fps > 1.0 {
+                let sync_tag = if s.display_resample { "display-resample" } else { "audio" };
+                format!(
+                    "{}×{} @ {:.3} fps → {:.2} Hz ({})",
+                    s.video_width, s.video_height, s.fps, s.display_fps, sync_tag
+                )
+            } else {
+                format!("{}×{} @ {:.3} fps", s.video_width, s.video_height, s.fps)
+            }
         } else {
             "—".into()
         };

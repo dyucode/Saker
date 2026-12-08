@@ -1,5 +1,6 @@
 use crate::mpv_ffi::*;
-use crate::video_host::{MmcssGuard, ProcessMetricsSampler, set_display_keep_awake};
+use crate::video_host::{MmcssGuard, ProcessMetricsSampler, WakeSignal, set_display_keep_awake};
+use async_channel::Sender;
 use parking_lot::Mutex;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::Path;
@@ -21,6 +22,7 @@ pub struct HotPlaybackState {
     pub video_height: AtomicU32,
     pub hq_mode: AtomicBool,
     pub audio_exclusive: AtomicBool,
+    pub display_resample: AtomicBool,
 }
 
 impl HotPlaybackState {
@@ -37,6 +39,7 @@ impl HotPlaybackState {
             video_height: AtomicU32::new(0),
             hq_mode: AtomicBool::new(false),
             audio_exclusive: AtomicBool::new(false),
+            display_resample: AtomicBool::new(true),
         }
     }
 
@@ -90,6 +93,7 @@ pub struct PlaybackSnapshot {
     pub color_primaries: String,
     pub color_gamma: String,
     pub fps: f64,
+    pub display_fps: f64,
     pub dropped_frames: i64,
     pub video_bitrate_kbps: f64,
     pub cache_ahead_secs: f64,
@@ -98,6 +102,7 @@ pub struct PlaybackSnapshot {
     pub ram_mb: f32,
     pub hq_mode: bool,
     pub audio_exclusive: bool,
+    pub display_resample: bool,
 }
 
 impl Default for PlaybackSnapshot {
@@ -122,6 +127,7 @@ impl Default for PlaybackSnapshot {
             color_primaries: String::new(),
             color_gamma: String::new(),
             fps: 0.0,
+            display_fps: 0.0,
             dropped_frames: 0,
             video_bitrate_kbps: 0.0,
             cache_ahead_secs: 0.0,
@@ -130,6 +136,7 @@ impl Default for PlaybackSnapshot {
             ram_mb: 0.0,
             hq_mode: false,
             audio_exclusive: false,
+            display_resample: true,
         }
     }
 }
@@ -165,7 +172,7 @@ pub struct MpvEngine {
 }
 
 impl MpvEngine {
-    pub fn new(wid: i64) -> Result<Self, String> {
+    pub fn new(wid: i64, wake_tx: Sender<WakeSignal>) -> Result<Self, String> {
         let lib = Arc::new(MpvLib::load()?);
 
         let handle = unsafe { (lib.mpv_create)() };
@@ -210,6 +217,11 @@ impl MpvEngine {
             lib.set_option(handle, "demuxer-max-bytes", "48MiB");
             lib.set_option(handle, "demuxer-max-back-bytes", "16MiB");
             lib.set_option(handle, "demuxer-readahead-secs", "8");
+
+            // High-refresh-rate frame pacing: locks 23.976fps cadence cleanly to display VSync
+            // without soap-opera motion interpolation (toggleable at runtime via 'R')
+            lib.set_option(handle, "video-sync", "display-resample");
+            lib.set_option(handle, "interpolation", "no");
 
             // Native low-latency Windows WASAPI audio
             lib.set_option(handle, "ao", "wasapi");
@@ -271,6 +283,7 @@ impl MpvEngine {
         let ev_shutdown = shutdown.clone();
         let ev_hot = hot.clone();
         let ev_cold = cold.clone();
+        let ev_wake_tx = wake_tx;
         let event_thread = thread::Builder::new()
             .name("velo-mpv-events".into())
             .spawn(move || {
@@ -290,6 +303,10 @@ impl MpvEngine {
                         MPV_EVENT_FILE_LOADED => {
                             ev_hot.has_media.store(true, Ordering::Release);
                             set_display_keep_awake(!ev_hot.is_paused.load(Ordering::Relaxed));
+                            let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
+                        }
+                        MPV_EVENT_END_FILE => {
+                            let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                         }
                         MPV_EVENT_PROPERTY_CHANGE => {
                             if ev.data.is_null() {
@@ -308,6 +325,7 @@ impl MpvEngine {
                                     set_display_keep_awake(
                                         ev_hot.has_media.load(Ordering::Relaxed) && !paused,
                                     );
+                                    let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                                 }
                                 ("time-pos", MPV_FORMAT_DOUBLE) => {
                                     let v = unsafe { *(prop.data as *const f64) };
@@ -403,6 +421,7 @@ impl MpvEngine {
             video_height: self.hot.video_height.load(Ordering::Relaxed),
             hq_mode: self.hot.hq_mode.load(Ordering::Relaxed),
             audio_exclusive: self.hot.audio_exclusive.load(Ordering::Relaxed),
+            display_resample: self.hot.display_resample.load(Ordering::Relaxed),
             title: c.title.clone(),
             file_path: c.file_path.clone(),
             current_vo: c.current_vo.clone(),
@@ -422,6 +441,7 @@ impl MpvEngine {
         let fps = unsafe { self.lib.get_prop_double(h, "estimated-vf-fps") }
             .or_else(|| unsafe { self.lib.get_prop_double(h, "container-fps") })
             .unwrap_or(0.0);
+        let display_fps = unsafe { self.lib.get_prop_double(h, "display-fps") }.unwrap_or(0.0);
         let dropped = unsafe { self.lib.get_prop_i64(h, "frame-drop-count") }.unwrap_or(0);
         let bitrate_bps = unsafe { self.lib.get_prop_double(h, "video-bitrate") }.unwrap_or(0.0);
         let cache_ahead = unsafe { self.lib.get_prop_double(h, "demuxer-cache-duration") }.unwrap_or(0.0);
@@ -431,6 +451,7 @@ impl MpvEngine {
         s.video_codec = video_codec;
         s.audio_codec = audio_codec;
         s.fps = fps;
+        s.display_fps = display_fps;
         s.dropped_frames = dropped;
         s.video_bitrate_kbps = bitrate_bps / 1000.0;
         s.cache_ahead_secs = cache_ahead;
@@ -485,6 +506,19 @@ impl MpvEngine {
             self.lib
                 .set_prop_string(self.handle.0, "audio-exclusive", if next { "yes" } else { "no" });
             self.lib.command(self.handle.0, &["ao-reload"]);
+        }
+        next
+    }
+
+    pub fn toggle_display_resample(&self) -> bool {
+        let next = !self.hot.display_resample.load(Ordering::Relaxed);
+        self.hot.display_resample.store(next, Ordering::Relaxed);
+        unsafe {
+            self.lib.set_prop_string(
+                self.handle.0,
+                "video-sync",
+                if next { "display-resample" } else { "audio" },
+            );
         }
         next
     }
