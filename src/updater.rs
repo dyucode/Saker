@@ -5,7 +5,7 @@ use std::ffi::c_void;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_HOME_URL: &str = "https://github.com/dyucode/Saker";
-pub const RELEASES_PAGE_URL: &str = "https://github.com/dyucode/VeloMPV/releases";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/dyucode/Saker/releases";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateCheckResult {

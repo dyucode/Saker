@@ -23,7 +23,7 @@
 - **True Zero-Copy GPU Pipeline**: Native `libmpv` `vo=gpu-next` (`libplacebo`) + `hwdec=d3d11va` + `d3d11-flip=yes` + native HDR10 passthrough (`d3d11-output-csp=auto`) + persistent GPU shader cache.
 - **0-Wakeups/sec Hardware MPO Pass-Through**: When overlays auto-hide after `2.4s`, Saker shrinks GPUI's DWM region to `1×1 px` (preserving Taskbar & keyboard focus) and parks its async UI task on `async_channel::recv().await` — zero timers, zero repaints, allowing Windows DWM to promote video straight to Hardware MPO direct scanout.
 - **Lock-Free & MMCSS Real-Time Scheduling**: Hot playback state uses lock-free atomics; event thread registers with Windows MMCSS (`Playback`) and enables `video-sync=display-resample` for jitter-free high-refresh-rate cadence.
-- **MISRA-Equivalent Rust Quality Gate**: Strict `Cargo.toml` `[lints]` (`unwrap_used = "deny"`, `expect_used = "deny"`, `undocumented_unsafe_blocks = "deny"`, `clippy::perf = "deny"`). See [docs/RUST_CODING_GUIDELINES.md](docs/RUST_CODING_GUIDELINES.md).
+- **MISRA-Equivalent Rust Quality Gate**: Strict `Cargo.toml` `[lints]` (`unwrap_used = "deny"`, `expect_used = "deny"`, `undocumented_unsafe_blocks = "deny"`, `clippy::perf = "deny"`). See [docs/RUST_CODING_GUIDELINES.md](docs/RUST_CODING_GUIDELINES.md) and [docs/DESIGN_SYSTEM_V1.md](docs/DESIGN_SYSTEM_V1.md).
 
 ---
 
@@ -64,4 +64,4 @@ cargo build --release
 
 ## License
 
-GPL-3.0 · Powered by [`libmpv`](https://mpv.io/)
+GPL-3.0 ([LICENSE](LICENSE)) · Third-Party Notices & Source Attribution ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) · Powered by [`libmpv`](https://mpv.io/)

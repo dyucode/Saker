@@ -1,2 +1,2 @@
 @echo off
-start "" "%~dp0target\release\velo-mpv.exe" %*
+start "" "%~dp0target\release\saker.exe" %*
