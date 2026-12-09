@@ -1,13 +1,13 @@
 //! Cross-platform native video host abstraction + Windows zero-copy `vo=gpu-next` backdrop host.
 //!
-//! Rock-Solid Windows 11 Architecture:
-//! - Main GPUI window uses `WindowBackgroundAppearance::Transparent` (`DirectComposition` D3D11 `SwapChain`)
-//!   and stays on top at full region at all times so Taskbar, Alt+Tab, drag-and-drop, edge resizing,
-//!   clicks, wheel, and keyboard shortcuts work 100% reliably with zero glitches.
+//! Extreme-Performance Windows 11 Architecture:
+//! - Lazily attached ONLY when media actually opens, so Welcome mode holds zero D3D11 backdrop HWND.
+//! - Main GPUI window uses `WindowBackgroundAppearance::Transparent` (`DirectComposition` D3D11 `SwapChain`).
 //! - Immediately underneath sits a borderless Win32 backdrop window (`video_hwnd`) hosting `libmpv`
 //!   via `--wid=<video_hwnd>` with `vo=gpu-next` + `hwdec=d3d11va` + `d3d11-flip=yes`.
-//! - A `SetWindowSubclass` hook synchronizes geometry, minimize/restore, fullscreen, `PiP` (`HWND_TOPMOST`),
-//!   and Z-order (`WM_WINDOWPOSCHANGED` / `WM_ACTIVATEAPP`) in the exact same Win32 message tick.
+//! - Caches last committed `(x, y, w, h, visible)` so redundant Win32 messages issue ZERO `SetWindowPos` calls.
+//! - For audio-only files (MP3/FLAC), `set_visible(false)` hides `video_hwnd` completely so audio runs
+//!   with 0% video GPU overhead.
 //! - Includes Windows MMCSS (`AvSetMmThreadCharacteristicsW("Playback")`) and anti-sleep power control.
 
 use parking_lot::Mutex;
@@ -47,10 +47,21 @@ pub enum WakeSignal {
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct CachedBackdropGeom {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    shown: bool,
+}
+
+#[cfg(target_os = "windows")]
 struct SharedHostState {
     gpui_hwnd: HWND,
     video_hwnd: HWND,
     visible: AtomicBool,
+    cached_geom: Mutex<CachedBackdropGeom>,
     saved_normal_rect: Mutex<Option<RECT>>,
 }
 
@@ -128,6 +139,7 @@ impl NativeVideoHost {
             gpui_hwnd,
             video_hwnd,
             visible: AtomicBool::new(false),
+            cached_geom: Mutex::new(CachedBackdropGeom::default()),
             saved_normal_rect: Mutex::new(None),
         });
         let state_raw = Arc::into_raw(state.clone());
@@ -177,23 +189,16 @@ impl NativeVideoHost {
             let prev = self.state.visible.swap(show, Ordering::SeqCst);
             if prev != show || show {
                 // SAFETY: Both HWNDs are owned by this process and valid until `Drop`.
-                unsafe { sync_video_backdrop(self.state.gpui_hwnd, self.state.video_hwnd, show) };
+                unsafe { sync_video_backdrop(&self.state, show, true) };
             }
         }
     }
 
-    /// Restores the main window if minimized and brings Saker cleanly to the foreground (single-instance handoff).
+    /// Restores the main window if minimized and brings Saker cleanly to the foreground.
     pub fn bring_to_front(&self) {
         #[cfg(target_os = "windows")]
         {
-            let hwnd = self.state.gpui_hwnd;
-            // SAFETY: Standard Win32 foreground activation on our own main HWND.
-            unsafe {
-                if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = SetForegroundWindow(hwnd);
-            }
+            bring_hwnd_to_front(self.state.gpui_hwnd as isize);
             self.sync_now();
         }
     }
@@ -264,7 +269,7 @@ impl NativeVideoHost {
             let show = self.state.visible.load(Ordering::SeqCst);
             // SAFETY: Both HWNDs are valid until `Drop`.
             unsafe {
-                sync_video_backdrop(self.state.gpui_hwnd, self.state.video_hwnd, show);
+                sync_video_backdrop(&self.state, show, true);
             }
         }
     }
@@ -290,6 +295,79 @@ impl Drop for NativeVideoHost {
             }
             set_display_keep_awake(false);
         }
+    }
+}
+
+/// Brings a GPUI window to the foreground even before `NativeVideoHost` is lazily created.
+pub fn bring_hwnd_to_front(gpui_hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = gpui_hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: Standard Win32 foreground activation on our own main HWND.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = gpui_hwnd_raw;
+    }
+}
+
+/// Smoothly centers and resizes the main Win32 window when switching between Welcome / Video / Music.
+pub fn resize_hwnd_centered(gpui_hwnd_raw: isize, width: i32, height: i32) {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = gpui_hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: Standard Win32 `SetWindowPos` centering our own top-level HWND on the primary display.
+        unsafe {
+            let screen_w = GetSystemMetrics(SM_CXSCREEN).max(width);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN).max(height);
+            let x = ((screen_w - width) / 2).max(20);
+            let y = ((screen_h - height) / 2).max(20);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_SHOWWINDOW,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (gpui_hwnd_raw, width, height);
+    }
+}
+
+/// Immediately hides a GPUI window and posts `WM_QUIT` when exiting directly from Welcome mode.
+pub fn hide_hwnd_and_quit(gpui_hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = gpui_hwnd_raw as HWND;
+        // SAFETY: Hiding our own window gives instant perceived exit; `PostQuitMessage` exits pump.
+        unsafe {
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            PostQuitMessage(0);
+        }
+        set_display_keep_awake(false);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = gpui_hwnd_raw;
     }
 }
 
@@ -391,7 +469,9 @@ unsafe fn query_client_screen_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn sync_video_backdrop(gpui_hwnd: HWND, video_hwnd: HWND, visible: bool) {
+unsafe fn sync_video_backdrop(state: &SharedHostState, visible: bool, force_zorder: bool) {
+    let gpui_hwnd = state.gpui_hwnd;
+    let video_hwnd = state.video_hwnd;
     if gpui_hwnd.is_null() || video_hwnd.is_null() {
         return;
     }
@@ -401,18 +481,40 @@ unsafe fn sync_video_backdrop(gpui_hwnd: HWND, video_hwnd: HWND, visible: bool) 
     let gpui_minimized = unsafe { IsIconic(gpui_hwnd) != 0 };
 
     if !visible || !gpui_visible || gpui_minimized {
-        // SAFETY: Valid `video_hwnd`.
-        unsafe { ShowWindow(video_hwnd, SW_HIDE) };
+        let mut cache = state.cached_geom.lock();
+        if cache.shown || force_zorder {
+            // SAFETY: Valid `video_hwnd`.
+            unsafe { ShowWindow(video_hwnd, SW_HIDE) };
+            cache.shown = false;
+        }
         return;
     }
 
     // SAFETY: Valid `gpui_hwnd`.
     let (x, y, w, h) = unsafe { query_client_screen_rect(gpui_hwnd) };
     if w <= 0 || h <= 0 {
-        // SAFETY: Valid `video_hwnd`.
-        unsafe { ShowWindow(video_hwnd, SW_HIDE) };
+        let mut cache = state.cached_geom.lock();
+        if cache.shown {
+            // SAFETY: Valid `video_hwnd`.
+            unsafe { ShowWindow(video_hwnd, SW_HIDE) };
+            cache.shown = false;
+        }
         return;
     }
+
+    let target = CachedBackdropGeom {
+        x,
+        y,
+        w,
+        h,
+        shown: true,
+    };
+    let mut cache = state.cached_geom.lock();
+    if !force_zorder && *cache == target {
+        return;
+    }
+    *cache = target;
+    drop(cache);
 
     // SAFETY: Glues `video_hwnd` strictly 1 Z-slot underneath `gpui_hwnd` without stealing focus.
     unsafe {
@@ -441,7 +543,6 @@ unsafe extern "system" fn video_backdrop_wndproc(
     match msg {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_CLOSE => {
-            // Forward any external WM_CLOSE directly to the main GPUI window
             // SAFETY: `GWLP_USERDATA` holds 0 or valid `SharedHostState` pointer until `Drop`.
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedHostState;
             if !ptr.is_null() {
@@ -475,11 +576,15 @@ unsafe extern "system" fn gpui_sync_subclass_proc(
         // SAFETY: `ref_data` is `state_raw`, valid until `RemoveWindowSubclass` in `Drop`.
         let state = unsafe { &*(ref_data as *const SharedHostState) };
         match msg {
-            WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_SHOWWINDOW | WM_ACTIVATE
-            | WM_ACTIVATEAPP | WM_EXITSIZEMOVE => {
+            WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_EXITSIZEMOVE => {
                 let show = state.visible.load(Ordering::Relaxed);
                 // SAFETY: Both HWNDs are valid during subclass lifetime.
-                unsafe { sync_video_backdrop(hwnd, state.video_hwnd, show) };
+                unsafe { sync_video_backdrop(state, show, false) };
+            }
+            WM_SHOWWINDOW | WM_ACTIVATE | WM_ACTIVATEAPP => {
+                let show = state.visible.load(Ordering::Relaxed);
+                // SAFETY: Force Z-order glue on activation/show transitions.
+                unsafe { sync_video_backdrop(state, show, true) };
             }
             WM_DESTROY => {
                 // SAFETY: Hide backdrop immediately when main window is destroyed.

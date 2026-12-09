@@ -1,52 +1,27 @@
 //! Lightweight, zero-bloat persistence for Saker (`%LOCALAPPDATA%\Saker\`).
-//! Stores recent playback history (with auto-resume timestamps) and minimal user preferences.
+//! Stores recent playback history (with auto-resume timestamps) and minimal engine preferences.
+//! Brand palette is locked strictly to Saker Darkroom Optical (`BRAND_DESIGN_SYSTEM.md`).
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const MAX_HISTORY_ENTRIES: usize = 12;
+const MAX_HISTORY_ENTRIES: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum AccentTheme {
-    #[default]
-    CinemaAmber,
-    KineticEmerald,
-    GlacierCyan,
-}
+pub const AUDIO_EXTS: &[&str] = &[
+    "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "alac", "ape", "wma", "aiff", "dsf",
+];
 
-impl AccentTheme {
-    #[must_use]
-    pub const fn hex(self) -> u32 {
-        match self {
-            Self::CinemaAmber => 0xFFB547,
-            Self::KineticEmerald => 0x34D399,
-            Self::GlacierCyan => 0x38BDF8,
-        }
-    }
-
-    #[must_use]
-    pub const fn ink(self) -> u32 {
-        match self {
-            Self::CinemaAmber => 0x1F1300,
-            Self::KineticEmerald => 0x052116,
-            Self::GlacierCyan => 0x041C2C,
-        }
-    }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::CinemaAmber => "影院暖琥珀",
-            Self::KineticEmerald => "极光翡翠绿",
-            Self::GlacierCyan => "冰川激光青",
-        }
-    }
+#[must_use]
+pub fn is_audio_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| AUDIO_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SakerConfig {
-    pub accent: AccentTheme,
     pub hq_mode: bool,
     pub audio_exclusive: bool,
     pub display_resample: bool,
@@ -57,7 +32,6 @@ pub struct SakerConfig {
 impl Default for SakerConfig {
     fn default() -> Self {
         Self {
-            accent: AccentTheme::CinemaAmber,
             hq_mode: false,
             audio_exclusive: false,
             display_resample: true,
@@ -86,40 +60,18 @@ impl WatchHistoryEntry {
     }
 
     #[must_use]
-    pub fn ext_badge(&self) -> String {
-        Path::new(&self.path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map_or_else(|| "MEDIA".into(), str::to_ascii_uppercase)
+    pub fn is_audio(&self) -> bool {
+        is_audio_path(&self.path)
     }
 
+    /// Returns the concise filename (keeping extension like IINA's minimal list).
     #[must_use]
-    pub fn clean_display_title(&self) -> String {
-        let base = Path::new(&self.title)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&self.title);
-        if base.matches('.').count() >= 2 {
-            // Replace dot-separators between words while preserving decimals like "7.1" / "5.1"
-            let chars: Vec<char> = base.chars().collect();
-            let mut out = String::with_capacity(base.len());
-            for (i, &c) in chars.iter().enumerate() {
-                if c == '.' {
-                    let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
-                    let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
-                    if prev_digit && next_digit {
-                        out.push('.');
-                    } else {
-                        out.push(' ');
-                    }
-                } else {
-                    out.push(c);
-                }
-            }
-            out.split_whitespace().collect::<Vec<_>>().join(" ")
-        } else {
-            base.to_string()
-        }
+    pub fn display_filename(&self) -> String {
+        Path::new(&self.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .map_or_else(|| self.title.clone(), ToString::to_string)
     }
 }
 
@@ -165,6 +117,7 @@ pub fn save_history(entries: &[WatchHistoryEntry]) {
     }
 }
 
+/// Inserts or promotes a media item to the front of recent history with its latest playback position.
 pub fn record_watch_progress(
     entries: &mut Vec<WatchHistoryEntry>,
     path: &str,
@@ -172,21 +125,27 @@ pub fn record_watch_progress(
     position_secs: f64,
     duration_secs: f64,
 ) {
-    if path.is_empty() {
+    if path.trim().is_empty() {
         return;
     }
-    let clean_title = if title.trim().is_empty() {
+    let clean_pos = if duration_secs > 10.0 && position_secs > duration_secs - 10.0 {
+        0.0
+    } else if position_secs.is_finite() && position_secs >= 0.0 {
+        position_secs
+    } else {
+        0.0
+    };
+    let clean_dur = if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs
+    } else {
+        0.0
+    };
+    let display = if title.trim().is_empty() {
         Path::new(path)
             .file_name()
             .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
     } else {
-        title.trim().to_string()
-    };
-
-    let saved_pos = if duration_secs > 10.0 && position_secs / duration_secs >= 0.96 {
-        0.0
-    } else {
-        position_secs.max(0.0)
+        title.to_string()
     };
 
     entries.retain(|e| !e.path.eq_ignore_ascii_case(path));
@@ -194,27 +153,28 @@ pub fn record_watch_progress(
         0,
         WatchHistoryEntry {
             path: path.to_string(),
-            title: clean_title,
-            position_secs: saved_pos,
-            duration_secs: duration_secs.max(0.0),
+            title: display,
+            position_secs: clean_pos,
+            duration_secs: clean_dur,
         },
     );
-    entries.truncate(MAX_HISTORY_ENTRIES);
+    if entries.len() > MAX_HISTORY_ENTRIES {
+        entries.truncate(MAX_HISTORY_ENTRIES);
+    }
     save_history(entries);
 }
 
+/// Looks up a previously saved resume position (returns `Some(secs)` if meaningfully mid-file).
 #[must_use]
 pub fn lookup_resume_position(entries: &[WatchHistoryEntry], path: &str) -> Option<f64> {
-    entries
-        .iter()
-        .find(|e| e.path.eq_ignore_ascii_case(path))
-        .and_then(|e| {
-            if e.position_secs >= 5.0
-                && (e.duration_secs <= 0.0 || e.position_secs < e.duration_secs * 0.96)
-            {
-                Some(e.position_secs)
-            } else {
-                None
-            }
-        })
+    entries.iter().find_map(|e| {
+        if e.path.eq_ignore_ascii_case(path)
+            && e.position_secs >= 5.0
+            && (e.duration_secs <= 1.0 || e.position_secs < e.duration_secs - 15.0)
+        {
+            Some(e.position_secs)
+        } else {
+            None
+        }
+    })
 }

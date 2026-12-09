@@ -1,5 +1,7 @@
 //! Dynamic FFI bindings to `libmpv-2.dll`.
 //! All raw `libmpv` pointers are strictly contained inside this module and `crate::player`.
+//! Hot-path property writes and commands use zero-allocation `&CStr` and async `libmpv` exports
+//! so the Win32/GPUI UI thread never allocates on the heap or stalls on `libmpv`'s core lock.
 
 #![allow(dead_code)]
 
@@ -20,12 +22,23 @@ pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
+pub const MPV_END_FILE_REASON_EOF: c_int = 0;
+
 #[repr(C)]
 pub struct MpvEvent {
     pub event_id: c_int,
     pub error: c_int,
     pub reply_userdata: u64,
     pub data: *mut c_void,
+}
+
+#[repr(C)]
+pub struct MpvEventEndFile {
+    pub reason: c_int,
+    pub error: c_int,
+    pub playlist_entry_id: i64,
+    pub playlist_insert_id: i64,
+    pub playlist_insert_num_entries: c_int,
 }
 
 #[repr(C)]
@@ -50,6 +63,8 @@ pub struct MpvLib {
         unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
     pub mpv_set_property:
         unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    pub mpv_set_property_async:
+        unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int, *mut c_void) -> c_int,
     pub mpv_set_property_string:
         unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
     pub mpv_get_property:
@@ -67,7 +82,7 @@ unsafe impl Sync for MpvLib {}
 
 impl MpvLib {
     pub fn load() -> Result<Self, String> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
@@ -143,6 +158,10 @@ impl MpvLib {
                 mpv_set_property,
                 unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int
             ),
+            mpv_set_property_async: load_sym!(
+                mpv_set_property_async,
+                unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int, *mut c_void) -> c_int
+            ),
             mpv_set_property_string: load_sym!(
                 mpv_set_property_string,
                 unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int
@@ -169,6 +188,13 @@ impl MpvLib {
 
     /// # Safety
     /// `handle` must be a valid, non-null `mpv_handle` created by `mpv_create`.
+    pub unsafe fn set_option_cstr(&self, handle: *mut c_void, name: &CStr, value: &CStr) -> c_int {
+        // SAFETY: Caller guarantees `handle` is valid; `name` and `value` are NUL-terminated.
+        unsafe { (self.mpv_set_option_string)(handle, name.as_ptr(), value.as_ptr()) }
+    }
+
+    /// # Safety
+    /// `handle` must be a valid, non-null `mpv_handle` created by `mpv_create`.
     pub unsafe fn set_option(&self, handle: *mut c_void, name: &str, value: &str) -> c_int {
         let Ok(k) = CString::new(name) else {
             return -1;
@@ -182,15 +208,12 @@ impl MpvLib {
 
     /// # Safety
     /// `handle` must be a valid, non-null `mpv_handle` created by `mpv_create`.
-    pub unsafe fn set_option_i64(&self, handle: *mut c_void, name: &str, mut value: i64) -> c_int {
-        let Ok(k) = CString::new(name) else {
-            return -1;
-        };
+    pub unsafe fn set_option_i64(&self, handle: *mut c_void, name: &CStr, mut value: i64) -> c_int {
         // SAFETY: Caller guarantees `handle` is valid; `value` is aligned `i64` matching `MPV_FORMAT_INT64`.
         unsafe {
             (self.mpv_set_option)(
                 handle,
-                k.as_ptr(),
+                name.as_ptr(),
                 MPV_FORMAT_INT64,
                 (&raw mut value).cast::<c_void>(),
             )
@@ -199,11 +222,24 @@ impl MpvLib {
 
     /// # Safety
     /// `handle` must be a valid, initialized `mpv_handle`.
-    pub unsafe fn observe(&self, handle: *mut c_void, userdata: u64, name: &str, format: c_int) {
-        if let Ok(k) = CString::new(name) {
-            // SAFETY: Caller guarantees `handle` is valid; `k` is NUL-terminated.
-            unsafe { (self.mpv_observe_property)(handle, userdata, k.as_ptr(), format) };
+    pub unsafe fn observe(&self, handle: *mut c_void, userdata: u64, name: &CStr, format: c_int) {
+        // SAFETY: Caller guarantees `handle` is valid; `name` is NUL-terminated.
+        unsafe { (self.mpv_observe_property)(handle, userdata, name.as_ptr(), format) };
+    }
+
+    /// Zero-allocation async command dispatch for static `&CStr` arguments.
+    /// # Safety
+    /// `handle` must be a valid, initialized `mpv_handle`.
+    pub unsafe fn command_cstr(&self, handle: *mut c_void, args: &[&CStr]) {
+        let mut ptrs = [std::ptr::null::<c_char>(); 8];
+        if args.len() >= ptrs.len() {
+            return;
         }
+        for (i, a) in args.iter().enumerate() {
+            ptrs[i] = a.as_ptr();
+        }
+        // SAFETY: `ptrs` is a NUL-terminated array of valid C string pointers outliving the call.
+        unsafe { (self.mpv_command_async)(handle, 0, ptrs.as_ptr()) };
     }
 
     /// # Safety
@@ -228,36 +264,60 @@ impl MpvLib {
         }
     }
 
+    /// Zero-allocation string property write using static `&CStr` literals.
     /// # Safety
     /// `handle` must be a valid, initialized `mpv_handle`.
-    pub unsafe fn set_prop_double(&self, handle: *mut c_void, name: &str, mut value: f64) {
-        if let Ok(k) = CString::new(name) {
-            // SAFETY: `value` is a valid `f64` pointer matching `MPV_FORMAT_DOUBLE`.
-            unsafe {
-                (self.mpv_set_property)(
-                    handle,
-                    k.as_ptr(),
-                    MPV_FORMAT_DOUBLE,
-                    (&raw mut value).cast::<c_void>(),
-                );
-            }
+    pub unsafe fn set_prop_cstr(&self, handle: *mut c_void, name: &CStr, value: &CStr) {
+        // SAFETY: Caller guarantees `handle` is valid; `name` and `value` are NUL-terminated.
+        unsafe { (self.mpv_set_property_string)(handle, name.as_ptr(), value.as_ptr()) };
+    }
+
+    /// Zero-allocation async `f64` property write (never stalls UI thread during scrubbing/volume drag).
+    /// # Safety
+    /// `handle` must be a valid, initialized `mpv_handle`.
+    pub unsafe fn set_prop_double_async(&self, handle: *mut c_void, name: &CStr, mut value: f64) {
+        // SAFETY: `value` is copied synchronously by `mpv_set_property_async` before returning.
+        unsafe {
+            (self.mpv_set_property_async)(
+                handle,
+                0,
+                name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                (&raw mut value).cast::<c_void>(),
+            );
         }
     }
 
+    /// Zero-allocation async `i64` property write.
     /// # Safety
     /// `handle` must be a valid, initialized `mpv_handle`.
-    pub unsafe fn set_prop_flag(&self, handle: *mut c_void, name: &str, flag: bool) {
-        if let Ok(k) = CString::new(name) {
-            let mut val: c_int = c_int::from(flag);
-            // SAFETY: `val` is a valid `c_int` pointer matching `MPV_FORMAT_FLAG`.
-            unsafe {
-                (self.mpv_set_property)(
-                    handle,
-                    k.as_ptr(),
-                    MPV_FORMAT_FLAG,
-                    (&raw mut val).cast::<c_void>(),
-                );
-            }
+    pub unsafe fn set_prop_i64_async(&self, handle: *mut c_void, name: &CStr, mut value: i64) {
+        // SAFETY: `value` is copied synchronously by `mpv_set_property_async` before returning.
+        unsafe {
+            (self.mpv_set_property_async)(
+                handle,
+                0,
+                name.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&raw mut value).cast::<c_void>(),
+            );
+        }
+    }
+
+    /// Zero-allocation async boolean flag property write.
+    /// # Safety
+    /// `handle` must be a valid, initialized `mpv_handle`.
+    pub unsafe fn set_prop_flag_async(&self, handle: *mut c_void, name: &CStr, flag: bool) {
+        let mut val: c_int = c_int::from(flag);
+        // SAFETY: `val` is copied synchronously by `mpv_set_property_async` before returning.
+        unsafe {
+            (self.mpv_set_property_async)(
+                handle,
+                0,
+                name.as_ptr(),
+                MPV_FORMAT_FLAG,
+                (&raw mut val).cast::<c_void>(),
+            );
         }
     }
 
@@ -267,6 +327,22 @@ impl MpvLib {
         let k = CString::new(name).ok()?;
         // SAFETY: `mpv_get_property_string` returns either NULL or an `mpv_free`-able UTF-8 C string.
         let ptr = unsafe { (self.mpv_get_property_string)(handle, k.as_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is non-null and valid until `mpv_free` is called immediately below.
+        let s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        // SAFETY: `ptr` was allocated by `mpv_get_property_string` and must be freed via `mpv_free`.
+        unsafe { (self.mpv_free)(ptr.cast::<c_void>()) };
+        Some(s)
+    }
+
+    /// Zero-allocation string property read using static `&CStr`.
+    /// # Safety
+    /// `handle` must be a valid, initialized `mpv_handle`.
+    pub unsafe fn get_prop_string_cstr(&self, handle: *mut c_void, name: &CStr) -> Option<String> {
+        // SAFETY: `mpv_get_property_string` returns either NULL or an `mpv_free`-able UTF-8 C string.
+        let ptr = unsafe { (self.mpv_get_property_string)(handle, name.as_ptr()) };
         if ptr.is_null() {
             return None;
         }
@@ -296,6 +372,22 @@ impl MpvLib {
 
     /// # Safety
     /// `handle` must be a valid, initialized `mpv_handle`.
+    pub unsafe fn get_prop_double_cstr(&self, handle: *mut c_void, name: &CStr) -> Option<f64> {
+        let mut val: f64 = 0.0;
+        // SAFETY: `val` is a valid `f64` out-parameter matching `MPV_FORMAT_DOUBLE`.
+        let err = unsafe {
+            (self.mpv_get_property)(
+                handle,
+                name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                (&raw mut val).cast::<c_void>(),
+            )
+        };
+        if err >= 0 { Some(val) } else { None }
+    }
+
+    /// # Safety
+    /// `handle` must be a valid, initialized `mpv_handle`.
     pub unsafe fn get_prop_i64(&self, handle: *mut c_void, name: &str) -> Option<i64> {
         let k = CString::new(name).ok()?;
         let mut val: i64 = 0;
@@ -304,6 +396,22 @@ impl MpvLib {
             (self.mpv_get_property)(
                 handle,
                 k.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&raw mut val).cast::<c_void>(),
+            )
+        };
+        if err >= 0 { Some(val) } else { None }
+    }
+
+    /// # Safety
+    /// `handle` must be a valid, initialized `mpv_handle`.
+    pub unsafe fn get_prop_i64_cstr(&self, handle: *mut c_void, name: &CStr) -> Option<i64> {
+        let mut val: i64 = 0;
+        // SAFETY: `val` is a valid `i64` out-parameter matching `MPV_FORMAT_INT64`.
+        let err = unsafe {
+            (self.mpv_get_property)(
+                handle,
+                name.as_ptr(),
                 MPV_FORMAT_INT64,
                 (&raw mut val).cast::<c_void>(),
             )
