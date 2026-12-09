@@ -562,8 +562,7 @@ impl MpvEngine {
                                     // SAFETY: Valid `MpvLib` error translation.
                                     let err_msg = unsafe { ev_lib.error_string(end.error) };
                                     ev_hot.has_media.store(false, Ordering::Release);
-                                    ev_cold.lock().last_error =
-                                        format!("无法播放该媒体 ({err_msg})");
+                                    ev_cold.lock().last_error = err_msg;
                                     ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                 } else if end.reason == MPV_END_FILE_REASON_EOF {
                                     ev_hot.eof_count.fetch_add(1, Ordering::Release);
@@ -605,11 +604,13 @@ impl MpvEngine {
                                     // SAFETY: `MPV_FORMAT_DOUBLE` carries a valid `f64` pointer.
                                     let v = unsafe { *prop.data.cast::<f64>() };
                                     ev_hot.volume_bits.store(v.to_bits(), Ordering::Relaxed);
+                                    let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                                 }
                                 (OBS_MUTE, MPV_FORMAT_FLAG) => {
                                     // SAFETY: `MPV_FORMAT_FLAG` carries a valid `c_int` pointer.
                                     let m = unsafe { *prop.data.cast::<c_int>() } != 0;
                                     ev_hot.is_muted.store(m, Ordering::Relaxed);
+                                    let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                                 }
                                 (OBS_EOF_REACHED, MPV_FORMAT_FLAG) => {
                                     // SAFETY: `MPV_FORMAT_FLAG` carries a valid `c_int` pointer.

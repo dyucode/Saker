@@ -284,6 +284,7 @@ pub struct PlayerView {
     hovered_recent: Option<usize>,
     music_shuffle: bool,
     music_repeat: bool,
+    music_ended_idle: bool,
     last_activity: Instant,
     osd: Option<OsdMessage>,
     last_click: Option<Instant>,
@@ -398,6 +399,7 @@ impl PlayerView {
             hovered_recent: None,
             music_shuffle: false,
             music_repeat: true,
+            music_ended_idle: false,
             last_activity: Instant::now(),
             osd: None,
             last_click: None,
@@ -515,7 +517,12 @@ impl PlayerView {
                                 // Stream/codec load failure recovery: return cleanly to Welcome instead of black screen!
                                 view.switch_window_mode(WindowMode::Welcome, true, cx);
                                 if !view.snapshot.last_error.is_empty() {
-                                    let err_msg = view.snapshot.last_error.clone();
+                                    let prefix = view
+                                        .config
+                                        .language
+                                        .tr("无法播放该媒体", "Failed to play media");
+                                    let err_msg =
+                                        format!("{prefix} ({})", view.snapshot.last_error);
                                     view.show_osd(icons::CLOSE, err_msg, cx);
                                 }
                             } else if !hot_audio {
@@ -622,7 +629,15 @@ impl PlayerView {
             return Some(existing);
         }
         let Some(hwnd) = self.gpui_hwnd else {
-            self.init_error = Some("无法获取 Win32 窗口句柄".into());
+            self.init_error = Some(
+                self.config
+                    .language
+                    .tr(
+                        "无法获取 Win32 窗口句柄",
+                        "Failed to acquire Win32 window handle",
+                    )
+                    .into(),
+            );
             return None;
         };
         let host = match self.video_host() {
@@ -745,6 +760,7 @@ impl PlayerView {
         }
         self.snapshot.has_media = false;
         self.snapshot.is_audio_only = false;
+        self.music_ended_idle = false;
         self.album_art = None;
         self.drawer_open = false;
         self.show_stats = false;
@@ -771,6 +787,17 @@ impl PlayerView {
         path: &str,
         allow_resume: bool,
         allow_resize: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_media_path_ext(path, allow_resume, allow_resize, true, cx);
+    }
+
+    fn open_media_path_ext(
+        &mut self,
+        path: &str,
+        allow_resume: bool,
+        allow_resize: bool,
+        rebuild_playlist: bool,
         cx: &mut Context<Self>,
     ) {
         let trimmed = path.trim();
@@ -803,15 +830,13 @@ impl PlayerView {
             None
         };
 
-        self.switch_window_mode(
-            if audio_only {
-                WindowMode::Music
-            } else {
-                WindowMode::Video
-            },
-            allow_resize,
-            cx,
-        );
+        let target_mode = if audio_only {
+            WindowMode::Music
+        } else {
+            WindowMode::Video
+        };
+        let mode_changing = self.window_mode != target_mode;
+        self.switch_window_mode(target_mode, allow_resize || mode_changing, cx);
 
         if let Some(host) = self.video_host() {
             host.set_visible(!audio_only);
@@ -822,41 +847,76 @@ impl PlayerView {
         } else {
             None
         };
+        self.music_ended_idle = false;
         self.bitrate_history.clear();
         self.read_history.clear();
         self.buffer_history.clear();
 
         eng.load_file(trimmed, resume);
 
-        if self.config.auto_folder_playlist && !is_remote {
-            let siblings = scan_sibling_media(trimmed);
-            let idx = siblings
-                .iter()
-                .position(|p| p.eq_ignore_ascii_case(trimmed))
-                .unwrap_or(0);
-            self.playlist = siblings;
-            self.playlist_index = idx;
-        } else {
-            self.playlist = vec![trimmed.to_string()];
-            self.playlist_index = 0;
+        if rebuild_playlist {
+            if self.config.auto_folder_playlist && !is_remote {
+                let siblings = scan_sibling_media(trimmed);
+                let idx = siblings
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(trimmed))
+                    .unwrap_or(0);
+                self.playlist = siblings;
+                self.playlist_index = idx;
+            } else {
+                self.playlist = vec![trimmed.to_string()];
+                self.playlist_index = 0;
+            }
         }
 
         self.chapters.clear();
         self.tracks.clear();
-        self.bitrate_history.clear();
-        self.read_history.clear();
         self.active_popover = ActivePopover::None;
         self.drawer_open = false;
-        self.show_stats = false;
         let _ = eng.sync_snapshot(&mut self.snapshot);
         self.last_eof_count = eng.hot.eof_count.load(Ordering::Acquire);
         if let Some(pos) = resume {
-            self.show_osd(icons::HISTORY, format!("已续播 {}", format_time(pos)), cx);
+            let msg = match self.config.language {
+                UiLang::ZhCn => format!("已续播 {}", format_time(pos)),
+                UiLang::En => format!("Resumed at {}", format_time(pos)),
+            };
+            self.show_osd(icons::HISTORY, msg, cx);
         }
         self.wake_chrome(cx);
         if !audio_only && let Some(host) = self.video_host() {
             host.sync_now();
         }
+    }
+
+    /// Toggles pause cleanly, or replays from track start if a song/album finished with Repeat OFF!
+    fn toggle_play_or_replay(&mut self, cx: &mut Context<Self>) {
+        if self.music_ended_idle {
+            let idx = self
+                .playlist_index
+                .min(self.playlist.len().saturating_sub(1));
+            self.play_playlist_index(idx, false, cx);
+            return;
+        }
+        if let Some(eng) = self.engine() {
+            eng.toggle_pause();
+            self.snapshot.is_paused = !self.snapshot.is_paused;
+            self.wake_chrome(cx);
+            cx.notify();
+        }
+    }
+
+    fn pick_shuffle_index(&self) -> usize {
+        if self.playlist.len() <= 1 {
+            return 0;
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.subsec_nanos() as usize);
+        let mut candidate = seed % self.playlist.len();
+        if candidate == self.playlist_index {
+            candidate = (candidate + 1) % self.playlist.len();
+        }
+        candidate
     }
 
     fn handle_music_track_ended(&mut self, cx: &mut Context<Self>) {
@@ -865,25 +925,26 @@ impl PlayerView {
         }
         if self.playlist.len() == 1 {
             if self.music_repeat {
-                let p = self.playlist[0].clone();
-                self.open_media_path(&p, false, false, cx);
+                self.play_playlist_index(0, false, cx);
+            } else {
+                self.music_ended_idle = true;
+                self.snapshot.is_paused = true;
+                self.snapshot.position = 0.0;
+                cx.notify();
             }
             return;
         }
         let next_idx = if self.music_shuffle {
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(1, |d| d.subsec_nanos() as usize);
-            let mut candidate = seed % self.playlist.len();
-            if candidate == self.playlist_index {
-                candidate = (candidate + 1) % self.playlist.len();
-            }
-            candidate
+            self.pick_shuffle_index()
         } else if self.playlist_index + 1 < self.playlist.len() {
             self.playlist_index + 1
         } else if self.music_repeat {
             0
         } else {
+            self.music_ended_idle = true;
+            self.snapshot.is_paused = true;
+            self.snapshot.position = 0.0;
+            cx.notify();
             return;
         };
         self.play_playlist_index(next_idx, false, cx);
@@ -892,22 +953,43 @@ impl PlayerView {
     fn play_playlist_index(&mut self, idx: usize, allow_resume: bool, cx: &mut Context<Self>) {
         if let Some(target) = self.playlist.get(idx).cloned() {
             self.playlist_index = idx;
-            self.open_media_path(&target, allow_resume, false, cx);
+            self.open_media_path_ext(&target, allow_resume, false, false, cx);
         }
     }
 
     fn play_playlist_delta(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.playlist.len() <= 1 {
+        // Standard player UX: pressing Previous after 3.5s restarts the current song at 0:00!
+        if delta < 0
+            && self.snapshot.is_audio_only
+            && !self.music_ended_idle
+            && self.snapshot.position > 3.5
+        {
             if let Some(eng) = self.engine() {
                 eng.seek_exact(0.0);
+                self.snapshot.position = 0.0;
+                cx.notify();
             }
             return;
         }
-        let len = self.playlist.len() as isize;
-        let next = if self.music_repeat {
-            (self.playlist_index as isize + delta).rem_euclid(len) as usize
+        if self.playlist.len() <= 1 {
+            if self.music_ended_idle {
+                self.play_playlist_index(0, false, cx);
+            } else if let Some(eng) = self.engine() {
+                eng.seek_exact(0.0);
+                self.snapshot.position = 0.0;
+                cx.notify();
+            }
+            return;
+        }
+        let next = if delta > 0 && self.snapshot.is_audio_only && self.music_shuffle {
+            self.pick_shuffle_index()
         } else {
-            (self.playlist_index as isize + delta).clamp(0, len - 1) as usize
+            let len = self.playlist.len() as isize;
+            if self.music_repeat || !self.snapshot.is_audio_only {
+                (self.playlist_index as isize + delta).rem_euclid(len) as usize
+            } else {
+                (self.playlist_index as isize + delta).clamp(0, len - 1) as usize
+            }
         };
         self.play_playlist_index(next, false, cx);
     }
@@ -1197,6 +1279,7 @@ impl PlayerView {
     }
 
     fn handle_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let mut dropped_media: Vec<String> = Vec::new();
         for p in paths.paths() {
             let ext = p
                 .extension()
@@ -1216,9 +1299,16 @@ impl PlayerView {
                     self.show_osd(icons::SUBTITLES, msg, cx);
                 }
             } else {
-                self.open_media_path(&s, true, true, cx);
-                break;
+                dropped_media.push(s);
             }
+        }
+        if dropped_media.len() == 1 {
+            self.open_media_path(&dropped_media[0], true, true, cx);
+        } else if dropped_media.len() > 1 {
+            let first = dropped_media[0].clone();
+            self.playlist = dropped_media;
+            self.playlist_index = 0;
+            self.open_media_path_ext(&first, true, true, false, cx);
         }
     }
 
@@ -1411,11 +1501,10 @@ impl PlayerView {
             "o" => Self::open_file_dialog(lang, cx),
             "i" if self.snapshot.has_media => self.toggle_stats_for_nerds(cx),
             "space" => {
-                if let Some(eng) = self.engine()
-                    && self.snapshot.has_media
-                {
-                    eng.toggle_pause();
-                    let (ic, label) = if self.snapshot.is_paused {
+                if self.snapshot.has_media {
+                    let was_paused = self.snapshot.is_paused;
+                    self.toggle_play_or_replay(cx);
+                    let (ic, label) = if was_paused {
                         (icons::PLAY, lang.tr("播放", "Play"))
                     } else {
                         (icons::PAUSE, lang.tr("暂停", "Pause"))
@@ -1423,8 +1512,13 @@ impl PlayerView {
                     if !self.snapshot.is_audio_only {
                         self.show_osd(ic, label, cx);
                     }
-                    self.wake_chrome(cx);
                 }
+            }
+            "pageup" if self.snapshot.has_media => {
+                self.play_playlist_delta(-1, cx);
+            }
+            "pagedown" | "n" if self.snapshot.has_media && self.playlist.len() > 1 => {
+                self.play_playlist_delta(1, cx);
             }
             "left" => {
                 if let Some(eng) = self.engine()
@@ -1499,12 +1593,16 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
+                    let next_muted = !self.snapshot.is_muted;
                     eng.toggle_mute();
-                    if !self.snapshot.is_audio_only {
-                        let (ic, label) = if self.snapshot.is_muted {
-                            (icons::VOL_HIGH, lang.tr("取消静音", "Unmuted"))
-                        } else {
+                    self.snapshot.is_muted = next_muted;
+                    if self.snapshot.is_audio_only {
+                        cx.notify();
+                    } else {
+                        let (ic, label) = if next_muted {
                             (icons::VOL_MUTE, lang.tr("已静音", "Muted"))
+                        } else {
+                            (icons::VOL_HIGH, lang.tr("取消静音", "Unmuted"))
                         };
                         self.show_osd(ic, label, cx);
                     }
@@ -1519,10 +1617,11 @@ impl PlayerView {
             "f" | "f11" | "enter" if self.snapshot.has_media => {
                 if self.is_pip {
                     self.toggle_pip(cx);
-                }
-                window.toggle_fullscreen();
-                if let Some(host) = self.video_host() {
-                    host.sync_now();
+                } else {
+                    window.toggle_fullscreen();
+                    if let Some(host) = self.video_host() {
+                        host.sync_now();
+                    }
                 }
             }
             "escape" => {
@@ -2520,6 +2619,9 @@ impl PlayerView {
                                                 cx.listener(|this, _, _, cx| {
                                                     if let Some(eng) = this.engine() {
                                                         eng.toggle_mute();
+                                                        this.snapshot.is_muted =
+                                                            !this.snapshot.is_muted;
+                                                        cx.notify();
                                                     }
                                                     cx.stop_propagation();
                                                 }),
@@ -2583,11 +2685,11 @@ impl PlayerView {
                                                     cx.listener(|this, _, _, cx| {
                                                         if let Some(eng) = this.engine() {
                                                             eng.seek_relative(-10.0);
-                                                            this.show_osd(
-                                                                icons::REWIND,
-                                                                "-10 秒",
-                                                                cx,
-                                                            );
+                                                            let msg = this
+                                                                .config
+                                                                .language
+                                                                .tr("-10 秒", "-10 s");
+                                                            this.show_osd(icons::REWIND, msg, cx);
                                                         }
                                                         cx.stop_propagation();
                                                     }),
@@ -2609,10 +2711,7 @@ impl PlayerView {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
-                                                    if let Some(eng) = this.engine() {
-                                                        eng.toggle_pause();
-                                                        this.wake_chrome(cx);
-                                                    }
+                                                    this.toggle_play_or_replay(cx);
                                                     cx.stop_propagation();
                                                 }),
                                             )
@@ -2634,11 +2733,11 @@ impl PlayerView {
                                                     cx.listener(|this, _, _, cx| {
                                                         if let Some(eng) = this.engine() {
                                                             eng.seek_relative(10.0);
-                                                            this.show_osd(
-                                                                icons::FORWARD,
-                                                                "+10 秒",
-                                                                cx,
-                                                            );
+                                                            let msg = this
+                                                                .config
+                                                                .language
+                                                                .tr("+10 秒", "+10 s");
+                                                            this.show_osd(icons::FORWARD, msg, cx);
                                                         }
                                                         cx.stop_propagation();
                                                     }),
@@ -2749,6 +2848,12 @@ impl PlayerView {
                                     .h(px(20.0))
                                     .flex()
                                     .items_center()
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        if !*hovered && !this.is_dragging_seek {
+                                            this.seek_hover_ratio = None;
+                                            cx.notify();
+                                        }
+                                    }))
                                     .on_mouse_move(cx.listener(
                                         |this, ev: &MouseMoveEvent, window, cx| {
                                             let vp = window.viewport_size();
@@ -3150,6 +3255,12 @@ impl PlayerView {
                                             .h(px(22.0))
                                             .flex()
                                             .items_center()
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                if !*hovered && !this.is_dragging_seek {
+                                                    this.seek_hover_ratio = None;
+                                                    cx.notify();
+                                                }
+                                            }))
                                             .on_mouse_move(cx.listener(
                                                 |this, ev: &MouseMoveEvent, window, cx| {
                                                     let vp = window.viewport_size();
@@ -3292,10 +3403,7 @@ impl PlayerView {
                                                         .on_mouse_down(
                                                             MouseButton::Left,
                                                             cx.listener(|this, _, _, cx| {
-                                                                if let Some(eng) = this.engine() {
-                                                                    eng.toggle_pause();
-                                                                    this.wake_chrome(cx);
-                                                                }
+                                                                this.toggle_play_or_replay(cx);
                                                                 cx.stop_propagation();
                                                             }),
                                                         )
@@ -3361,6 +3469,9 @@ impl PlayerView {
                                                             cx.listener(|this, _, _, cx| {
                                                                 if let Some(eng) = this.engine() {
                                                                     eng.toggle_mute();
+                                                                    this.snapshot.is_muted =
+                                                                        !this.snapshot.is_muted;
+                                                                    cx.notify();
                                                                 }
                                                                 cx.stop_propagation();
                                                             }),
@@ -5253,18 +5364,18 @@ impl PlayerView {
     }
 
     // =========================================================================
-    // Right-Click Context Menu (Quick access to `Stats for Nerds`, Open, PiP)
+    // Right-Click Context Menu (Clean & Minimal: Play/Pause, Open, PiP, Stats for Nerds)
     // =========================================================================
     fn render_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.config.language;
         let vp = window.viewport_size();
         let win_w = f32::from(vp.width);
         let win_h = f32::from(vp.height);
-        let menu_w = 236.0_f32;
+        let menu_w = 228.0_f32;
         let menu_h = if self.snapshot.is_audio_only {
-            230.0_f32
+            162.0_f32
         } else {
-            264.0_f32
+            196.0_f32
         };
         let x = self
             .context_menu_pos
@@ -5365,12 +5476,9 @@ impl PlayerView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(eng) = this.engine() {
-                            eng.toggle_pause();
-                        }
                         this.active_popover = ActivePopover::None;
+                        this.toggle_play_or_replay(cx);
                         cx.stop_propagation();
-                        cx.notify();
                     }),
                 ),
             )
@@ -5441,38 +5549,6 @@ impl PlayerView {
                     cx.listener(|this, _, _, cx| {
                         this.active_popover = ActivePopover::None;
                         this.toggle_stats_for_nerds(cx);
-                        cx.stop_propagation();
-                    }),
-                ),
-            )
-            .child(
-                item(
-                    "ctx-settings",
-                    icons::SETTINGS,
-                    lang.tr("偏好设置…", "Preferences…"),
-                    "Ctrl+,",
-                    false,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.open_settings_tab(SettingsTab::General, cx);
-                        cx.stop_propagation();
-                    }),
-                ),
-            )
-            .child(
-                item(
-                    "ctx-about",
-                    icons::SPARKLES,
-                    lang.tr("关于与检查更新…", "About & Check for Updates…"),
-                    "",
-                    false,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.open_settings_tab(SettingsTab::About, cx);
                         cx.stop_propagation();
                     }),
                 ),
@@ -5927,6 +6003,21 @@ impl Render for PlayerView {
                 this.handle_drop(paths, cx);
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                // Guard against sticky drag if left button was released while cursor was outside the window!
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    if this.is_dragging_seek {
+                        this.is_dragging_seek = false;
+                        if let Some(rel) = this.seek_drag_ratio.take()
+                            && this.snapshot.duration > 0.1
+                            && let Some(eng) = this.engine()
+                        {
+                            eng.seek_exact(f64::from(rel) * this.snapshot.duration);
+                        }
+                        cx.notify();
+                    }
+                    this.is_dragging_volume = false;
+                    this.is_dragging_stats = false;
+                }
                 if this.is_dragging_seek {
                     let vp = window.viewport_size();
                     let rel = this.seek_ratio_from_window_x(
@@ -6080,9 +6171,7 @@ impl Render for PlayerView {
                                 {
                                     this.last_click = None;
                                     // Undo the first click's pause toggle so fullscreen entry never pauses playback!
-                                    if let Some(eng) = this.engine() {
-                                        eng.toggle_pause();
-                                    }
+                                    this.toggle_play_or_replay(cx);
                                     if this.is_pip {
                                         this.toggle_pip(cx);
                                     } else {
@@ -6094,10 +6183,7 @@ impl Render for PlayerView {
                                     return;
                                 }
                                 this.last_click = Some(now);
-                                if let Some(eng) = this.engine() {
-                                    eng.toggle_pause();
-                                    this.wake_chrome(cx);
-                                }
+                                this.toggle_play_or_replay(cx);
                             }),
                         )
                         .on_mouse_down(
