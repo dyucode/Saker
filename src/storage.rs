@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const MAX_HISTORY_ENTRIES: usize = 16;
 
@@ -19,15 +20,30 @@ pub fn is_audio_path(path: &str) -> bool {
         .is_some_and(|ext| AUDIO_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UiLang {
-    #[default]
     ZhCn,
     En,
 }
 
+impl Default for UiLang {
+    fn default() -> Self {
+        Self::system_default()
+    }
+}
+
 impl UiLang {
+    /// Detects the OS display language once per process:
+    /// - Simplified Chinese (`zh-CN`, `zh-Hans*`, `zh-SG`) -> `UiLang::ZhCn`
+    /// - Any non-Simplified-Chinese language (`en-*`, `zh-TW`, `zh-HK`, `ja-JP`, etc.) -> `UiLang::En`
+    #[inline]
+    #[must_use]
+    pub fn system_default() -> Self {
+        static SYSTEM_UI_LANG: OnceLock<UiLang> = OnceLock::new();
+        *SYSTEM_UI_LANG.get_or_init(detect_system_ui_lang)
+    }
+
     /// Zero-allocation compile-time / 1-cycle static string selector.
     #[inline]
     #[must_use]
@@ -39,10 +55,131 @@ impl UiLang {
     }
 }
 
+/// Pure BCP-47 / POSIX locale tag classifier: returns `true` strictly for Simplified Chinese.
+#[must_use]
+pub fn is_simplified_chinese_tag(raw: &str) -> bool {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase().replace('_', "-");
+    let base = lower.split(['.', '@']).next().unwrap_or(&lower);
+    if base.starts_with("zh-hant") {
+        return false;
+    }
+    if base.starts_with("zh-hans") {
+        return true;
+    }
+    base == "zh-cn"
+        || base.starts_with("zh-cn-")
+        || base == "zh-sg"
+        || base.starts_with("zh-sg-")
+        || base == "zh-chs"
+}
+
+/// Pure Win32 `LANGID` classifier: returns `true` strictly for Simplified Chinese (`zh-CN`, `zh-SG`, `zh-Hans`),
+/// and `false` for Traditional Chinese (`zh-TW`, `zh-HK`, `zh-MO`, `zh-Hant`) and all other languages.
+#[must_use]
+pub const fn is_simplified_chinese_langid(langid: u16) -> bool {
+    const LANG_CHINESE: u16 = 0x04;
+    let primary = langid & 0x03FF;
+    if primary != LANG_CHINESE {
+        return false;
+    }
+    let sublang = langid >> 10;
+    // 0x00 = zh-Hans neutral (0x0004), 0x02 = zh-CN (0x0804), 0x04 = zh-SG (0x1004)
+    // (Traditional Chinese uses 0x01 = zh-TW, 0x03 = zh-HK, 0x05 = zh-MO, 0x1F = zh-Hant 0x7C04)
+    matches!(sublang, 0x00 | 0x02 | 0x04)
+}
+
+fn detect_system_ui_lang() -> UiLang {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+        type GetUserPreferredUiLangsFn =
+            unsafe extern "system" fn(u32, *mut u32, *mut u16, *mut u32) -> i32;
+        type GetUserDefaultUiLangFn = unsafe extern "system" fn() -> u16;
+
+        const MUI_LANGUAGE_NAME: u32 = 0x8;
+
+        let kernel32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: `kernel32.dll` is permanently loaded in every Win32 process; queries documented MUI APIs.
+        unsafe {
+            let hmod = GetModuleHandleW(kernel32.as_ptr());
+            if !hmod.is_null() {
+                if let Some(addr) =
+                    GetProcAddress(hmod, c"GetUserPreferredUILanguages".as_ptr().cast::<u8>())
+                {
+                    let get_pref = std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        GetUserPreferredUiLangsFn,
+                    >(addr);
+                    let mut num_langs: u32 = 0;
+                    let mut buf = [0_u16; 128];
+                    let mut cch = buf.len() as u32;
+                    if get_pref(
+                        MUI_LANGUAGE_NAME,
+                        &raw mut num_langs,
+                        buf.as_mut_ptr(),
+                        &raw mut cch,
+                    ) != 0
+                        && num_langs > 0
+                    {
+                        let end = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
+                        let first_tag = String::from_utf16_lossy(&buf[..end]);
+                        if !first_tag.is_empty() {
+                            return if is_simplified_chinese_tag(&first_tag) {
+                                UiLang::ZhCn
+                            } else {
+                                UiLang::En
+                            };
+                        }
+                    }
+                }
+
+                if let Some(addr) =
+                    GetProcAddress(hmod, c"GetUserDefaultUILanguage".as_ptr().cast::<u8>())
+                {
+                    let get_id = std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        GetUserDefaultUiLangFn,
+                    >(addr);
+                    let langid = get_id();
+                    return if is_simplified_chinese_langid(langid) {
+                        UiLang::ZhCn
+                    } else {
+                        UiLang::En
+                    };
+                }
+            }
+        }
+        UiLang::En
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(var)
+                && !val.trim().is_empty()
+            {
+                return if is_simplified_chinese_tag(&val) {
+                    UiLang::ZhCn
+                } else {
+                    UiLang::En
+                };
+            }
+        }
+        UiLang::En
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SakerConfig {
-    pub language: UiLang,
+    /// `None` means follow OS display language automatically (`ZhCn` if Simplified Chinese, else `En`).
+    /// `Some(lang)` persists an explicit manual override chosen by the user in Preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<UiLang>,
     pub hq_mode: bool,
     pub audio_exclusive: bool,
     pub display_resample: bool,
@@ -50,10 +187,19 @@ pub struct SakerConfig {
     pub auto_folder_playlist: bool,
 }
 
+impl SakerConfig {
+    /// Effective active UI language: explicit user choice if saved, otherwise OS display language.
+    #[inline]
+    #[must_use]
+    pub fn lang(&self) -> UiLang {
+        self.language.unwrap_or_else(UiLang::system_default)
+    }
+}
+
 impl Default for SakerConfig {
     fn default() -> Self {
         Self {
-            language: UiLang::ZhCn,
+            language: None,
             hq_mode: false,
             audio_exclusive: false,
             display_resample: true,
@@ -214,8 +360,68 @@ mod tests {
         let raw_cfg = "\u{feff}{\"language\":\"en\",\"hq_mode\":true}";
         let parsed: SakerConfig = serde_json::from_str(raw_cfg.trim_start_matches('\u{feff}'))
             .map_err(|_| "failed to parse UTF-8 BOM config.json")?;
-        if parsed.language != UiLang::En || !parsed.hq_mode {
+        if parsed.language != Some(UiLang::En) || parsed.lang() != UiLang::En || !parsed.hq_mode {
             return Err("parsed UTF-8 BOM config mismatch");
+        }
+        // When `"language"` is omitted, `SakerConfig` must leave `language == None` and resolve via OS language
+        let auto_cfg: SakerConfig = serde_json::from_str("{\"hq_mode\":false}")
+            .map_err(|_| "failed to parse auto-language config.json")?;
+        if auto_cfg.language.is_some() || auto_cfg.lang() != UiLang::system_default() {
+            return Err("omitted language key should follow system_default()");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_system_language_simplified_chinese_vs_english_fallback() -> Result<(), &'static str> {
+        for zh_tag in [
+            "zh-CN",
+            "zh_CN.UTF-8",
+            "zh-Hans",
+            "zh-Hans-CN",
+            "zh-Hans-US",
+            "zh-SG",
+            "zh-chs",
+        ] {
+            if !is_simplified_chinese_tag(zh_tag) {
+                return Err("Simplified Chinese tag was not recognized as ZhCn");
+            }
+        }
+
+        for non_zh_cn_tag in [
+            "en-US",
+            "en-GB",
+            "zh-TW",
+            "zh-HK",
+            "zh-MO",
+            "zh-Hant",
+            "zh-Hant-TW",
+            "zh-Hant-HK",
+            "ja-JP",
+            "ko-KR",
+            "de-DE",
+            "fr-FR",
+            "",
+        ] {
+            if is_simplified_chinese_tag(non_zh_cn_tag) {
+                return Err("Non-Simplified-Chinese tag must default to English (false)");
+            }
+        }
+
+        // Win32 LANGID checks:
+        // Simplified Chinese: 0x0804 (zh-CN), 0x1004 (zh-SG), 0x0004 (zh-Hans)
+        if !is_simplified_chinese_langid(0x0804)
+            || !is_simplified_chinese_langid(0x1004)
+            || !is_simplified_chinese_langid(0x0004)
+        {
+            return Err("Simplified Chinese Win32 LANGID not recognized");
+        }
+        // Traditional Chinese & non-Chinese must return false -> English:
+        // 0x0404 (zh-TW), 0x0C04 (zh-HK), 0x1404 (zh-MO), 0x7C04 (zh-Hant), 0x0409 (en-US), 0x0411 (ja-JP)
+        for non_sc_id in [0x0404, 0x0C04, 0x1404, 0x7C04, 0x0409, 0x0411] {
+            if is_simplified_chinese_langid(non_sc_id) {
+                return Err("Non-Simplified-Chinese Win32 LANGID must default to English");
+            }
         }
         Ok(())
     }

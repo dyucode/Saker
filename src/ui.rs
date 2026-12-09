@@ -530,7 +530,7 @@ impl PlayerView {
                                 if !view.snapshot.last_error.is_empty() {
                                     let prefix = view
                                         .config
-                                        .language
+                                        .lang()
                                         .tr("无法播放该媒体", "Failed to play media");
                                     let err_msg =
                                         format!("{prefix} ({})", view.snapshot.last_error);
@@ -639,7 +639,7 @@ impl PlayerView {
         let Some(hwnd) = self.gpui_hwnd else {
             self.init_error = Some(
                 self.config
-                    .language
+                    .lang()
                     .tr(
                         "无法获取 Win32 窗口句柄",
                         "Failed to acquire Win32 window handle",
@@ -819,7 +819,7 @@ impl PlayerView {
             self.history
                 .retain(|e| !e.path.eq_ignore_ascii_case(trimmed));
             save_history(&self.history);
-            let msg = self.config.language.tr(
+            let msg = self.config.lang().tr(
                 "文件不存在或已被移动，已从历史移除",
                 "File not found; removed from history",
             );
@@ -886,7 +886,7 @@ impl PlayerView {
         let _ = eng.sync_snapshot(&mut self.snapshot);
         self.last_eof_count = eng.hot.eof_count.load(Ordering::Acquire);
         if let Some(pos) = resume {
-            let msg = match self.config.language {
+            let msg = match self.config.lang() {
                 UiLang::ZhCn => format!("已续播 {}", format_time(pos)),
                 UiLang::En => format!("Resumed at {}", format_time(pos)),
             };
@@ -1129,7 +1129,7 @@ impl PlayerView {
     fn submit_url_dialog(&mut self, cx: &mut Context<Self>) {
         let target = self.url_input.trim().trim_matches('"').to_string();
         if target.is_empty() {
-            let msg = self.config.language.tr(
+            let msg = self.config.lang().tr(
                 "请输入或粘贴有效的视频/音频链接",
                 "Please enter or paste a valid media URL",
             );
@@ -1174,7 +1174,7 @@ impl PlayerView {
             })
             .detach();
         }
-        let lang = self.config.language;
+        let lang = self.config.lang();
         self.show_osd(
             if self.is_pip {
                 icons::PIP_ENTER
@@ -1279,7 +1279,7 @@ impl PlayerView {
                             view.playlist.push(s);
                         }
                     }
-                    let msg = match view.config.language {
+                    let msg = match view.config.lang() {
                         UiLang::ZhCn => format!("已添加 {count} 项"),
                         UiLang::En => format!("Added {count} items"),
                     };
@@ -1317,7 +1317,7 @@ impl PlayerView {
                         .map_or_else(|| s.clone(), |n| n.to_string_lossy().into_owned());
                     let msg = format!(
                         "{}{name}",
-                        self.config.language.tr("已加载字幕：", "Loaded subtitle: ")
+                        self.config.lang().tr("已加载字幕：", "Loaded subtitle: ")
                     );
                     self.show_osd(icons::SUBTITLES, msg, cx);
                 }
@@ -1431,7 +1431,7 @@ impl PlayerView {
         } else {
             self.show_osd_bar(
                 volume_icon_for(false, next),
-                format!("{} {next:.0}%", self.config.language.tr("音量", "Volume")),
+                format!("{} {next:.0}%", self.config.lang().tr("音量", "Volume")),
                 ratio,
                 cx,
             );
@@ -1514,7 +1514,7 @@ impl PlayerView {
             return;
         }
 
-        let lang = self.config.language;
+        let lang = self.config.lang();
         match key {
             "q" if ctrl => self.exit_app(window, cx),
             "f4" if alt => self.exit_app(window, cx),
@@ -1944,7 +1944,7 @@ impl PlayerView {
         let tile_sz = if compact { 58.0 } else { 72.0 };
         let mark_sz = if compact { 36.0 } else { 46.0 };
 
-        let lang = self.config.language;
+        let lang = self.config.lang();
         let resume_entry = self.history.first().cloned();
         let recent_list: Vec<WatchHistoryEntry> = self.history.iter().skip(1).cloned().collect();
         let err = self.init_error.clone();
@@ -2520,7 +2520,7 @@ impl PlayerView {
                                             }),
                                         )
                                         .child(icon(icons::PIP_EXIT, 12.0, rgb(ACCENT_INK)))
-                                        .child(self.config.language.tr("返回", "Restore")),
+                                        .child(self.config.lang().tr("返回", "Restore")),
                                 )
                             })
                             .child(self.render_caption_buttons(window, cx)),
@@ -2716,7 +2716,7 @@ impl PlayerView {
                                                             eng.seek_relative(-10.0);
                                                             let msg = this
                                                                 .config
-                                                                .language
+                                                                .lang()
                                                                 .tr("-10 秒", "-10 s");
                                                             this.show_osd(icons::REWIND, msg, cx);
                                                         }
@@ -2764,7 +2764,7 @@ impl PlayerView {
                                                             eng.seek_relative(10.0);
                                                             let msg = this
                                                                 .config
-                                                                .language
+                                                                .lang()
                                                                 .tr("+10 秒", "+10 s");
                                                             this.show_osd(icons::FORWARD, msg, cx);
                                                         }
@@ -3055,7 +3055,7 @@ impl PlayerView {
         } else {
             s.title.clone()
         };
-        let lang = self.config.language;
+        let lang = self.config.lang();
         let subtitle = match (s.artist.is_empty(), s.album.is_empty()) {
             (false, false) => format!("{} · {}", s.artist, s.album),
             (false, true) => s.artist.clone(),
@@ -3601,7 +3601,7 @@ impl PlayerView {
     // Open URL Modal (`打开链接…` — Paste / Edit / Enter to Play)
     // =========================================================================
     fn render_open_url_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.config.language;
+        let lang = self.config.lang();
         let has_text = !self.url_input.is_empty();
         let display_text = if has_text {
             self.url_input.clone()
@@ -3770,7 +3770,7 @@ impl PlayerView {
                                             } else {
                                                 let msg = this
                                                     .config
-                                                    .language
+                                                    .lang()
                                                     .tr("剪贴板为空", "Clipboard is empty");
                                                 this.show_osd(icons::CLOSE, msg, cx);
                                             }
@@ -3842,7 +3842,7 @@ impl PlayerView {
     // Anchored Tracks & Speed Popover (Subtitles + Audio + 1-Click Speed)
     // =========================================================================
     fn render_tracks_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.config.language;
+        let lang = self.config.lang();
         let audio: Vec<MediaTrack> = self
             .tracks
             .iter()
@@ -3916,7 +3916,7 @@ impl PlayerView {
                                         this.tracks = eng.query_tracks();
                                     }
                                     this.active_popover = ActivePopover::None;
-                                    let msg = this.config.language.tr("关闭字幕", "Subtitles: Off");
+                                    let msg = this.config.lang().tr("关闭字幕", "Subtitles: Off");
                                     this.show_osd(icons::SUBTITLES, msg, cx);
                                     cx.stop_propagation();
                                 }),
@@ -4078,7 +4078,7 @@ impl PlayerView {
                                         this.active_popover = ActivePopover::None;
                                         let msg = format!(
                                             "{} {clean_lbl}",
-                                            this.config.language.tr("倍速", "Speed")
+                                            this.config.lang().tr("倍速", "Speed")
                                         );
                                         this.show_osd(icons::GAUGE, msg, cx);
                                         cx.stop_propagation();
@@ -4094,7 +4094,7 @@ impl PlayerView {
     // Right Chapters & Playlist Sidebar (280px Obsidian Glass, True Scroll)
     // =========================================================================
     fn render_right_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.config.language;
+        let lang = self.config.lang();
         let tab = self.drawer_tab;
         let cur_ch = self.snapshot.current_chapter;
 
@@ -4406,7 +4406,7 @@ impl PlayerView {
     // =========================================================================
     fn render_settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = &self.config;
-        let lang = cfg.language;
+        let lang = cfg.lang();
         let tab = self.settings_tab;
         let has_history = !self.history.is_empty();
 
@@ -4617,8 +4617,8 @@ impl PlayerView {
                                                         .text_size(px(11.0))
                                                         .text_color(rgb(TEXT_MUTED))
                                                         .child(lang.tr(
-                                                            "即时切换全部界面与提示文字",
-                                                            "Switch all menus and OSD labels immediately",
+                                                            "默认跟随系统语言，点击可即时切换",
+                                                            "Follows system language by default; switches immediately",
                                                         )),
                                                 ),
                                         )
@@ -4660,7 +4660,8 @@ impl PlayerView {
                                                         .on_mouse_down(
                                                             MouseButton::Left,
                                                             cx.listener(|this, _, _, cx| {
-                                                                this.config.language = UiLang::ZhCn;
+                                                                this.config.language =
+                                                                    Some(UiLang::ZhCn);
                                                                 save_config(&this.config);
                                                                 cx.stop_propagation();
                                                                 cx.notify();
@@ -4696,7 +4697,8 @@ impl PlayerView {
                                                         .on_mouse_down(
                                                             MouseButton::Left,
                                                             cx.listener(|this, _, _, cx| {
-                                                                this.config.language = UiLang::En;
+                                                                this.config.language =
+                                                                    Some(UiLang::En);
                                                                 save_config(&this.config);
                                                                 cx.stop_propagation();
                                                                 cx.notify();
@@ -4920,7 +4922,7 @@ impl PlayerView {
                                                         cx.listener(|this, _, _, cx| {
                                                             this.history.clear();
                                                             save_history(&this.history);
-                                                            let msg = this.config.language.tr(
+                                                            let msg = this.config.lang().tr(
                                                                 "已清空播放记录",
                                                                 "Cleared playback history",
                                                             );
@@ -4961,7 +4963,7 @@ impl PlayerView {
     }
 
     fn render_about_tab_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.config.language;
+        let lang = self.config.lang();
         let upd = self.update_state.clone();
 
         let info_row = |label: &'static str, val: &'static str| {
@@ -5261,7 +5263,7 @@ impl PlayerView {
                                         "Saker v{APP_VERSION} (x86_64-pc-windows, Rust 2024, GPUI 0.2.2, libmpv vo=gpu-next d3d11va, WASAPI)"
                                     );
                                     cx.write_to_clipboard(ClipboardItem::new_string(summary));
-                                    let msg = this.config.language.tr(
+                                    let msg = this.config.lang().tr(
                                         "已复制版本信息到剪贴板",
                                         "Copied version info to clipboard",
                                     );
@@ -5406,7 +5408,7 @@ impl PlayerView {
     // Right-Click Context Menu (Clean & Minimal: Play/Pause, Open, PiP, Stats for Nerds)
     // =========================================================================
     fn render_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.config.language;
+        let lang = self.config.lang();
         let vp = window.viewport_size();
         let win_w = f32::from(vp.width);
         let win_h = f32::from(vp.height);
@@ -6151,7 +6153,7 @@ impl Render for PlayerView {
                     if this.snapshot.is_audio_only {
                         cx.notify();
                     } else {
-                        let lbl = this.config.language.tr("音量", "Volume");
+                        let lbl = this.config.lang().tr("音量", "Volume");
                         this.show_osd_bar(
                             volume_icon_for(false, v),
                             format!("{lbl} {v:.0}%"),
