@@ -786,3 +786,86 @@ impl ProcessMetricsSampler {
         0.0
     }
 }
+
+/// Formats the current local timestamp with UTC offset matching `Stats for Nerds`
+/// (e.g. `Tue Dec 08 2026 21:05:42 GMT-0800`), with zero external crate dependencies.
+#[must_use]
+pub fn format_local_stats_date() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        struct WinSystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+
+        fn civil_days(y_raw: i64, m_raw: i64, d: i64) -> i64 {
+            let y = y_raw - i64::from(m_raw <= 2);
+            let era = if y >= 0 { y } else { y - 399 } / 400;
+            let yoe = y - era * 400;
+            let mp = if m_raw > 2 { m_raw - 3 } else { m_raw + 9 };
+            let doy = (153 * mp + 2) / 5 + d - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            era * 146097 + doe - 719468
+        }
+
+        fn to_epoch_minutes(t: WinSystemTime) -> i64 {
+            civil_days(i64::from(t.year), i64::from(t.month), i64::from(t.day)) * 1440
+                + i64::from(t.hour) * 60
+                + i64::from(t.minute)
+        }
+
+        type TimeFn = unsafe extern "system" fn(*mut WinSystemTime);
+
+        let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        let mut lt = WinSystemTime::default();
+        let mut ut = WinSystemTime::default();
+        // SAFETY: `kernel32.dll` is permanently loaded in every Win32 process; resolves `GetLocalTime`/`GetSystemTime`.
+        let ok = unsafe {
+            let hmod = GetModuleHandleW(k32.as_ptr());
+            if !hmod.is_null()
+                && let Some(p_lt) = GetProcAddress(hmod, c"GetLocalTime".as_ptr().cast::<u8>())
+                && let Some(p_ut) = GetProcAddress(hmod, c"GetSystemTime".as_ptr().cast::<u8>())
+            {
+                let get_lt =
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, TimeFn>(p_lt);
+                let get_ut =
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, TimeFn>(p_ut);
+                get_lt(&raw mut lt);
+                get_ut(&raw mut ut);
+                true
+            } else {
+                false
+            }
+        };
+
+        if ok {
+            const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let wd = DAYS.get(lt.day_of_week as usize).copied().unwrap_or("Day");
+            let mo = MONTHS
+                .get(lt.month.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or("Jan");
+            let diff = to_epoch_minutes(lt) - to_epoch_minutes(ut);
+            let sign = if diff >= 0 { '+' } else { '-' };
+            let abs_diff = diff.abs();
+            let off_h = abs_diff / 60;
+            let off_m = abs_diff % 60;
+            return format!(
+                "{wd} {mo} {:02} {:04} {:02}:{:02}:{:02} GMT{sign}{off_h:02}{off_m:02}",
+                lt.day, lt.year, lt.hour, lt.minute, lt.second
+            );
+        }
+    }
+    "—".into()
+}

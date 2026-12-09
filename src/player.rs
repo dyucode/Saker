@@ -169,7 +169,12 @@ pub struct PlaybackSnapshot {
     pub fps: f64,
     pub display_fps: f64,
     pub dropped_frames: i64,
+    pub rendered_frames: i64,
     pub video_bitrate_kbps: f64,
+    pub audio_bitrate_kbps: f64,
+    pub total_bitrate_kbps: f64,
+    pub audio_channels: u32,
+    pub current_ao: String,
     pub read_speed_kbs: f64,
     pub cache_ahead_secs: f64,
     pub av_sync: f64,
@@ -212,7 +217,12 @@ impl Default for PlaybackSnapshot {
             fps: 0.0,
             display_fps: 0.0,
             dropped_frames: 0,
+            rendered_frames: 0,
             video_bitrate_kbps: 0.0,
+            audio_bitrate_kbps: 0.0,
+            total_bitrate_kbps: 0.0,
+            audio_channels: 0,
+            current_ao: "wasapi".into(),
             read_speed_kbs: 0.0,
             cache_ahead_secs: 0.0,
             av_sync: 0.0,
@@ -821,30 +831,76 @@ impl MpvEngine {
         unsafe {
             snap.video_codec = self
                 .lib
-                .get_prop_string_cstr(h, c"video-codec")
+                .get_prop_string_cstr(h, c"video-format")
+                .or_else(|| self.lib.get_prop_string_cstr(h, c"video-codec"))
                 .unwrap_or_default();
             snap.audio_codec = self
                 .lib
                 .get_prop_string_cstr(h, c"audio-codec-name")
                 .unwrap_or_default();
+            snap.current_ao = self
+                .lib
+                .get_prop_string_cstr(h, c"current-ao")
+                .unwrap_or_else(|| "wasapi".into());
+            snap.audio_channels = self
+                .lib
+                .get_prop_i64_cstr(h, c"audio-params/channel-count")
+                .unwrap_or(0)
+                .max(0) as u32;
             snap.fps = self
                 .lib
-                .get_prop_double_cstr(h, c"estimated-vf-fps")
-                .or_else(|| self.lib.get_prop_double_cstr(h, c"container-fps"))
+                .get_prop_double_cstr(h, c"container-fps")
+                .or_else(|| self.lib.get_prop_double_cstr(h, c"estimated-vf-fps"))
                 .unwrap_or(0.0);
             snap.display_fps = self
                 .lib
                 .get_prop_double_cstr(h, c"display-fps")
                 .unwrap_or(0.0);
-            snap.dropped_frames = self
+            let vo_drops = self
                 .lib
                 .get_prop_i64_cstr(h, c"frame-drop-count")
                 .unwrap_or(0);
+            let dec_drops = self
+                .lib
+                .get_prop_i64_cstr(h, c"decoder-frame-drop-count")
+                .unwrap_or(0);
+            snap.dropped_frames = vo_drops + dec_drops;
+            snap.rendered_frames = self
+                .lib
+                .get_prop_i64_cstr(h, c"estimated-frame-number")
+                .unwrap_or_else(|| {
+                    if snap.fps > 1.0 {
+                        (snap.position * snap.fps).round() as i64
+                    } else {
+                        0
+                    }
+                })
+                .max(snap.dropped_frames);
             snap.video_bitrate_kbps = self
                 .lib
                 .get_prop_double_cstr(h, c"video-bitrate")
+                .or_else(|| self.lib.get_prop_double_cstr(h, c"packet-video-bitrate"))
                 .unwrap_or(0.0)
                 / 1000.0;
+            snap.audio_bitrate_kbps = self
+                .lib
+                .get_prop_double_cstr(h, c"audio-bitrate")
+                .or_else(|| self.lib.get_prop_double_cstr(h, c"packet-audio-bitrate"))
+                .unwrap_or(0.0)
+                / 1000.0;
+            let combined = snap.video_bitrate_kbps + snap.audio_bitrate_kbps;
+            snap.total_bitrate_kbps = if combined > 1.0 {
+                combined
+            } else if snap.duration > 0.5 {
+                let fsize = self
+                    .lib
+                    .get_prop_i64_cstr(h, c"file-size")
+                    .unwrap_or(0)
+                    .max(0) as f64;
+                (fsize * 8.0 / snap.duration) / 1000.0
+            } else {
+                0.0
+            };
             snap.read_speed_kbs = self
                 .lib
                 .get_prop_double_cstr(h, c"cache-speed")

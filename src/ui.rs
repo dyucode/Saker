@@ -6,8 +6,8 @@ use crate::storage::{
     lookup_resume_position, record_watch_progress, save_config, save_history,
 };
 use crate::video_host::{
-    NativeVideoHost, WakeSignal, bring_hwnd_to_front, hide_hwnd_and_quit, is_hwnd_maximized,
-    resize_hwnd_centered, toggle_maximize_hwnd,
+    NativeVideoHost, WakeSignal, bring_hwnd_to_front, format_local_stats_date, hide_hwnd_and_quit,
+    is_hwnd_maximized, resize_hwnd_centered, toggle_maximize_hwnd,
 };
 use async_channel::{Receiver, Sender};
 use gpui::prelude::FluentBuilder;
@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "lrc"];
-const GRAPH_SAMPLES: usize = 36;
+// 45 * 4.0px = 180.0px: `4.0px` maps to an exact integer physical pixel width at 100%/125%/150%/175%/200% DPI (zero subpixel seams!)
+const GRAPH_SAMPLES: usize = 45;
 
 // Re-entrancy guard so rapid double-clicks on "打开…" never spawn two stacked native file dialogs
 static FILE_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
@@ -57,9 +58,140 @@ const VIDEO_OSC_PAD_X: f32 = 16.0;
 const VIDEO_TIME_COL_W: f32 = 56.0;
 const VIDEO_SEEK_GAP: f32 = 12.0;
 
-const MUSIC_COL_MAX_W: f32 = 312.0;
-const MUSIC_TIME_COL_W: f32 = 40.0;
 const MUSIC_SEEK_GAP: f32 = 12.0;
+
+/// Responsive Music Mode geometry shared across rendering & pixel-exact mouse hit-testing!
+/// Smoothly adapts across 4 viewport regimes:
+/// 1. Mini-Player (`460×270`) -> hides cover, crisp compact controls
+/// 2. Compact (`600×350`) -> scaled cover, zero overlap
+/// 3. Standard (`900×560`) -> `232px` cover, `324px` column
+/// 4. Maximized / 4K Fullscreen (`2560×1392`) -> `400px` cover, `472px` column, cohesive centered spec line!
+#[derive(Clone, Copy, Debug)]
+struct MusicLayout {
+    col_w: f32,
+    time_col_w: f32,
+    time_sz: f32,
+    art_max: f32,
+    art_radius: f32,
+    art_mb: f32,
+    show_art: bool,
+    title_sz: f32,
+    sub_sz: f32,
+    seek_mt: f32,
+    ctrl_mt: f32,
+    ctrl_gap: f32,
+    play_sz: f32,
+    play_icon_sz: f32,
+    btn_sz: f32,
+    prev_next_sz: f32,
+    mode_icon_sz: f32,
+    show_spec: bool,
+    spec_mt: f32,
+    spec_sz: f32,
+    stage_pb: f32,
+}
+
+impl MusicLayout {
+    fn compute(win_w: f32, win_h: f32) -> Self {
+        let tight = win_h < 475.0;
+        // Expansion factor `0.0..1.0` when enlarging from default `900×560` up to 4K `2560×1392`
+        let expand_t = if win_h > 560.0 && win_w > 760.0 {
+            let th = ((win_h - 560.0) / 760.0).clamp(0.0, 1.0);
+            let tw = ((win_w - 760.0) / 1100.0).clamp(0.0, 1.0);
+            th.min(tw)
+        } else {
+            0.0
+        };
+
+        let target_col = 324.0 + 148.0 * expand_t;
+        let col_w = (win_w - 48.0).clamp(236.0, target_col);
+        let time_col_w = 40.0 + (6.0 * expand_t).round();
+        let time_sz = 12.0 + expand_t;
+
+        let art_max = if win_h < 560.0 {
+            (win_h - 246.0).clamp(0.0, 232.0)
+        } else {
+            (232.0 + 168.0 * expand_t).round()
+        };
+        let show_art = art_max >= 68.0;
+        let art_radius = (16.0 + 6.0 * expand_t).round();
+        let art_mb = if tight {
+            10.0
+        } else {
+            (16.0 + 10.0 * expand_t).round()
+        };
+
+        let title_sz = if tight {
+            19.0
+        } else {
+            (22.0 + 6.0 * expand_t).round()
+        };
+        let sub_sz = 13.5 + 2.5 * expand_t;
+        let seek_mt = if tight {
+            10.0
+        } else {
+            (15.0 + 7.0 * expand_t).round()
+        };
+        let ctrl_mt = if tight {
+            8.0
+        } else {
+            (12.0 + 6.0 * expand_t).round()
+        };
+        let ctrl_gap = if tight {
+            4.0
+        } else {
+            (8.0 + 6.0 * expand_t).round()
+        };
+
+        let play_sz = (46.0 + 12.0 * expand_t).round();
+        let play_icon_sz = (19.0 + 3.0 * expand_t).round();
+        let btn_sz = (36.0 + 8.0 * expand_t).round();
+        let prev_next_sz = (20.0 + 2.0 * expand_t).round();
+        let mode_icon_sz = (16.0 + 2.0 * expand_t).round();
+
+        let show_spec = win_h >= 445.0;
+        let spec_mt = (16.0 + 6.0 * expand_t).round();
+        let spec_sz = 11.5 + 0.5 * expand_t;
+        let stage_pb = if tight {
+            8.0
+        } else {
+            (14.0 + 18.0 * expand_t).round()
+        };
+
+        Self {
+            col_w,
+            time_col_w,
+            time_sz,
+            art_max,
+            art_radius,
+            art_mb,
+            show_art,
+            title_sz,
+            sub_sz,
+            seek_mt,
+            ctrl_mt,
+            ctrl_gap,
+            play_sz,
+            play_icon_sz,
+            btn_sz,
+            prev_next_sz,
+            mode_icon_sz,
+            show_spec,
+            spec_mt,
+            spec_sz,
+            stage_pb,
+        }
+    }
+
+    fn controls_slot_height(&self) -> f32 {
+        let base = self.play_sz + self.ctrl_gap + 20.0;
+        if self.show_spec {
+            base + self.spec_mt + 18.0
+        } else {
+            base
+        }
+    }
+}
 
 const MARK_AMBER_BYTES: &[u8] = include_bytes!("../assets/brand/saker-mark-amber.png");
 
@@ -69,6 +201,7 @@ enum ActivePopover {
     Tracks,
     Settings,
     OpenUrl,
+    ContextMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,12 +273,14 @@ pub struct PlayerView {
     seek_drag_ratio: Option<f32>,
     is_dragging_volume: bool,
 
-    // Draggable Stats for Nerds state + live graph history
+    // Draggable Stats for Nerds state + live graph history + right-click context menu anchor
     stats_pos: (f32, f32),
     is_dragging_stats: bool,
     stats_drag_anchor: (f32, f32),
     bitrate_history: VecDeque<f64>,
     read_history: VecDeque<f64>,
+    buffer_history: VecDeque<f64>,
+    context_menu_pos: (f32, f32),
 }
 
 impl PlayerView {
@@ -247,11 +382,13 @@ impl PlayerView {
             seek_hover_ratio: None,
             seek_drag_ratio: None,
             is_dragging_volume: false,
-            stats_pos: (20.0, 52.0),
+            stats_pos: (14.0, 44.0),
             is_dragging_stats: false,
             stats_drag_anchor: (0.0, 0.0),
             bitrate_history: VecDeque::with_capacity(GRAPH_SAMPLES),
             read_history: VecDeque::with_capacity(GRAPH_SAMPLES),
+            buffer_history: VecDeque::with_capacity(GRAPH_SAMPLES),
+            context_menu_pos: (0.0, 0.0),
         };
 
         // Lazy engine rule: ONLY load libmpv + D3D11 backdrop right away if launched with a file!
@@ -370,15 +507,18 @@ impl PlayerView {
                             }
                             changed = true;
                         } else if hot_has_media {
-                            let poll_stats =
-                                view.show_stats && !hot_audio && tick_count.is_multiple_of(2);
+                            let poll_stats = view.show_stats && tick_count.is_multiple_of(2);
                             if poll_stats {
                                 eng.refresh_detailed_stats(&mut view.snapshot);
                                 push_sample(
                                     &mut view.bitrate_history,
-                                    view.snapshot.video_bitrate_kbps,
+                                    view.snapshot.total_bitrate_kbps,
                                 );
                                 push_sample(&mut view.read_history, view.snapshot.read_speed_kbs);
+                                push_sample(
+                                    &mut view.buffer_history,
+                                    view.snapshot.cache_ahead_secs,
+                                );
                                 changed = true;
                             } else if eng.sync_snapshot(&mut view.snapshot) {
                                 changed = true;
@@ -655,6 +795,9 @@ impl PlayerView {
         } else {
             None
         };
+        self.bitrate_history.clear();
+        self.read_history.clear();
+        self.buffer_history.clear();
 
         eng.load_file(trimmed, resume);
 
@@ -988,6 +1131,31 @@ impl PlayerView {
         }
     }
 
+    fn toggle_stats_for_nerds(&mut self, cx: &mut Context<Self>) {
+        if !self.snapshot.has_media {
+            return;
+        }
+        self.show_stats = !self.show_stats;
+        if self.show_stats {
+            if let Some(eng) = self.engine() {
+                eng.refresh_detailed_stats(&mut self.snapshot);
+            }
+            if self.bitrate_history.is_empty() && self.snapshot.total_bitrate_kbps > 0.0 {
+                for _ in 0..8 {
+                    push_sample(&mut self.bitrate_history, self.snapshot.total_bitrate_kbps);
+                }
+            }
+            if self.buffer_history.is_empty() && self.snapshot.cache_ahead_secs > 0.0 {
+                for _ in 0..8 {
+                    push_sample(&mut self.buffer_history, self.snapshot.cache_ahead_secs);
+                }
+            }
+            push_sample(&mut self.read_history, self.snapshot.read_speed_kbs);
+            let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+        }
+        cx.notify();
+    }
+
     fn video_osc_width(&self, win_w: f32) -> f32 {
         if self.is_pip {
             (win_w - 24.0).max(200.0)
@@ -1000,17 +1168,13 @@ impl PlayerView {
         if dock_w < 460.0 { 112.0 } else { 150.0 }
     }
 
-    fn music_col_width(win_w: f32) -> f32 {
-        (win_w - 48.0).clamp(236.0, MUSIC_COL_MAX_W)
-    }
-
-    /// Exact pixel-accurate seekbar ratio for BOTH Video OSC and Immersive Music Mode.
-    fn seek_ratio_from_window_x(&self, win_w: f32, mouse_x: f32) -> f32 {
+    /// Exact pixel-accurate seekbar ratio for BOTH Video OSC and Responsive Music Mode.
+    fn seek_ratio_from_window_x(&self, win_w: f32, win_h: f32, mouse_x: f32) -> f32 {
         if self.snapshot.is_audio_only {
-            let col_w = Self::music_col_width(win_w);
-            let col_left = (win_w - col_w) * 0.5;
-            let track_left = col_left + MUSIC_TIME_COL_W + MUSIC_SEEK_GAP;
-            let track_w = (col_w - (MUSIC_TIME_COL_W + MUSIC_SEEK_GAP) * 2.0).max(1.0);
+            let ml = MusicLayout::compute(win_w, win_h);
+            let col_left = (win_w - ml.col_w) * 0.5;
+            let track_left = col_left + ml.time_col_w + MUSIC_SEEK_GAP;
+            let track_w = (ml.col_w - (ml.time_col_w + MUSIC_SEEK_GAP) * 2.0).max(1.0);
             ((mouse_x - track_left) / track_w).clamp(0.0, 1.0)
         } else {
             let dock_w = self.video_osc_width(win_w);
@@ -1027,12 +1191,12 @@ impl PlayerView {
     }
 
     /// Exact pixel-accurate volume slider ratio (`0.0..1.0` -> `0%..100%`) for click-to-jump AND drag!
-    fn volume_ratio_from_window_x(&self, win_w: f32, mouse_x: f32) -> f32 {
+    fn volume_ratio_from_window_x(&self, win_w: f32, win_h: f32, mouse_x: f32) -> f32 {
         if self.snapshot.is_audio_only {
-            let col_w = Self::music_col_width(win_w);
-            let col_left = (win_w - col_w) * 0.5;
-            let track_left = col_left + MUSIC_TIME_COL_W + MUSIC_SEEK_GAP;
-            let track_w = (col_w - (MUSIC_TIME_COL_W + MUSIC_SEEK_GAP) * 2.0).max(1.0);
+            let ml = MusicLayout::compute(win_w, win_h);
+            let col_left = (win_w - ml.col_w) * 0.5;
+            let track_left = col_left + ml.time_col_w + MUSIC_SEEK_GAP;
+            let track_w = (ml.col_w - (ml.time_col_w + MUSIC_SEEK_GAP) * 2.0).max(1.0);
             ((mouse_x - track_left) / track_w).clamp(0.0, 1.0)
         } else {
             let dock_w = self.video_osc_width(win_w);
@@ -1044,8 +1208,14 @@ impl PlayerView {
         }
     }
 
-    fn apply_volume_from_mouse_x(&mut self, win_w: f32, mouse_x: f32, cx: &mut Context<Self>) {
-        let ratio = self.volume_ratio_from_window_x(win_w, mouse_x);
+    fn apply_volume_from_mouse_x(
+        &mut self,
+        win_w: f32,
+        win_h: f32,
+        mouse_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let ratio = self.volume_ratio_from_window_x(win_w, win_h, mouse_x);
         let next = (f64::from(ratio) * 100.0).round().clamp(0.0, 100.0);
         if let Some(eng) = self.engine() {
             eng.set_volume(next);
@@ -1147,16 +1317,7 @@ impl PlayerView {
             "u" if ctrl => self.open_url_dialog(cx),
             "," if ctrl => self.toggle_popover(ActivePopover::Settings, cx),
             "o" => Self::open_file_dialog(cx),
-            "i" if self.snapshot.has_media && !self.snapshot.is_audio_only => {
-                self.show_stats = !self.show_stats;
-                if self.show_stats {
-                    if let Some(eng) = self.engine() {
-                        eng.refresh_detailed_stats(&mut self.snapshot);
-                    }
-                    let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
-                }
-                cx.notify();
-            }
+            "i" if self.snapshot.has_media => self.toggle_stats_for_nerds(cx),
             "space" => {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
@@ -2239,11 +2400,10 @@ impl PlayerView {
                                                     cx.listener(
                                                         |this, ev: &MouseDownEvent, window, cx| {
                                                             this.is_dragging_volume = true;
-                                                            let w = f32::from(
-                                                                window.viewport_size().width,
-                                                            );
+                                                            let vp = window.viewport_size();
                                                             this.apply_volume_from_mouse_x(
-                                                                w,
+                                                                f32::from(vp.width),
+                                                                f32::from(vp.height),
                                                                 f32::from(ev.position.x),
                                                                 cx,
                                                             );
@@ -2453,9 +2613,10 @@ impl PlayerView {
                                     .items_center()
                                     .on_mouse_move(cx.listener(
                                         |this, ev: &MouseMoveEvent, window, cx| {
-                                            let w = f32::from(window.viewport_size().width);
+                                            let vp = window.viewport_size();
                                             let rel = this.seek_ratio_from_window_x(
-                                                w,
+                                                f32::from(vp.width),
+                                                f32::from(vp.height),
                                                 f32::from(ev.position.x),
                                             );
                                             this.seek_hover_ratio = Some(rel);
@@ -2467,9 +2628,10 @@ impl PlayerView {
                                         MouseButton::Left,
                                         cx.listener(
                                             move |this, ev: &MouseDownEvent, window, cx| {
-                                                let w = f32::from(window.viewport_size().width);
+                                                let vp = window.viewport_size();
                                                 let rel = this.seek_ratio_from_window_x(
-                                                    w,
+                                                    f32::from(vp.width),
+                                                    f32::from(vp.height),
                                                     f32::from(ev.position.x),
                                                 );
                                                 this.is_dragging_seek = true;
@@ -2581,19 +2743,13 @@ impl PlayerView {
     }
 
     // =========================================================================
-    // Page 3: Immersive Centered Saker Music Player (100% Viewport-Responsive!)
+    // Page 3: Immersive Centered Saker Music Player (Scales Mini -> 900x560 -> 4K Maximized!)
     // =========================================================================
     fn render_music_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let vp = window.viewport_size();
         let win_w = f32::from(vp.width);
         let win_h = f32::from(vp.height);
-        let col_w = Self::music_col_width(win_w);
-
-        // Dynamically adapt cover size & vertical rhythm to ANY window height (zero clipping / overlap!)
-        let max_art = (win_h - 246.0).clamp(0.0, 232.0);
-        let show_art = max_art >= 68.0;
-        let show_spec = win_h >= 430.0;
-        let tight = win_h < 470.0;
+        let ml = MusicLayout::compute(win_w, win_h);
 
         let s = &self.snapshot;
         let show_controls = self.show_chrome
@@ -2635,9 +2791,9 @@ impl PlayerView {
         };
         let spec_line = s.audio_spec_line();
         let art_sz = if s.is_paused {
-            (max_art * 0.94).round()
+            (ml.art_max * 0.94).round()
         } else {
-            max_art
+            ml.art_max
         };
         let track_thick = self.is_dragging_seek || self.seek_hover_ratio.is_some();
 
@@ -2645,9 +2801,9 @@ impl PlayerView {
             div()
                 .id(id)
                 .cursor_pointer()
-                .w(px(34.0))
-                .h(px(34.0))
-                .rounded(px(9.0))
+                .w(px(ml.btn_sz))
+                .h(px(ml.btn_sz))
+                .rounded(px(10.0))
                 .hover(|st| st.bg(rgba(0xFFFF_FF18)))
                 .flex()
                 .items_center()
@@ -2672,9 +2828,28 @@ impl PlayerView {
             .flex_col()
             .bg(linear_gradient(
                 165.0,
-                linear_color_stop(rgb(0x161722), 0.0),
+                linear_color_stop(rgb(0x161824), 0.0),
                 linear_color_stop(rgb(CANVAS_VOID), 1.0),
             ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.active_popover == ActivePopover::ContextMenu {
+                        this.active_popover = ActivePopover::None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.context_menu_pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    this.active_popover = ActivePopover::ContextMenu;
+                    this.wake_chrome(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             // Fixed 36px Top Row (`←` Back OUTSIDE Drag Area so 100% Clickable!)
             .child(
                 div()
@@ -2718,30 +2893,30 @@ impl PlayerView {
                         bar.child(self.render_caption_buttons(window, cx))
                     }),
             )
-            // Centered Single-Column Immersive Music Stage (Pure Flex Flow — Zero Overlap!)
+            // Centered Single-Column Immersive Music Stage (Cohesive at ANY size up to 4K!)
             .child(
                 div()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .pb(px(if tight { 8.0 } else { 14.0 }))
+                    .pb(px(ml.stage_pb))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
                     .child(
                         div()
-                            .w(px(col_w))
+                            .w(px(ml.col_w))
                             .flex()
                             .flex_col()
                             .items_center()
-                            // Album Cover (scales smoothly with window height)
-                            .when(show_art, |col| {
+                            // Album Cover (scales smoothly from 72px -> 232px -> 400px on 4K maximized!)
+                            .when(ml.show_art, |col| {
                                 col.child(
                                     div()
-                                        .w(px(max_art))
-                                        .h(px(max_art))
-                                        .mb(px(if tight { 10.0 } else { 16.0 }))
+                                        .w(px(ml.art_max))
+                                        .h(px(ml.art_max))
+                                        .mb(px(ml.art_mb))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -2749,10 +2924,10 @@ impl PlayerView {
                                             div()
                                                 .w(px(art_sz))
                                                 .h(px(art_sz))
-                                                .rounded(px(16.0))
+                                                .rounded(px(ml.art_radius))
                                                 .overflow_hidden()
                                                 .border_1()
-                                                .border_color(rgba(0xFFFF_FF14))
+                                                .border_color(rgba(0xFFFF_FF16))
                                                 .shadow(elevated_shadow())
                                                 .bg(linear_gradient(
                                                     150.0,
@@ -2772,7 +2947,7 @@ impl PlayerView {
                                                 .when(self.album_art.is_none(), |box_el| {
                                                     box_el.child(icon(
                                                         icons::MUSIC,
-                                                        (art_sz * 0.28).clamp(28.0, 64.0),
+                                                        (art_sz * 0.28).clamp(28.0, 96.0),
                                                         rgba(0xFFFF_FF40),
                                                     ))
                                                 }),
@@ -2786,14 +2961,14 @@ impl PlayerView {
                                     .flex()
                                     .flex_col()
                                     .items_center()
-                                    .gap(px(3.0))
+                                    .gap(px(4.0))
                                     .child(
                                         div()
                                             .w_full()
                                             .flex()
                                             .justify_center()
                                             .font(self.display_font.clone())
-                                            .text_size(px(if tight { 19.0 } else { 22.0 }))
+                                            .text_size(px(ml.title_sz))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(TEXT_PRIMARY))
                                             .truncate()
@@ -2804,7 +2979,7 @@ impl PlayerView {
                                             .w_full()
                                             .flex()
                                             .justify_center()
-                                            .text_size(px(13.5))
+                                            .text_size(px(ml.sub_sz))
                                             .text_color(rgb(TEXT_MUTED))
                                             .truncate()
                                             .child(SharedString::from(subtitle)),
@@ -2813,16 +2988,16 @@ impl PlayerView {
                             // Seek Row (Always gently visible even in immersive idle)
                             .child(
                                 div()
-                                    .mt(px(if tight { 10.0 } else { 15.0 }))
+                                    .mt(px(ml.seek_mt))
                                     .w_full()
                                     .flex()
                                     .items_center()
                                     .gap(px(MUSIC_SEEK_GAP))
-                                    .text_size(px(12.0))
+                                    .text_size(px(ml.time_sz))
                                     .text_color(rgb(TEXT_MUTED))
                                     .child(
                                         div()
-                                            .w(px(MUSIC_TIME_COL_W))
+                                            .w(px(ml.time_col_w))
                                             .flex_shrink_0()
                                             .flex()
                                             .justify_end()
@@ -2833,15 +3008,16 @@ impl PlayerView {
                                             .id("music-seek-hit")
                                             .cursor_pointer()
                                             .flex_1()
-                                            .h(px(20.0))
+                                            .h(px(22.0))
                                             .flex()
                                             .items_center()
                                             .on_mouse_move(cx.listener(
                                                 |this, ev: &MouseMoveEvent, window, cx| {
-                                                    let w = f32::from(window.viewport_size().width);
+                                                    let vp = window.viewport_size();
                                                     this.seek_hover_ratio =
                                                         Some(this.seek_ratio_from_window_x(
-                                                            w,
+                                                            f32::from(vp.width),
+                                                            f32::from(vp.height),
                                                             f32::from(ev.position.x),
                                                         ));
                                                     this.wake_chrome(cx);
@@ -2852,10 +3028,10 @@ impl PlayerView {
                                                 MouseButton::Left,
                                                 cx.listener(
                                                     move |this, ev: &MouseDownEvent, window, cx| {
-                                                        let w =
-                                                            f32::from(window.viewport_size().width);
+                                                        let vp = window.viewport_size();
                                                         let rel = this.seek_ratio_from_window_x(
-                                                            w,
+                                                            f32::from(vp.width),
+                                                            f32::from(vp.height),
                                                             f32::from(ev.position.x),
                                                         );
                                                         this.is_dragging_seek = true;
@@ -2877,7 +3053,7 @@ impl PlayerView {
                                                 div()
                                                     .relative()
                                                     .w_full()
-                                                    .h(px(if track_thick { 5.0 } else { 4.0 }))
+                                                    .h(px(if track_thick { 5.5 } else { 4.5 }))
                                                     .rounded(px(3.0))
                                                     .bg(rgba(0xFFFF_FF2B))
                                                     .child(
@@ -2893,10 +3069,10 @@ impl PlayerView {
                                                                 .absolute()
                                                                 .top(px(-3.5))
                                                                 .left(gpui::relative(display_pct))
-                                                                .ml(px(-6.0))
-                                                                .w(px(12.0))
-                                                                .h(px(12.0))
-                                                                .rounded(px(6.0))
+                                                                .ml(px(-6.5))
+                                                                .w(px(13.0))
+                                                                .h(px(13.0))
+                                                                .rounded(px(6.5))
                                                                 .bg(rgb(0xFFFFFF))
                                                                 .shadow(subtle_shadow()),
                                                         )
@@ -2905,25 +3081,26 @@ impl PlayerView {
                                     )
                                     .child(
                                         div()
-                                            .w(px(MUSIC_TIME_COL_W))
+                                            .w(px(ml.time_col_w))
                                             .flex_shrink_0()
                                             .child(SharedString::from(rem_str)),
                                     ),
                             )
-                            // Transport Row + Aligned Subtle Volume Row (auto-hide on 2.5s idle)
+                            // Transport Row + Aligned Volume Row + Cohesive Spec Line (fixed slot height = zero jump on auto-hide!)
                             .child(
                                 div()
-                                    .mt(px(if tight { 8.0 } else { 12.0 }))
+                                    .mt(px(ml.ctrl_mt))
                                     .w_full()
-                                    .min_h(px(76.0))
+                                    .min_h(px(ml.controls_slot_height()))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(if tight { 4.0 } else { 7.0 }))
+                                    .items_center()
+                                    .gap(px(ml.ctrl_gap))
                                     .when(show_controls, |ctrl| {
                                         ctrl.child(
                                             div()
                                                 .w_full()
-                                                .px(px(4.0))
+                                                .px(px(6.0))
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
@@ -2931,7 +3108,7 @@ impl PlayerView {
                                                     ib(
                                                         "m-shuffle-btn",
                                                         icons::SHUFFLE,
-                                                        16.0,
+                                                        ml.mode_icon_sz,
                                                         self.music_shuffle,
                                                     )
                                                     .on_mouse_down(
@@ -2945,22 +3122,27 @@ impl PlayerView {
                                                     ),
                                                 )
                                                 .child(
-                                                    ib("m-prev-btn", icons::PREV, 20.0, false)
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                this.play_playlist_delta(-1, cx);
-                                                                cx.stop_propagation();
-                                                            }),
-                                                        ),
+                                                    ib(
+                                                        "m-prev-btn",
+                                                        icons::PREV,
+                                                        ml.prev_next_sz,
+                                                        false,
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.play_playlist_delta(-1, cx);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    ),
                                                 )
                                                 .child(
                                                     div()
                                                         .id("m-play-btn")
                                                         .cursor_pointer()
-                                                        .w(px(46.0))
-                                                        .h(px(46.0))
-                                                        .rounded(px(23.0))
+                                                        .w(px(ml.play_sz))
+                                                        .h(px(ml.play_sz))
+                                                        .rounded(px(ml.play_sz * 0.5))
                                                         .bg(rgb(0xFFFFFF))
                                                         .hover(|st| st.bg(rgb(0xE8EEF5)))
                                                         .shadow(subtle_shadow())
@@ -2984,25 +3166,30 @@ impl PlayerView {
                                                             } else {
                                                                 icons::PAUSE
                                                             },
-                                                            19.0,
+                                                            ml.play_icon_sz,
                                                             rgb(CANVAS_VOID),
                                                         )),
                                                 )
                                                 .child(
-                                                    ib("m-next-btn", icons::NEXT, 20.0, false)
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                this.play_playlist_delta(1, cx);
-                                                                cx.stop_propagation();
-                                                            }),
-                                                        ),
+                                                    ib(
+                                                        "m-next-btn",
+                                                        icons::NEXT,
+                                                        ml.prev_next_sz,
+                                                        false,
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.play_playlist_delta(1, cx);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    ),
                                                 )
                                                 .child(
                                                     ib(
                                                         "m-repeat-btn",
                                                         icons::REPEAT,
-                                                        16.0,
+                                                        ml.mode_icon_sz,
                                                         self.music_repeat,
                                                     )
                                                     .on_mouse_down(
@@ -3015,7 +3202,7 @@ impl PlayerView {
                                                     ),
                                                 ),
                                         )
-                                        // Aligned Volume Row: Quiet Icon (40px) · Slim 3px Clickable/Draggable Bar · Loud Icon (40px)
+                                        // Aligned Volume Row: Quiet Icon · Slim Clickable/Draggable Bar · Loud Icon
                                         .child(
                                             div()
                                                 .w_full()
@@ -3026,7 +3213,7 @@ impl PlayerView {
                                                     div()
                                                         .id("m-mute-btn")
                                                         .cursor_pointer()
-                                                        .w(px(MUSIC_TIME_COL_W))
+                                                        .w(px(ml.time_col_w))
                                                         .flex_shrink_0()
                                                         .flex()
                                                         .justify_end()
@@ -3065,13 +3252,10 @@ impl PlayerView {
                                                                  window,
                                                                  cx| {
                                                                     this.is_dragging_volume = true;
-                                                                    let w = f32::from(
-                                                                        window
-                                                                            .viewport_size()
-                                                                            .width,
-                                                                    );
+                                                                    let vp = window.viewport_size();
                                                                     this.apply_volume_from_mouse_x(
-                                                                        w,
+                                                                        f32::from(vp.width),
+                                                                        f32::from(vp.height),
                                                                         f32::from(ev.position.x),
                                                                         cx,
                                                                     );
@@ -3084,7 +3268,7 @@ impl PlayerView {
                                                             div()
                                                                 .relative()
                                                                 .w_full()
-                                                                .h(px(3.0))
+                                                                .h(px(3.5))
                                                                 .rounded(px(2.0))
                                                                 .bg(rgba(0xFFFF_FF1F))
                                                                 .child(
@@ -3094,13 +3278,13 @@ impl PlayerView {
                                                                             vol_ratio,
                                                                         ))
                                                                         .rounded(px(2.0))
-                                                                        .bg(rgba(0xF8FA_FC99)),
+                                                                        .bg(rgba(0xF8FA_FCA6)),
                                                                 ),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(px(MUSIC_TIME_COL_W))
+                                                        .w(px(ml.time_col_w))
                                                         .flex_shrink_0()
                                                         .flex()
                                                         .justify_start()
@@ -3111,31 +3295,24 @@ impl PlayerView {
                                                         )),
                                                 ),
                                         )
+                                        // Audio Spec Line tucked cohesively INSIDE the centered column!
+                                        .when(ml.show_spec, |c| {
+                                            c.child(
+                                                div()
+                                                    .mt(px(ml.spec_mt - ml.ctrl_gap))
+                                                    .px(px(10.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgba(0xFFFF_FF08))
+                                                    .text_size(px(ml.spec_sz))
+                                                    .text_color(rgba(0x8B94_9ECC))
+                                                    .child(SharedString::from(spec_line)),
+                                            )
+                                        })
                                     }),
                             ),
                     ),
             )
-            // Audio Spec Footer Row (Normal flex flow — NEVER overlaps controls at any height!)
-            .when(show_spec, |el| {
-                el.child(
-                    div()
-                        .h(px(24.0))
-                        .w_full()
-                        .flex_shrink_0()
-                        .pb(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(show_controls, |f| {
-                            f.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgba(0x8B94_9EB3))
-                                    .child(SharedString::from(spec_line)),
-                            )
-                        }),
-                )
-            })
     }
 
     // =========================================================================
@@ -4092,7 +4269,20 @@ impl PlayerView {
                                     cx.notify();
                                     cx.stop_propagation();
                                 }),
-                            )),
+                            ))
+                            .when(self.snapshot.has_media, |list| {
+                                list.child(self.setting_toggle_row(
+                                    "sw-stats-nerds",
+                                    icons::ACTIVITY,
+                                    "详细统计信息 (Stats for Nerds)",
+                                    "显示实时码率、读取活动、缓冲健康与帧同步曲线 (右键 / I)",
+                                    self.show_stats,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_stats_for_nerds(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                            }),
                     )
                     .child(
                         div()
@@ -4280,165 +4470,513 @@ impl PlayerView {
     }
 
     // =========================================================================
-    // Draggable Optical Telemetry Overlay (Hotkey: I)
+    // Right-Click Context Menu (Quick access to `Stats for Nerds`, Open, PiP)
     // =========================================================================
-    fn render_stats_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp = window.viewport_size();
+        let win_w = f32::from(vp.width);
+        let win_h = f32::from(vp.height);
+        let menu_w = 228.0_f32;
+        let menu_h = if self.snapshot.is_audio_only {
+            162.0_f32
+        } else {
+            196.0_f32
+        };
+        let x = self
+            .context_menu_pos
+            .0
+            .clamp(8.0, (win_w - menu_w - 8.0).max(8.0));
+        let y = self
+            .context_menu_pos
+            .1
+            .clamp(38.0, (win_h - menu_h - 8.0).max(38.0));
+        let is_paused = self.snapshot.is_paused;
+        let is_audio = self.snapshot.is_audio_only;
+        let stats_on = self.show_stats;
+        let pip_on = self.is_pip;
+
+        let item = |id: &'static str,
+                    ic: &'static str,
+                    label: &'static str,
+                    hint: &'static str,
+                    checked: bool| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .hover(|st| st.bg(rgba(0xFFFF_FF14)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(12.5))
+                .text_color(if checked {
+                    rgb(ACCENT_AMBER)
+                } else {
+                    rgb(TEXT_PRIMARY)
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .child(icon(
+                            ic,
+                            13.5,
+                            if checked {
+                                rgb(ACCENT_AMBER)
+                            } else {
+                                rgb(TEXT_SECONDARY)
+                            },
+                        ))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(checked, |r| {
+                            r.child(icon(icons::CHECK, 12.0, rgb(ACCENT_AMBER)))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(hint),
+                        ),
+                )
+        };
+
+        div()
+            .id("player-context-menu")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(menu_w))
+            .p(px(6.0))
+            .rounded(px(10.0))
+            .bg(rgba(0x0E12_1BEB))
+            .border_1()
+            .border_color(rgba(0xFFFF_FF22))
+            .shadow(elevated_shadow())
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                item(
+                    "ctx-play-pause",
+                    if is_paused { icons::PLAY } else { icons::PAUSE },
+                    if is_paused {
+                        "继续播放"
+                    } else {
+                        "暂停播放"
+                    },
+                    "Space",
+                    false,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(eng) = this.engine() {
+                            eng.toggle_pause();
+                        }
+                        this.active_popover = ActivePopover::None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                item("ctx-open-file", icons::UPLOAD, "打开文件…", "O", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.active_popover = ActivePopover::None;
+                        Self::open_file_dialog(cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                item(
+                    "ctx-open-url",
+                    icons::PLUS,
+                    "打开网络链接…",
+                    "Ctrl+U",
+                    false,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.open_url_dialog(cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .when(!is_audio, |m| {
+                m.child(
+                    item("ctx-pip", icons::PIP_ENTER, "画中画模式", "P", pip_on).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_popover = ActivePopover::None;
+                            this.toggle_pip(cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+            })
+            .child(div().my(px(2.0)).h(px(1.0)).bg(rgba(0xFFFF_FF14)))
+            .child(
+                item(
+                    "ctx-stats-nerds",
+                    icons::ACTIVITY,
+                    "统计信息 (Stats for Nerds)",
+                    "I",
+                    stats_on,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.active_popover = ActivePopover::None;
+                        this.toggle_stats_for_nerds(cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+    }
+
+    // =========================================================================
+    // YouTube-Style High-Density `Stats for Nerds` Overlay (Right-Click or `I`)
+    // =========================================================================
+    fn render_stats_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        const LABEL_W: f32 = 126.0;
+        const STRIP_W: f32 = 180.0; // 60 contiguous 3px columns = 180px solid chart!
+        const STRIP_H: f32 = 13.0;
+
         let s = &self.snapshot;
-        let dec_label = if s.is_zero_copy() {
-            format!("{} · {} (Zero-Copy GPU)", s.current_vo, s.hwdec_current)
-        } else if !s.hwdec_current.is_empty() {
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width).round() as i32;
+        let vp_h = f32::from(vp.height).round() as i32;
+        let scale = window.scale_factor();
+
+        let file_name = Path::new(&s.file_path)
+            .file_name()
+            .map_or_else(|| s.title.clone(), |n| n.to_string_lossy().into_owned());
+        let pipeline = if s.is_audio_only {
+            format!("vid=no · {}", s.current_ao)
+        } else if s.is_zero_copy() {
+            format!("{} · {} (Zero-Copy)", s.current_vo, s.hwdec_current)
+        } else if !s.hwdec_current.is_empty() && s.hwdec_current != "no" {
             format!("{} · {}", s.current_vo, s.hwdec_current)
         } else {
-            format!("{} · Software", s.current_vo)
+            format!("{} · sw-decode", s.current_vo)
         };
-        let res_str = if s.video_width > 0 {
-            if s.display_fps > 1.0 {
-                let sync_tag = if s.display_resample {
-                    "display-resample"
-                } else {
-                    "audio"
-                };
-                format!(
-                    "{}×{} @ {:.3} fps → {:.2} Hz ({})",
-                    s.video_width, s.video_height, s.fps, s.display_fps, sync_tag
-                )
-            } else {
-                format!("{}×{} @ {:.3} fps", s.video_width, s.video_height, s.fps)
-            }
-        } else {
-            "—".into()
-        };
-        let codec_str = format!(
-            "{} / {}",
-            if s.video_codec.is_empty() {
-                "—"
-            } else {
-                &s.video_codec
-            },
-            if s.audio_codec.is_empty() {
-                "无音频"
-            } else {
-                &s.audio_codec
-            }
-        );
-        let color_str = {
-            let parts: Vec<&str> = [
-                s.pixel_format.as_str(),
-                s.color_primaries.as_str(),
-                s.color_gamma.as_str(),
-            ]
-            .into_iter()
-            .filter(|x| !x.is_empty())
-            .collect();
-            if parts.is_empty() {
-                "—".into()
-            } else if s.is_hdr() {
-                format!("{} (HDR)", parts.join(" · "))
-            } else {
-                parts.join(" · ")
-            }
-        };
-        let perf_str = format!("CPU {:.1}% · {:.0} MB RAM", s.cpu_percent, s.ram_mb);
-        let sync_str = format!("丢帧 {} · 音画同步 {:+.3}s", s.dropped_frames, s.av_sync);
+        let media_id_line = format!("{file_name} / {pipeline}");
 
-        let stat_row = |label: &'static str, value: String, highlight: bool| {
+        let viewport_frames_line = if s.is_audio_only {
+            format!("{vp_w}x{vp_h}*{scale:.2} / 0 video frames (0% video GPU)")
+        } else {
+            let total_frames = s.rendered_frames.max(s.dropped_frames);
+            format!(
+                "{vp_w}x{vp_h}*{scale:.2} / {} dropped of {total_frames}",
+                s.dropped_frames
+            )
+        };
+
+        let res_line = if s.is_audio_only {
+            let sr = if s.audio_samplerate > 0 {
+                format!("{} Hz", s.audio_samplerate)
+            } else {
+                "— Hz".into()
+            };
+            let ch = if s.audio_channels > 0 {
+                format!("{}ch", s.audio_channels)
+            } else {
+                "2ch".into()
+            };
+            let fmt = if s.audio_format.is_empty() {
+                "pcm"
+            } else {
+                &s.audio_format
+            };
+            format!(
+                "Audio Stream / {sr} · {ch} ({fmt} · {})",
+                if s.audio_exclusive {
+                    "Exclusive"
+                } else {
+                    "Shared"
+                }
+            )
+        } else {
+            let phys_w = (vp_w as f32 * scale).round() as i32;
+            let phys_h = (vp_h as f32 * scale).round() as i32;
+            let disp_hz = if s.display_fps > 1.0 {
+                s.display_fps
+            } else {
+                s.fps
+            };
+            format!(
+                "{}x{}@{:.2} / {phys_w}x{phys_h}@{disp_hz:.2}",
+                s.video_width, s.video_height, s.fps
+            )
+        };
+
+        let vol_line = {
+            let v_str = if s.is_muted {
+                format!("0% (Muted from {:.0}%)", s.volume)
+            } else {
+                format!("{:.0}%", s.volume)
+            };
+            let khz = if s.audio_samplerate > 0 {
+                format!("{:.1} kHz", f64::from(s.audio_samplerate) / 1000.0)
+            } else {
+                "— kHz".into()
+            };
+            format!(
+                "{v_str} / {} ({khz} · A-V {:+.3}s · {:.2}x)",
+                s.current_ao, s.av_sync, s.speed
+            )
+        };
+
+        let codecs_line = {
+            let vc = if s.is_audio_only {
+                "none (vid=no)".to_string()
+            } else if s.video_codec.is_empty() {
+                "—".to_string()
+            } else if !s.hwdec_current.is_empty() && s.hwdec_current != "no" {
+                format!("{} ({})", s.video_codec, s.hwdec_current)
+            } else {
+                s.video_codec.clone()
+            };
+            let ac = if s.audio_codec.is_empty() {
+                "none".to_string()
+            } else if s.audio_channels > 0 {
+                format!("{} ({}ch)", s.audio_codec, s.audio_channels)
+            } else {
+                s.audio_codec.clone()
+            };
+            format!("{vc} / {ac}")
+        };
+
+        let color_line = if s.is_audio_only {
+            "sRGB / Audio-Only Stage".to_string()
+        } else {
+            let prim = if s.color_primaries.is_empty() {
+                "bt.709"
+            } else {
+                &s.color_primaries
+            };
+            let trc = if s.color_gamma.is_empty() {
+                "bt.709"
+            } else {
+                &s.color_gamma
+            };
+            let pix = if s.pixel_format.is_empty() {
+                String::new()
+            } else if s.is_hdr() {
+                format!(" ({} · HDR)", s.pixel_format)
+            } else {
+                format!(" ({})", s.pixel_format)
+            };
+            format!("{prim} / {trc}{pix}")
+        };
+
+        let sync_mode = if s.display_resample {
+            "display-resample"
+        } else {
+            "audio"
+        };
+        let system_line = format!(
+            "CPU {:.1}% · RAM {:.1} MB · sync:{sync_mode} · pos:{:.2}/{:.2}s",
+            s.cpu_percent, s.ram_mb, s.position, s.duration
+        );
+        let date_line = format_local_stats_date();
+
+        let text_row = |label: &'static str, value: String| {
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.0))
-                .text_xs()
+                .gap(px(10.0))
+                .text_size(px(11.5))
+                .line_height(px(15.5))
                 .child(
                     div()
-                        .w(px(76.0))
+                        .w(px(LABEL_W))
                         .flex_shrink_0()
                         .flex()
                         .justify_end()
-                        .text_color(rgb(TEXT_MUTED))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xF1F5F9))
                         .child(label),
                 )
                 .child(
                     div()
                         .flex_1()
                         .truncate()
-                        .text_color(if highlight {
-                            rgb(ACCENT_AMBER)
-                        } else {
-                            rgb(TEXT_PRIMARY)
-                        })
+                        .text_color(rgb(0xE2E8F0))
                         .child(SharedString::from(value)),
                 )
         };
 
-        let graph_row = |label: &'static str, samples: &VecDeque<f64>, text: String| {
-            let max_val = samples.iter().copied().fold(1.0_f64, f64::max);
-            let mut bars: Vec<f32> = Vec::with_capacity(GRAPH_SAMPLES);
+        // Contiguous 0-gap YouTube-style two-tone area strip (`Stream Bitrate` & `Buffer Health`)
+        let area_strip_row = |label: &'static str,
+                              samples: &VecDeque<f64>,
+                              ceil_floor: f64,
+                              base_hex: u32,
+                              crest_hex: u32,
+                              text: String| {
+            let peak = samples.iter().copied().fold(ceil_floor, f64::max) * 1.15;
             let pad = GRAPH_SAMPLES.saturating_sub(samples.len());
-            bars.resize(pad, 0.0);
+            let mut ratios: Vec<f32> = Vec::with_capacity(GRAPH_SAMPLES);
+            let seed_ratio = samples
+                .front()
+                .copied()
+                .map_or(0.0, |v| ((v / peak).clamp(0.0, 1.0)) as f32);
+            ratios.resize(pad, seed_ratio);
             for &v in samples {
-                bars.push(((v / max_val).clamp(0.0, 1.0)) as f32);
+                ratios.push(((v / peak).clamp(0.0, 1.0)) as f32);
             }
+
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.0))
-                .text_xs()
+                .gap(px(10.0))
+                .text_size(px(11.5))
+                .line_height(px(15.5))
                 .child(
                     div()
-                        .w(px(76.0))
+                        .w(px(LABEL_W))
                         .flex_shrink_0()
                         .flex()
                         .justify_end()
-                        .text_color(rgb(TEXT_MUTED))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xF1F5F9))
                         .child(label),
                 )
                 .child(
                     div()
-                        .w(px(172.0))
-                        .h(px(16.0))
-                        .px(px(3.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(rgba(0x0508_0F99))
-                        .border_1()
-                        .border_color(rgba(0xFFFF_FF12))
+                        .w(px(STRIP_W))
+                        .h(px(STRIP_H))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .bg(rgb(0x090D14))
                         .flex()
                         .items_end()
-                        .gap(px(1.5))
-                        .children(bars.into_iter().map(|h| {
-                            let bh = if h <= 0.01 { 1.5 } else { (h * 11.0).max(2.0) };
+                        .children(ratios.into_iter().map(|r| {
+                            let total_h = if r <= 0.005 {
+                                0.0
+                            } else {
+                                (r * STRIP_H).clamp(2.0, STRIP_H)
+                            };
+                            let crest_h = (total_h * 0.44).round();
+                            let base_h = (total_h - crest_h).max(0.0);
                             div()
-                                .w(px(3.0))
-                                .h(px(bh))
-                                .rounded(px(1.0))
-                                .bg(rgb(ACCENT_AMBER))
+                                .w(px(4.0))
+                                .h(px(total_h))
+                                .flex()
+                                .flex_col()
+                                .when(crest_h > 0.5, |c| {
+                                    c.child(div().w_full().h(px(crest_h)).bg(rgb(crest_hex)))
+                                })
+                                .when(base_h > 0.5, |c| {
+                                    c.child(div().w_full().h(px(base_h)).bg(rgb(base_hex)))
+                                })
                         })),
                 )
                 .child(
                     div()
                         .flex_1()
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .truncate()
+                        .text_color(rgb(0xF1F5F9))
                         .child(SharedString::from(text)),
                 )
         };
 
-        let buf_ratio = (s.cache_ahead_secs / 30.0).clamp(0.0, 1.0) as f32;
+        // Contiguous 0-gap dark activity pulse strip (`Network / Disk Activity`)
+        let activity_strip_row = |label: &'static str, samples: &VecDeque<f64>, text: String| {
+            let peak = samples.iter().copied().fold(64.0_f64, f64::max);
+            let pad = GRAPH_SAMPLES.saturating_sub(samples.len());
+            let mut heights: Vec<f32> = Vec::with_capacity(GRAPH_SAMPLES);
+            heights.resize(pad, 0.0);
+            for &v in samples {
+                let h = if v <= 0.2 {
+                    0.0
+                } else {
+                    (((v / peak).clamp(0.0, 1.0).sqrt() as f32) * STRIP_H).clamp(3.0, STRIP_H)
+                };
+                heights.push(h);
+            }
+
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .text_size(px(11.5))
+                .line_height(px(15.5))
+                .child(
+                    div()
+                        .w(px(LABEL_W))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xF1F5F9))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .w(px(STRIP_W))
+                        .h(px(STRIP_H))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .bg(rgb(0x030508))
+                        .flex()
+                        .items_end()
+                        .children(
+                            heights
+                                .into_iter()
+                                .map(|bh| div().w(px(4.0)).h(px(bh)).bg(rgb(0x5EC2B7))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(rgb(0xF1F5F9))
+                        .child(SharedString::from(text)),
+                )
+        };
+
+        let bitrate_text = if s.total_bitrate_kbps > 0.5 {
+            format!("{:.0} Kbps", s.total_bitrate_kbps)
+        } else {
+            "0 Kbps".into()
+        };
+        let read_text = format!("{:.0} KB/s", s.read_speed_kbs);
+        let buf_text = format!("{:.2} s", s.cache_ahead_secs);
 
         div()
             .id("stats-overlay")
             .absolute()
             .left(px(self.stats_pos.0))
             .top(px(self.stats_pos.1))
-            .w(px(464.0))
-            .px(px(16.0))
-            .py(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgba(GLASS_OBSIDIAN))
+            .w(px(504.0))
+            .max_w(gpui::relative(0.95))
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(6.0))
+            .bg(rgba(0x1013_19DF))
             .border_1()
-            .border_color(rgba(GLASS_BORDER))
-            .shadow(elevated_shadow())
+            .border_color(rgba(0xFFFF_FF1A))
+            .shadow(subtle_shadow())
+            .cursor_grab()
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(2.5))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -4450,41 +4988,40 @@ impl PlayerView {
                     cx.stop_propagation();
                 }),
             )
+            // Row 1: Media / Engine + inline `[X]` button (no bloated title bar!)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .pb(px(5.0))
-                    .mb(px(2.0))
-                    .border_b_1()
-                    .border_color(rgba(0xFFFF_FF14))
-                    .cursor_grab()
+                    .gap(px(10.0))
+                    .text_size(px(11.5))
+                    .line_height(px(15.5))
                     .child(
                         div()
+                            .w(px(LABEL_W))
+                            .flex_shrink_0()
                             .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(icon(icons::ACTIVITY, 13.0, rgb(ACCENT_AMBER)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("Saker Telemetry"),
-                            ),
+                            .justify_end()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF1F5F9))
+                            .child("Media / Engine"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgb(0xE2E8F0))
+                            .child(SharedString::from(media_id_line)),
                     )
                     .child(
                         div()
                             .id("close-stats-btn")
                             .cursor_pointer()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(6.0))
-                            .hover(|st| st.bg(rgba(0xFFFF_FF18)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
+                            .px(px(4.0))
+                            .rounded(px(4.0))
+                            .hover(|st| st.bg(rgba(0xFFFF_FF1E)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xE2E8F0))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -4494,68 +5031,37 @@ impl PlayerView {
                                     cx.notify();
                                 }),
                             )
-                            .child(icon(icons::CLOSE, 12.0, rgb(TEXT_MUTED))),
+                            .child("[X]"),
                     ),
             )
-            .child(stat_row("渲染管线", dec_label, true))
-            .child(stat_row("进程占用", perf_str, true))
-            .child(stat_row("分辨率/刷新", res_str, false))
-            .child(stat_row("编解码器", codec_str, false))
-            .child(stat_row("色彩空间", color_str, false))
-            .child(graph_row(
-                "实时码率",
+            .child(text_row("Viewport / Frames", viewport_frames_line))
+            .child(text_row("Current / Optimal Res", res_line))
+            .child(text_row("Volume / Audio", vol_line))
+            .child(text_row("Codecs", codecs_line))
+            .child(text_row("Color", color_line))
+            .child(area_strip_row(
+                "Stream Bitrate",
                 &self.bitrate_history,
-                if s.video_bitrate_kbps > 0.0 {
-                    format!("{:.0} Kbps", s.video_bitrate_kbps)
-                } else {
-                    "—".into()
-                },
+                128.0,
+                0x2B6CB0,
+                0x5EC2B7,
+                bitrate_text,
             ))
-            .child(graph_row(
-                "读取活动",
+            .child(activity_strip_row(
+                "Read Activity",
                 &self.read_history,
-                format!("{:.0} KB/s", s.read_speed_kbs),
+                read_text,
             ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .text_xs()
-                    .child(
-                        div()
-                            .w(px(76.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .justify_end()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("缓冲健康"),
-                    )
-                    .child(
-                        div()
-                            .w(px(172.0))
-                            .h(px(10.0))
-                            .p(px(1.5))
-                            .rounded(px(4.0))
-                            .bg(rgba(0x0508_0F99))
-                            .border_1()
-                            .border_color(rgba(0xFFFF_FF12))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(buf_ratio))
-                                    .rounded(px(2.5))
-                                    .bg(rgb(ACCENT_AMBER)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(SharedString::from(format!("{:.2} s", s.cache_ahead_secs))),
-                    ),
-            )
-            .child(stat_row("帧同步", sync_str, false))
+            .child(area_strip_row(
+                "Buffer Health",
+                &self.buffer_history,
+                10.0,
+                0xE59856,
+                0xDCE68B,
+                buf_text,
+            ))
+            .child(text_row("System / Sync", system_line))
+            .child(text_row("Date", date_line))
     }
 }
 
@@ -4592,8 +5098,12 @@ impl Render for PlayerView {
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.is_dragging_seek {
-                    let win_w = f32::from(window.viewport_size().width);
-                    let rel = this.seek_ratio_from_window_x(win_w, f32::from(ev.position.x));
+                    let vp = window.viewport_size();
+                    let rel = this.seek_ratio_from_window_x(
+                        f32::from(vp.width),
+                        f32::from(vp.height),
+                        f32::from(ev.position.x),
+                    );
                     this.seek_drag_ratio = Some(rel);
                     this.seek_hover_ratio = Some(rel);
                     if this.snapshot.duration > 0.1
@@ -4605,17 +5115,22 @@ impl Render for PlayerView {
                     return;
                 }
                 if this.is_dragging_volume {
-                    let win_w = f32::from(window.viewport_size().width);
-                    this.apply_volume_from_mouse_x(win_w, f32::from(ev.position.x), cx);
+                    let vp = window.viewport_size();
+                    this.apply_volume_from_mouse_x(
+                        f32::from(vp.width),
+                        f32::from(vp.height),
+                        f32::from(ev.position.x),
+                        cx,
+                    );
                     return;
                 }
                 if this.is_dragging_stats {
                     let win_size = window.viewport_size();
-                    let max_x = (f32::from(win_size.width) - 472.0).max(0.0);
-                    let max_y = (f32::from(win_size.height) - 250.0).max(40.0);
+                    let max_x = (f32::from(win_size.width) - 512.0).max(8.0);
+                    let max_y = (f32::from(win_size.height) - 230.0).max(38.0);
                     this.stats_pos = (
                         (f32::from(ev.position.x) - this.stats_drag_anchor.0).clamp(8.0, max_x),
-                        (f32::from(ev.position.y) - this.stats_drag_anchor.1).clamp(40.0, max_y),
+                        (f32::from(ev.position.y) - this.stats_drag_anchor.1).clamp(38.0, max_y),
                     );
                     cx.notify();
                     return;
@@ -4753,17 +5268,36 @@ impl Render for PlayerView {
                                     this.wake_chrome(cx);
                                 }
                             }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                this.context_menu_pos =
+                                    (f32::from(ev.position.x), f32::from(ev.position.y));
+                                this.active_popover = ActivePopover::ContextMenu;
+                                this.wake_chrome(cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
                         ),
                 )
                 .when(show_video_chrome, |v| {
                     v.child(self.render_video_osc(window, cx))
                 })
                 .when(self.drawer_open, |v| v.child(self.render_right_drawer(cx)))
-                .when(self.show_stats, |v| v.child(self.render_stats_overlay(cx)))
                 .when(show_video_chrome, |v| {
                     v.child(self.render_video_top_bar(window, cx))
                 })
             })
+            // Stats for Nerds Overlay (works in BOTH Video & Music Mode!)
+            .when(has_media && self.show_stats, |el| {
+                el.child(self.render_stats_overlay(window, cx))
+            })
+            // Right-Click Player Context Menu
+            .when(
+                has_media && self.active_popover == ActivePopover::ContextMenu,
+                |el| el.child(self.render_context_menu(window, cx)),
+            )
             // Preferences Modal (`⚙` or Ctrl+,)
             .when(self.active_popover == ActivePopover::Settings, |el| {
                 el.child(self.render_settings_modal(cx))
@@ -4976,22 +5510,31 @@ mod tests {
 
     #[test]
     fn test_responsive_music_column_and_slider_math() -> Result<(), &'static str> {
-        let narrow = PlayerView::music_col_width(480.0);
-        if (narrow - MUSIC_COL_MAX_W).abs() > 0.01 {
-            return Err("480px logical window should preserve full 312px music column");
+        let std_ml = MusicLayout::compute(900.0, 560.0);
+        if (std_ml.col_w - 324.0).abs() > 0.01 || (std_ml.art_max - 232.0).abs() > 0.01 {
+            return Err("900x560 default music window should use 324px col and 232px cover");
         }
-        let tiny = PlayerView::music_col_width(260.0);
-        if (tiny - 236.0).abs() > 0.01 {
-            return Err("ultra-narrow window should clamp music column to 236px");
+        let max_4k = MusicLayout::compute(2560.0, 1392.0);
+        if (max_4k.art_max - 400.0).abs() > 0.01 || (max_4k.col_w - 472.0).abs() > 0.01 {
+            return Err(
+                "2560x1392 4K maximized music window should scale cover to 400px and col to 472px",
+            );
         }
-        // Center of window should map to 0.50 ratio on symmetric music seek/volume track
-        let col_w = PlayerView::music_col_width(900.0);
-        let col_left = (900.0 - col_w) * 0.5;
-        let track_left = col_left + MUSIC_TIME_COL_W + MUSIC_SEEK_GAP;
-        let track_w = (col_w - (MUSIC_TIME_COL_W + MUSIC_SEEK_GAP) * 2.0).max(1.0);
-        let mid_ratio = ((450.0 - track_left) / track_w).clamp(0.0, 1.0);
+        let tiny = MusicLayout::compute(260.0, 270.0);
+        if (tiny.col_w - 236.0).abs() > 0.01 || tiny.show_art {
+            return Err("mini-player should clamp column to 236px and hide cover cleanly");
+        }
+        // Center of window should map to 0.50 ratio on symmetric music seek/volume track at 4K too
+        let col_left = (2560.0 - max_4k.col_w) * 0.5;
+        let track_left = col_left + max_4k.time_col_w + MUSIC_SEEK_GAP;
+        let track_w = (max_4k.col_w - (max_4k.time_col_w + MUSIC_SEEK_GAP) * 2.0).max(1.0);
+        let mid_ratio = ((1280.0 - track_left) / track_w).clamp(0.0, 1.0);
         if (mid_ratio - 0.5).abs() > 0.001 {
-            return Err("music slider midpoint should map to 50%");
+            return Err("4K maximized music slider midpoint should map to 50%");
+        }
+        let date_str = format_local_stats_date();
+        if !date_str.contains("GMT") {
+            return Err("Stats for Nerds date formatter should include GMT offset");
         }
         Ok(())
     }
