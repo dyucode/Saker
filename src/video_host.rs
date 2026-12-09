@@ -32,7 +32,7 @@ use windows_sys::Win32::{
             HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE, PostMessageW,
             PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE,
             SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-            SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
             SystemParametersInfoW, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_DESTROY,
             WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_MOVE, WM_SHOWWINDOW, WM_SIZE,
             WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
@@ -210,10 +210,11 @@ impl NativeVideoHost {
         #[cfg(target_os = "windows")]
         {
             self.state.visible.store(false, Ordering::SeqCst);
-            // SAFETY: Valid HWNDs owned by this process; hiding gives instant visual shutdown.
+            // SAFETY: Valid HWNDs owned by this process; `ShowWindowAsync` on `gpui_hwnd` avoids
+            // synchronous `WM_SHOWWINDOW`/`WM_ACTIVATE` re-entrancy into GPUI during `on_mouse_down`.
             unsafe {
                 ShowWindow(self.state.video_hwnd, SW_HIDE);
-                ShowWindow(self.state.gpui_hwnd, SW_HIDE);
+                ShowWindowAsync(self.state.gpui_hwnd, SW_HIDE);
                 PostQuitMessage(0);
             }
             set_display_keep_awake(false);
@@ -454,10 +455,11 @@ pub fn hide_hwnd_and_quit(gpui_hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
     {
         let hwnd = gpui_hwnd_raw as HWND;
-        // SAFETY: Hiding our own window gives instant perceived exit; `PostQuitMessage` exits pump.
+        // SAFETY: `ShowWindowAsync` hides our own window without synchronously re-entering GPUI's
+        // `WndProc` while `AppCell` is borrowed; `PostQuitMessage` exits the message pump cleanly.
         unsafe {
             if !hwnd.is_null() {
-                ShowWindow(hwnd, SW_HIDE);
+                ShowWindowAsync(hwnd, SW_HIDE);
             }
             PostQuitMessage(0);
         }

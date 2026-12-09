@@ -16,12 +16,12 @@ use crate::video_host::{
 use async_channel::{Receiver, Sender};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, BoxShadow, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, Image, ImageFormat, ImageSource,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, div, hsla, img,
-    linear_color_stop, linear_gradient, point, px, rgb, rgba,
+    AnyWindowHandle, App, AppContext, AsyncApp, BoxShadow, ClipboardItem, Context, ExternalPaths,
+    FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Image,
+    ImageFormat, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window,
+    WindowControlArea, div, hsla, img, linear_color_stop, linear_gradient, point, px, rgb, rgba,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -251,6 +251,7 @@ struct SharedEngineHandles {
 }
 
 pub struct PlayerView {
+    win_handle: AnyWindowHandle,
     gpui_hwnd: Option<isize>,
     handles: SharedEngineHandles,
     wake_tx: Sender<WakeSignal>,
@@ -314,6 +315,7 @@ impl PlayerView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
+        let win_handle = Window::window_handle(window);
 
         let config = load_config();
         let history = load_history();
@@ -368,6 +370,7 @@ impl PlayerView {
         };
 
         let mut view = Self {
+            win_handle,
             gpui_hwnd,
             handles,
             wake_tx,
@@ -422,9 +425,13 @@ impl PlayerView {
         }
 
         // Single-instance IPC listener: brings Saker to front & loads double-clicked files
+        let ipc_win = win_handle;
         cx.spawn(async move |this, cx| {
             while let Ok(incoming) = ipc_rx.recv().await {
-                let res = this.update(cx, |view, cx| {
+                if this.upgrade().is_none() {
+                    break;
+                }
+                let _ = update_view_safe(ipc_win, &this, cx, |view, cx| {
                     if let Some(host) = view.video_host() {
                         host.bring_to_front();
                     } else if let Some(hwnd) = view.gpui_hwnd {
@@ -433,47 +440,48 @@ impl PlayerView {
                     if !incoming.is_empty() {
                         view.open_media_path(&incoming, true, true, cx);
                     }
-                });
-                if res.is_err() {
-                    break;
-                }
+                })
+                .await;
             }
         })
         .detach();
 
         // Universal 0-wakeups/sec event-driven UI loop
+        let loop_win = win_handle;
         cx.spawn(async move |this, cx| {
             let mut tick_count: u64 = 0;
             loop {
-                let sleep_ms: Option<u64> = this
-                    .read_with(cx, |view, _| {
-                        let has_osd = view.osd.is_some();
-                        if !view.snapshot.has_media {
-                            if has_osd { Some(250) } else { None }
-                        } else if view.snapshot.is_paused {
-                            if view.show_stats || has_osd {
-                                Some(250)
-                            } else {
-                                None
-                            }
-                        } else if view.snapshot.is_audio_only {
-                            if !view.show_chrome && !has_osd && !view.show_stats {
-                                Some(1000)
-                            } else {
-                                Some(250)
-                            }
-                        } else if !view.show_chrome
-                            && !view.show_stats
-                            && !view.drawer_open
-                            && view.active_popover == ActivePopover::None
-                            && !has_osd
-                        {
+                if this.upgrade().is_none() {
+                    break;
+                }
+                let sleep_ms: Option<u64> = try_read_view(loop_win, &this, cx, |view, _| {
+                    let has_osd = view.osd.is_some();
+                    if !view.snapshot.has_media {
+                        if has_osd { Some(250) } else { None }
+                    } else if view.snapshot.is_paused {
+                        if view.show_stats || has_osd {
+                            Some(250)
+                        } else {
                             None
+                        }
+                    } else if view.snapshot.is_audio_only {
+                        if !view.show_chrome && !has_osd && !view.show_stats {
+                            Some(1000)
                         } else {
                             Some(250)
                         }
-                    })
-                    .unwrap_or(Some(250));
+                    } else if !view.show_chrome
+                        && !view.show_stats
+                        && !view.drawer_open
+                        && view.active_popover == ActivePopover::None
+                        && !has_osd
+                    {
+                        None
+                    } else {
+                        Some(250)
+                    }
+                })
+                .unwrap_or(Some(250));
 
                 match sleep_ms {
                     None => {
@@ -491,7 +499,10 @@ impl PlayerView {
                 while wake_rx.try_recv().is_ok() {}
                 tick_count = tick_count.wrapping_add(1);
 
-                let keep_going = this.update(cx, |view, cx| {
+                if this.upgrade().is_none() {
+                    break;
+                }
+                let _ = update_view_safe(loop_win, &this, cx, |view, cx| {
                     let mut changed = false;
 
                     if let Some(eng) = view.engine() {
@@ -597,11 +608,8 @@ impl PlayerView {
                     if changed {
                         cx.notify();
                     }
-                });
-
-                if keep_going.is_err() {
-                    break;
-                }
+                })
+                .await;
             }
         })
         .detach();
@@ -706,14 +714,16 @@ impl PlayerView {
                 WindowMode::Music => (900, 560),
                 WindowMode::Video => (1180, 680),
             };
+            let win_handle = self.win_handle;
             cx.spawn(async move |this, cx| {
                 resize_hwnd_centered(hwnd, w, h);
-                let _ = this.update(cx, |view, cx| {
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
                     if let Some(host) = view.video_host() {
                         host.sync_now();
                     }
                     cx.notify();
-                });
+                })
+                .await;
             })
             .detach();
         }
@@ -1041,6 +1051,9 @@ impl PlayerView {
         if self.active_popover == target {
             self.active_popover = ActivePopover::None;
         } else {
+            if target == ActivePopover::Settings {
+                self.settings_tab = SettingsTab::General;
+            }
             self.active_popover = target;
             if target == ActivePopover::Tracks
                 && let Some(eng) = self.engine()
@@ -1082,9 +1095,10 @@ impl PlayerView {
             return;
         }
 
+        let win_handle = self.win_handle;
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.recv().await {
-                let _ = this.update(cx, |view, cx| {
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
                     view.update_state = match result {
                         UpdateCheckResult::UpToDate(v) => UpdateUiState::UpToDate(v),
                         UpdateCheckResult::Available { version, url } => {
@@ -1093,7 +1107,8 @@ impl PlayerView {
                         UpdateCheckResult::Offline(err) => UpdateUiState::Offline(err),
                     };
                     cx.notify();
-                });
+                })
+                .await;
             }
         })
         .detach();
@@ -1149,11 +1164,13 @@ impl PlayerView {
         self.drawer_open = false;
         if let Some(host) = self.video_host() {
             let apply_pip = host.deferred_pip_setter();
+            let win_handle = self.win_handle;
             cx.spawn(async move |this, cx| {
                 apply_pip(next_pip);
-                let _ = this.update(cx, |_, cx| {
+                let _ = update_view_safe(win_handle, &this, cx, |_, cx| {
                     cx.notify();
-                });
+                })
+                .await;
             })
             .detach();
         }
@@ -1175,7 +1192,7 @@ impl PlayerView {
 
     /// Spawns `rfd::FileDialog` on a fresh dedicated OS STA thread!
     /// Never runs on GPUI's MTA `background_executor` (which caused `RPC_E_CHANGED_MODE` silent failures!).
-    fn open_file_dialog(lang: UiLang, cx: &mut Context<Self>) {
+    fn open_file_dialog(win_handle: AnyWindowHandle, lang: UiLang, cx: &mut Context<Self>) {
         if FILE_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1210,15 +1227,20 @@ impl PlayerView {
         cx.spawn(async move |this, cx| {
             if let Ok(Some(path)) = rx.recv().await {
                 let path_str = path.to_string_lossy().into_owned();
-                let _ = this.update(cx, |view, cx| {
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
                     view.open_media_path(&path_str, true, true, cx);
-                });
+                })
+                .await;
             }
         })
         .detach();
     }
 
-    fn add_files_to_queue_dialog(lang: UiLang, cx: &mut Context<Self>) {
+    fn add_files_to_queue_dialog(
+        win_handle: AnyWindowHandle,
+        lang: UiLang,
+        cx: &mut Context<Self>,
+    ) {
         if FILE_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1249,7 +1271,7 @@ impl PlayerView {
 
         cx.spawn(async move |this, cx| {
             if let Ok(Some(files)) = rx.recv().await {
-                let _ = this.update(cx, |view, cx| {
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
                     let count = files.len();
                     for p in files {
                         let s = p.to_string_lossy().into_owned();
@@ -1262,7 +1284,8 @@ impl PlayerView {
                         UiLang::En => format!("Added {count} items"),
                     };
                     view.show_osd(icons::PLUS, msg, cx);
-                });
+                })
+                .await;
             }
         })
         .detach();
@@ -1498,7 +1521,7 @@ impl PlayerView {
             "v" if ctrl => self.paste_or_open_url(cx),
             "u" if ctrl => self.open_url_dialog(cx),
             "," if ctrl => self.toggle_popover(ActivePopover::Settings, cx),
-            "o" => Self::open_file_dialog(lang, cx),
+            "o" => Self::open_file_dialog(self.win_handle, lang, cx),
             "i" if self.snapshot.has_media => self.toggle_stats_for_nerds(cx),
             "space" => {
                 if self.snapshot.has_media {
@@ -1853,14 +1876,16 @@ impl PlayerView {
                                 // Run `ShowWindow(SW_MAXIMIZE / SW_RESTORE)` AFTER `on_mouse_down`
                                 // releases its `Window` lease so GPUI's `on_resize` -> `bounds_changed`
                                 // updates DirectX viewport & hitboxes to full screen immediately!
+                                let win_handle = this.win_handle;
                                 cx.spawn(async move |this, cx| {
                                     toggle_maximize_hwnd(hwnd);
-                                    let _ = this.update(cx, |view, cx| {
+                                    let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
                                         if let Some(h) = view.video_host() {
                                             h.sync_now();
                                         }
                                         cx.notify();
-                                    });
+                                    })
+                                    .await;
                                 })
                                 .detach();
                             } else {
@@ -2050,8 +2075,12 @@ impl PlayerView {
                                             .text_color(rgba(0xFFFF_FFE6))
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(move |_this, _, _, cx| {
-                                                    Self::open_file_dialog(lang, cx);
+                                                cx.listener(move |this, _, _, cx| {
+                                                    Self::open_file_dialog(
+                                                        this.win_handle,
+                                                        lang,
+                                                        cx,
+                                                    );
                                                 }),
                                             )
                                             .child(lang.tr("打开…", "Open…")),
@@ -3094,7 +3123,7 @@ impl PlayerView {
                     cx.notify();
                 }),
             )
-            // Fixed 36px Top Row (`←` Back OUTSIDE Drag Area so 100% Clickable!)
+            // Fixed 36px Top Row (`←` Back & Win11 Caption Buttons ALWAYS mounted so clicking from outside window border never misses!)
             .child(
                 div()
                     .h(px(36.0))
@@ -3103,29 +3132,34 @@ impl PlayerView {
                     .pl(px(8.0))
                     .flex()
                     .items_center()
-                    .when(show_controls, |bar| {
-                        bar.child(
-                            div()
-                                .id("music-back-btn")
-                                .cursor_pointer()
-                                .w(px(30.0))
-                                .h(px(30.0))
-                                .flex_shrink_0()
-                                .rounded(px(8.0))
-                                .hover(|st| st.bg(rgba(0xFFFF_FF18)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.return_to_welcome(cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(icon(icons::BACK, 15.0, rgba(0xFFFF_FFE0))),
-                        )
+                    .opacity(if show_controls {
+                        1.0
+                    } else if window.is_fullscreen() {
+                        0.0
+                    } else {
+                        0.42
                     })
+                    .child(
+                        div()
+                            .id("music-back-btn")
+                            .cursor_pointer()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.return_to_welcome(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(icon(icons::BACK, 15.0, rgba(0xFFFF_FFE0))),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -3133,9 +3167,7 @@ impl PlayerView {
                             .mt(px(5.0))
                             .window_control_area(WindowControlArea::Drag),
                     )
-                    .when(show_controls, |bar| {
-                        bar.child(self.render_caption_buttons(window, cx))
-                    }),
+                    .child(self.render_caption_buttons(window, cx)),
             )
             // Centered Single-Column Immersive Music Stage (Cohesive at ANY size up to 4K!)
             .child(
@@ -3584,7 +3616,10 @@ impl PlayerView {
         div()
             .id("open-url-backdrop")
             .absolute()
-            .inset_0()
+            .top(px(36.0))
+            .bottom_0()
+            .left_0()
+            .right_0()
             .bg(rgba(0x0406_0AC4))
             .flex()
             .items_center()
@@ -4322,8 +4357,8 @@ impl PlayerView {
                                 .text_color(rgb(TEXT_PRIMARY))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |_this, _, _, cx| {
-                                        Self::add_files_to_queue_dialog(lang, cx);
+                                    cx.listener(move |this, _, _, cx| {
+                                        Self::add_files_to_queue_dialog(this.win_handle, lang, cx);
                                         cx.stop_propagation();
                                     }),
                                 )
@@ -4378,7 +4413,10 @@ impl PlayerView {
         div()
             .id("settings-modal-backdrop")
             .absolute()
-            .inset_0()
+            .top(px(36.0))
+            .bottom_0()
+            .left_0()
+            .right_0()
             .bg(rgba(0x0406_0AC4))
             .flex()
             .items_center()
@@ -4397,9 +4435,9 @@ impl PlayerView {
                     .id("settings-modal-card")
                     .w(px(472.0))
                     .max_w(gpui::relative(0.92))
-                    .max_h(gpui::relative(0.90))
+                    .max_h(gpui::relative(0.97))
                     .overflow_y_scroll()
-                    .p(px(20.0))
+                    .p(px(13.0))
                     .rounded(px(14.0))
                     .bg(rgb(SURFACE_OBSIDIAN))
                     .border_1()
@@ -4407,7 +4445,7 @@ impl PlayerView {
                     .shadow(elevated_shadow())
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(7.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Modal Header: Segmented Tabs (`常规设置 | 关于` / `General | About`) + Close `✕`
                     .child(
@@ -4545,12 +4583,12 @@ impl PlayerView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(px(4.0))
                                 // Language Switcher Row (`简体中文` | `English`)
                                 .child(
                                     div()
                                         .px(px(12.0))
-                                        .py(px(8.0))
+                                        .py(px(4.5))
                                         .rounded(px(10.0))
                                         .bg(rgb(SURFACE_SLATE))
                                         .border_1()
@@ -4806,7 +4844,8 @@ impl PlayerView {
                         )
                         .child(
                             div()
-                                .p(px(11.0))
+                                .px(px(11.0))
+                                .py(px(6.5))
                                 .rounded(px(10.0))
                                 .bg(rgb(SURFACE_SLATE))
                                 .border_1()
@@ -5293,7 +5332,7 @@ impl PlayerView {
             .id(id)
             .cursor_pointer()
             .px(px(12.0))
-            .py(px(8.0))
+            .py(px(4.5))
             .rounded(px(10.0))
             .bg(rgb(SURFACE_SLATE))
             .border_1()
@@ -5494,7 +5533,7 @@ impl PlayerView {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.active_popover = ActivePopover::None;
-                        Self::open_file_dialog(lang, cx);
+                        Self::open_file_dialog(this.win_handle, lang, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -6303,6 +6342,56 @@ fn saker_display_font() -> Font {
         weight: FontWeight::SEMIBOLD,
         style: FontStyle::Normal,
     }
+}
+
+/// Re-entrancy-proof async `PlayerView` update on GPUI 0.2.2!
+///
+/// Why this exists: GPUI's `AsyncApp::update_entity` (`WeakEntity::update`) calls
+/// `app.borrow_mut()` directly, which panics (`BorrowMutError`) if Windows happens to dispatch
+/// `WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD` inside ANY nested Win32/COM/IME/resize modal pump
+/// while an input handler already holds `AppCell`. By routing through `cx.update_window`, we use
+/// GPUI's non-panicking `app.try_borrow_mut()?` and back off cleanly by 16ms if temporarily busy.
+async fn update_view_safe<R>(
+    win_handle: AnyWindowHandle,
+    this: &WeakEntity<PlayerView>,
+    cx: &mut AsyncApp,
+    f: impl FnOnce(&mut PlayerView, &mut Context<PlayerView>) -> R,
+) -> Option<R> {
+    let mut f_opt = Some(f);
+    for _ in 0..32 {
+        let strong = this.upgrade()?;
+        let mut out: Option<R> = None;
+        let res = cx.update_window(win_handle, |_, _, app| {
+            if let Some(cb) = f_opt.take() {
+                out = Some(strong.update(app, cb));
+            }
+        });
+        if res.is_ok() {
+            return out;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(16))
+            .await;
+    }
+    None
+}
+
+/// Non-panicking synchronous read of `PlayerView` inside async foreground loops (`app.try_borrow_mut()`).
+fn try_read_view<R>(
+    win_handle: AnyWindowHandle,
+    this: &WeakEntity<PlayerView>,
+    cx: &mut AsyncApp,
+    f: impl FnOnce(&PlayerView, &App) -> R,
+) -> Option<R> {
+    let strong = this.upgrade()?;
+    let mut f_opt = Some(f);
+    let mut out: Option<R> = None;
+    let _ = cx.update_window(win_handle, |_, _, app| {
+        if let Some(cb) = f_opt.take() {
+            out = Some(cb(strong.read(app), app));
+        }
+    });
+    out
 }
 
 fn read_clipboard_trimmed(cx: &mut Context<PlayerView>) -> Option<String> {

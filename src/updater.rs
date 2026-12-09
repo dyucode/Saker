@@ -39,30 +39,39 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-/// Opens an `https://` or `ms-settings:` URI cleanly via Win32 `ShellExecuteW` (zero `cmd.exe` flash).
+/// Opens an `https://` or `ms-settings:` URI on a dedicated background OS thread via Win32
+/// `ShellExecuteW` (zero `cmd.exe` flash, and NEVER runs `ShellExecuteW`'s internal COM/DDE
+/// modal message pump on GPUI's foreground UI thread while `AppCell` is borrowed!).
 pub fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        let verb: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = format!("{url}\0").encode_utf16().collect();
-        // SAFETY: `verb` and `target` are valid NUL-terminated UTF-16 buffers outliving `ShellExecuteW`.
-        unsafe {
-            let _ = ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = url;
+        let owned_url = trimmed.to_string();
+        let _ = std::thread::Builder::new()
+            .name("saker-open-url".into())
+            .spawn(move || {
+                let verb: Vec<u16> = "open\0".encode_utf16().collect();
+                let target: Vec<u16> = format!("{owned_url}\0").encode_utf16().collect();
+                // SAFETY: `verb` and `target` are valid NUL-terminated UTF-16 buffers outliving
+                // `ShellExecuteW`, executed off the UI thread so COM/DDE message pumping can never
+                // re-enter GPUI's `WndProc` during an active `on_mouse_down` `AppCell` borrow.
+                unsafe {
+                    let _ = ShellExecuteW(
+                        std::ptr::null_mut(),
+                        verb.as_ptr(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+            });
     }
 }
 
@@ -340,6 +349,11 @@ mod tests {
         if is_newer_version("0.2.0", "v0.2.0") || is_newer_version("0.2.0", "v0.1.9") {
             return Err("equal or older version falsely detected as newer");
         }
+        if parse_semver("").is_some() || parse_semver("no-digits").is_some() {
+            return Err("expected None for non-numeric version tags");
+        }
+        // Empty/whitespace URL must safely no-op without spawning a shell request
+        open_external_url("   ");
         Ok(())
     }
 }

@@ -108,7 +108,9 @@ pub fn load_config() -> SakerConfig {
     let path = data_dir().join("config.json");
     std::fs::read_to_string(&path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<SakerConfig>(&raw).ok())
+        .and_then(|raw| {
+            serde_json::from_str::<SakerConfig>(raw.trim_start_matches('\u{feff}')).ok()
+        })
         .unwrap_or_default()
 }
 
@@ -126,7 +128,9 @@ pub fn load_history() -> Vec<WatchHistoryEntry> {
     let path = data_dir().join("history.json");
     std::fs::read_to_string(&path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<WatchHistoryEntry>>(&raw).ok())
+        .and_then(|raw| {
+            serde_json::from_str::<Vec<WatchHistoryEntry>>(raw.trim_start_matches('\u{feff}')).ok()
+        })
         .unwrap_or_default()
 }
 
@@ -199,4 +203,20 @@ pub fn lookup_resume_position(entries: &[WatchHistoryEntry], path: &str) -> Opti
             None
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_utf8_bom_tolerant_json_deserialization() -> Result<(), &'static str> {
+        let raw_cfg = "\u{feff}{\"language\":\"en\",\"hq_mode\":true}";
+        let parsed: SakerConfig = serde_json::from_str(raw_cfg.trim_start_matches('\u{feff}'))
+            .map_err(|_| "failed to parse UTF-8 BOM config.json")?;
+        if parsed.language != UiLang::En || !parsed.hq_mode {
+            return Err("parsed UTF-8 BOM config mismatch");
+        }
+        Ok(())
+    }
 }
