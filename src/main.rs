@@ -7,6 +7,7 @@ mod player;
 mod single_instance;
 mod storage;
 mod ui;
+mod updater;
 mod video_host;
 
 use gpui::{

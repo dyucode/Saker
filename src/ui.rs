@@ -2,8 +2,12 @@ use crate::artwork::extract_embedded_artwork;
 use crate::icons::{self, icon};
 use crate::player::{ChapterItem, MediaTrack, MpvEngine, PlaybackSnapshot, scan_sibling_media};
 use crate::storage::{
-    SakerConfig, WatchHistoryEntry, is_audio_path, load_config, load_history,
+    SakerConfig, UiLang, WatchHistoryEntry, is_audio_path, load_config, load_history,
     lookup_resume_position, record_watch_progress, save_config, save_history,
+};
+use crate::updater::{
+    APP_VERSION, RELEASES_PAGE_URL, REPO_HOME_URL, UpdateCheckResult,
+    check_github_updates_blocking, open_external_url,
 };
 use crate::video_host::{
     NativeVideoHost, WakeSignal, bring_hwnd_to_front, format_local_stats_date, hide_hwnd_and_quit,
@@ -211,6 +215,21 @@ enum DrawerTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    About,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available { version: String, url: String },
+    Offline(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowMode {
     Welcome,
     Video,
@@ -258,6 +277,8 @@ pub struct PlayerView {
     is_pip: bool,
     drawer_open: bool,
     drawer_tab: DrawerTab,
+    settings_tab: SettingsTab,
+    update_state: UpdateUiState,
     active_popover: ActivePopover,
     url_input: String,
     hovered_recent: Option<usize>,
@@ -370,6 +391,8 @@ impl PlayerView {
             is_pip: false,
             drawer_open: false,
             drawer_tab: DrawerTab::Chapters,
+            settings_tab: SettingsTab::General,
+            update_state: UpdateUiState::Idle,
             active_popover: ActivePopover::None,
             url_input: String::new(),
             hovered_recent: None,
@@ -759,7 +782,11 @@ impl PlayerView {
             self.history
                 .retain(|e| !e.path.eq_ignore_ascii_case(trimmed));
             save_history(&self.history);
-            self.show_osd(icons::CLOSE, "文件不存在或已被移动，已从历史移除", cx);
+            let msg = self.config.language.tr(
+                "文件不存在或已被移动，已从历史移除",
+                "File not found; removed from history",
+            );
+            self.show_osd(icons::CLOSE, msg, cx);
             return;
         }
 
@@ -944,6 +971,52 @@ impl PlayerView {
         cx.notify();
     }
 
+    fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        self.active_popover = ActivePopover::Settings;
+        self.wake_chrome(cx);
+        self.sync_subtitle_margin();
+        cx.notify();
+    }
+
+    fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.update_state == UpdateUiState::Checking {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded::<UpdateCheckResult>(1);
+        let spawned = std::thread::Builder::new()
+            .name("saker-update-check".into())
+            .spawn(move || {
+                let res = check_github_updates_blocking();
+                let _ = tx.send_blocking(res);
+            });
+
+        if spawned.is_err() {
+            self.update_state = UpdateUiState::Offline("Thread spawn error".into());
+            cx.notify();
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.update_state = match result {
+                        UpdateCheckResult::UpToDate(v) => UpdateUiState::UpToDate(v),
+                        UpdateCheckResult::Available { version, url } => {
+                            UpdateUiState::Available { version, url }
+                        }
+                        UpdateCheckResult::Offline(err) => UpdateUiState::Offline(err),
+                    };
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn open_url_dialog(&mut self, cx: &mut Context<Self>) {
         if let Some(clip) = read_clipboard_trimmed(cx)
             && (is_remote_url(&clip) || clip.starts_with("\\\\"))
@@ -959,7 +1032,11 @@ impl PlayerView {
     fn submit_url_dialog(&mut self, cx: &mut Context<Self>) {
         let target = self.url_input.trim().trim_matches('"').to_string();
         if target.is_empty() {
-            self.show_osd(icons::CLOSE, "请输入或粘贴有效的视频/音频链接", cx);
+            let msg = self.config.language.tr(
+                "请输入或粘贴有效的视频/音频链接",
+                "Please enter or paste a valid media URL",
+            );
+            self.show_osd(icons::CLOSE, msg, cx);
             return;
         }
         self.active_popover = ActivePopover::None;
@@ -998,6 +1075,7 @@ impl PlayerView {
             })
             .detach();
         }
+        let lang = self.config.language;
         self.show_osd(
             if self.is_pip {
                 icons::PIP_ENTER
@@ -1005,9 +1083,9 @@ impl PlayerView {
                 icons::PIP_EXIT
             },
             if self.is_pip {
-                "画中画"
+                lang.tr("画中画", "Picture in Picture")
             } else {
-                "主窗口"
+                lang.tr("主窗口", "Main Window")
             },
             cx,
         );
@@ -1015,25 +1093,28 @@ impl PlayerView {
 
     /// Spawns `rfd::FileDialog` on a fresh dedicated OS STA thread!
     /// Never runs on GPUI's MTA `background_executor` (which caused `RPC_E_CHANGED_MODE` silent failures!).
-    fn open_file_dialog(cx: &mut Context<Self>) {
+    fn open_file_dialog(lang: UiLang, cx: &mut Context<Self>) {
         if FILE_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
             return;
         }
+        let title = lang.tr("打开媒体 — Saker", "Open Media — Saker");
+        let filter_media = lang.tr("视频与音频", "Video & Audio");
+        let filter_all = lang.tr("所有文件", "All Files");
         let (tx, rx) = async_channel::bounded::<Option<PathBuf>>(1);
         let spawned = std::thread::Builder::new()
             .name("saker-sta-open-dialog".into())
             .spawn(move || {
                 let picked = rfd::FileDialog::new()
-                    .set_title("打开媒体 — Saker")
+                    .set_title(title)
                     .add_filter(
-                        "视频与音频",
+                        filter_media,
                         &[
                             "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "ts", "m2ts",
                             "mpg", "mpeg", "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a",
                             "alac", "ape", "wma",
                         ],
                     )
-                    .add_filter("所有文件", &["*"])
+                    .add_filter(filter_all, &["*"])
                     .pick_file();
                 FILE_DIALOG_OPEN.store(false, Ordering::SeqCst);
                 let _ = tx.send_blocking(picked);
@@ -1055,18 +1136,20 @@ impl PlayerView {
         .detach();
     }
 
-    fn add_files_to_queue_dialog(cx: &mut Context<Self>) {
+    fn add_files_to_queue_dialog(lang: UiLang, cx: &mut Context<Self>) {
         if FILE_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
             return;
         }
+        let title = lang.tr("添加到播放列表 — Saker", "Add to Playlist — Saker");
+        let filter_media = lang.tr("视频与音频", "Video & Audio");
         let (tx, rx) = async_channel::bounded::<Option<Vec<PathBuf>>>(1);
         let spawned = std::thread::Builder::new()
             .name("saker-sta-queue-dialog".into())
             .spawn(move || {
                 let picked = rfd::FileDialog::new()
-                    .set_title("添加到播放列表 — Saker")
+                    .set_title(title)
                     .add_filter(
-                        "视频与音频",
+                        filter_media,
                         &[
                             "mp4", "mkv", "avi", "mov", "webm", "m4v", "ts", "m2ts", "mp3", "flac",
                             "wav", "m4a", "aac", "ogg", "opus",
@@ -1092,7 +1175,11 @@ impl PlayerView {
                             view.playlist.push(s);
                         }
                     }
-                    view.show_osd(icons::PLUS, format!("已添加 {count} 项"), cx);
+                    let msg = match view.config.language {
+                        UiLang::ZhCn => format!("已添加 {count} 项"),
+                        UiLang::En => format!("Added {count} items"),
+                    };
+                    view.show_osd(icons::PLUS, msg, cx);
                 });
             }
         })
@@ -1122,7 +1209,11 @@ impl PlayerView {
                     let name = p
                         .file_name()
                         .map_or_else(|| s.clone(), |n| n.to_string_lossy().into_owned());
-                    self.show_osd(icons::SUBTITLES, format!("已加载字幕：{name}"), cx);
+                    let msg = format!(
+                        "{}{name}",
+                        self.config.language.tr("已加载字幕：", "Loaded subtitle: ")
+                    );
+                    self.show_osd(icons::SUBTITLES, msg, cx);
                 }
             } else {
                 self.open_media_path(&s, true, true, cx);
@@ -1227,7 +1318,7 @@ impl PlayerView {
         } else {
             self.show_osd_bar(
                 volume_icon_for(false, next),
-                format!("音量 {next:.0}%"),
+                format!("{} {next:.0}%", self.config.language.tr("音量", "Volume")),
                 ratio,
                 cx,
             );
@@ -1310,13 +1401,14 @@ impl PlayerView {
             return;
         }
 
+        let lang = self.config.language;
         match key {
             "q" if ctrl => self.exit_app(window, cx),
             "f4" if alt => self.exit_app(window, cx),
             "v" if ctrl => self.paste_or_open_url(cx),
             "u" if ctrl => self.open_url_dialog(cx),
             "," if ctrl => self.toggle_popover(ActivePopover::Settings, cx),
-            "o" => Self::open_file_dialog(cx),
+            "o" => Self::open_file_dialog(lang, cx),
             "i" if self.snapshot.has_media => self.toggle_stats_for_nerds(cx),
             "space" => {
                 if let Some(eng) = self.engine()
@@ -1324,9 +1416,9 @@ impl PlayerView {
                 {
                     eng.toggle_pause();
                     let (ic, label) = if self.snapshot.is_paused {
-                        (icons::PLAY, "播放")
+                        (icons::PLAY, lang.tr("播放", "Play"))
                     } else {
-                        (icons::PAUSE, "暂停")
+                        (icons::PAUSE, lang.tr("暂停", "Pause"))
                     };
                     if !self.snapshot.is_audio_only {
                         self.show_osd(ic, label, cx);
@@ -1341,7 +1433,11 @@ impl PlayerView {
                     let delta = if shift { -30.0 } else { -10.0 };
                     eng.seek_relative(delta);
                     if !self.snapshot.is_audio_only {
-                        self.show_osd(icons::REWIND, format!("{delta:+.0} 秒"), cx);
+                        self.show_osd(
+                            icons::REWIND,
+                            format!("{delta:+.0} {}", lang.tr("秒", "s")),
+                            cx,
+                        );
                     }
                     self.wake_chrome(cx);
                 }
@@ -1353,7 +1449,11 @@ impl PlayerView {
                     let delta = if shift { 30.0 } else { 10.0 };
                     eng.seek_relative(delta);
                     if !self.snapshot.is_audio_only {
-                        self.show_osd(icons::FORWARD, format!("{delta:+.0} 秒"), cx);
+                        self.show_osd(
+                            icons::FORWARD,
+                            format!("{delta:+.0} {}", lang.tr("秒", "s")),
+                            cx,
+                        );
                     }
                     self.wake_chrome(cx);
                 }
@@ -1369,7 +1469,7 @@ impl PlayerView {
                     if !self.snapshot.is_audio_only {
                         self.show_osd_bar(
                             volume_icon_for(false, v),
-                            format!("音量 {v:.0}%"),
+                            format!("{} {v:.0}%", lang.tr("音量", "Volume")),
                             (v / 100.0) as f32,
                             cx,
                         );
@@ -1387,7 +1487,7 @@ impl PlayerView {
                     if !self.snapshot.is_audio_only {
                         self.show_osd_bar(
                             volume_icon_for(false, v),
-                            format!("音量 {v:.0}%"),
+                            format!("{} {v:.0}%", lang.tr("音量", "Volume")),
                             (v / 100.0) as f32,
                             cx,
                         );
@@ -1402,9 +1502,9 @@ impl PlayerView {
                     eng.toggle_mute();
                     if !self.snapshot.is_audio_only {
                         let (ic, label) = if self.snapshot.is_muted {
-                            (icons::VOL_HIGH, "取消静音")
+                            (icons::VOL_HIGH, lang.tr("取消静音", "Unmuted"))
                         } else {
-                            (icons::VOL_MUTE, "已静音")
+                            (icons::VOL_MUTE, lang.tr("已静音", "Muted"))
                         };
                         self.show_osd(ic, label, cx);
                     }
@@ -1452,7 +1552,11 @@ impl PlayerView {
                 {
                     let next = (self.snapshot.speed - 0.25).clamp(0.25, 4.0);
                     eng.set_speed(next);
-                    self.show_osd(icons::GAUGE, format!("倍速 {next:.2}×"), cx);
+                    self.show_osd(
+                        icons::GAUGE,
+                        format!("{} {next:.2}×", lang.tr("倍速", "Speed")),
+                        cx,
+                    );
                 }
             }
             "]" => {
@@ -1461,7 +1565,11 @@ impl PlayerView {
                 {
                     let next = (self.snapshot.speed + 0.25).clamp(0.25, 4.0);
                     eng.set_speed(next);
-                    self.show_osd(icons::GAUGE, format!("倍速 {next:.2}×"), cx);
+                    self.show_osd(
+                        icons::GAUGE,
+                        format!("{} {next:.2}×", lang.tr("倍速", "Speed")),
+                        cx,
+                    );
                 }
             }
             "backspace" => {
@@ -1469,7 +1577,7 @@ impl PlayerView {
                     && self.snapshot.has_media
                 {
                     eng.set_speed(1.0);
-                    self.show_osd(icons::GAUGE, "倍速 1.00×", cx);
+                    self.show_osd(icons::GAUGE, lang.tr("倍速 1.00×", "Speed 1.00×"), cx);
                 }
             }
             "," => {
@@ -1478,7 +1586,7 @@ impl PlayerView {
                     && !self.snapshot.is_audio_only
                 {
                     eng.step_frame(false);
-                    self.show_osd(icons::PREV, "上一帧", cx);
+                    self.show_osd(icons::PREV, lang.tr("上一帧", "Prev Frame"), cx);
                 }
             }
             "." => {
@@ -1487,14 +1595,14 @@ impl PlayerView {
                     && !self.snapshot.is_audio_only
                 {
                     eng.step_frame(true);
-                    self.show_osd(icons::NEXT, "下一帧", cx);
+                    self.show_osd(icons::NEXT, lang.tr("下一帧", "Next Frame"), cx);
                 }
             }
             "a" => {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
-                    let msg = eng.cycle_audio();
+                    let msg = eng.cycle_audio(lang);
                     self.show_osd(icons::AUDIO_LINES, msg, cx);
                 }
             }
@@ -1503,7 +1611,7 @@ impl PlayerView {
                     && self.snapshot.has_media
                     && !self.snapshot.is_audio_only
                 {
-                    let msg = eng.cycle_subtitle();
+                    let msg = eng.cycle_subtitle(lang);
                     self.show_osd(icons::SUBTITLES, msg, cx);
                 }
             }
@@ -1512,7 +1620,7 @@ impl PlayerView {
                     && self.snapshot.has_media
                     && !self.snapshot.is_audio_only
                 {
-                    let msg = eng.screenshot();
+                    let msg = eng.screenshot(lang);
                     self.show_osd(icons::SPARKLES, msg, cx);
                 }
             }
@@ -1525,9 +1633,9 @@ impl PlayerView {
                     self.show_osd(
                         icons::SPARKLES,
                         if hq {
-                            "画质：影院 HQ"
+                            lang.tr("画质：影院 HQ", "Quality: Cinema HQ")
                         } else {
-                            "画质：极速零拷贝"
+                            lang.tr("画质：极速零拷贝", "Quality: Fast Zero-Copy")
                         },
                         cx,
                     );
@@ -1541,7 +1649,11 @@ impl PlayerView {
                     self.snapshot.audio_exclusive = ex;
                     self.show_osd(
                         icons::AUDIO_LINES,
-                        if ex { "WASAPI 独占" } else { "WASAPI 共享" },
+                        if ex {
+                            lang.tr("WASAPI 独占", "WASAPI Exclusive")
+                        } else {
+                            lang.tr("WASAPI 共享", "WASAPI Shared")
+                        },
                         cx,
                     );
                 }
@@ -1555,9 +1667,9 @@ impl PlayerView {
                     self.show_osd(
                         icons::GAUGE,
                         if dr {
-                            "高刷锁帧：Display-Resample"
+                            lang.tr("高刷锁帧：Display-Resample", "Sync: Display-Resample")
                         } else {
-                            "帧同步：Audio Clock"
+                            lang.tr("帧同步：Audio Clock", "Sync: Audio Clock")
                         },
                         cx,
                     );
@@ -1708,6 +1820,7 @@ impl PlayerView {
         let tile_sz = if compact { 58.0 } else { 72.0 };
         let mark_sz = if compact { 36.0 } else { 46.0 };
 
+        let lang = self.config.language;
         let resume_entry = self.history.first().cloned();
         let recent_list: Vec<WatchHistoryEntry> = self.history.iter().skip(1).cloned().collect();
         let err = self.init_error.clone();
@@ -1798,9 +1911,21 @@ impl PlayerView {
                                             )
                                             .child(
                                                 div()
+                                                    .id("welcome-about-ver")
+                                                    .cursor_pointer()
                                                     .text_size(px(13.0))
                                                     .text_color(rgb(TEXT_MUTED))
-                                                    .child("0.2.0"),
+                                                    .hover(|s| s.text_color(rgb(ACCENT_AMBER)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.open_settings_tab(
+                                                                SettingsTab::About,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(APP_VERSION),
                                             ),
                                     ),
                             )
@@ -1826,11 +1951,11 @@ impl PlayerView {
                                             .text_color(rgba(0xFFFF_FFE6))
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|_this, _, _, cx| {
-                                                    Self::open_file_dialog(cx);
+                                                cx.listener(move |_this, _, _, cx| {
+                                                    Self::open_file_dialog(lang, cx);
                                                 }),
                                             )
-                                            .child("打开…"),
+                                            .child(lang.tr("打开…", "Open…")),
                                     )
                                     .child(
                                         div()
@@ -1852,7 +1977,7 @@ impl PlayerView {
                                                     this.open_url_dialog(cx);
                                                 }),
                                             )
-                                            .child("打开链接…"),
+                                            .child(lang.tr("打开链接…", "Open URL…")),
                                     ),
                             ),
                     )
@@ -1916,7 +2041,7 @@ impl PlayerView {
                                                 .flex_shrink_0()
                                                 .text_size(px(14.0))
                                                 .text_color(rgb(TEXT_MUTED))
-                                                .child("继续播放"),
+                                                .child(lang.tr("继续播放", "Resume")),
                                         )
                                         .child(
                                             div()
@@ -1960,7 +2085,14 @@ impl PlayerView {
                                                     let rem = (item.duration_secs
                                                         - item.position_secs)
                                                         .max(0.0);
-                                                    format!("剩余 {}", format_time(rem))
+                                                    match lang {
+                                                        UiLang::ZhCn => {
+                                                            format!("剩余 {}", format_time(rem))
+                                                        }
+                                                        UiLang::En => {
+                                                            format!("{} left", format_time(rem))
+                                                        }
+                                                    }
                                                 } else if item.duration_secs > 1.0 {
                                                     format_time(item.duration_secs)
                                                 } else {
@@ -2121,13 +2253,19 @@ impl PlayerView {
                                     div()
                                         .text_size(px(14.0))
                                         .text_color(rgba(0xFFFF_FFB3))
-                                        .child("将视频、音频或字幕拖到这里"),
+                                        .child(lang.tr(
+                                            "将视频、音频或字幕拖到这里",
+                                            "Drop video, audio, or subtitle files here",
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(rgb(TEXT_MUTED))
-                                        .child("或使用 Ctrl+O 打开文件 · Ctrl+V 粘贴链接"),
+                                        .child(lang.tr(
+                                            "或使用 O 打开文件 · Ctrl+V 粘贴链接",
+                                            "Or press O to open file · Ctrl+V to paste URL",
+                                        )),
                                 ),
                         )
                     }),
@@ -2254,7 +2392,7 @@ impl PlayerView {
                                             }),
                                         )
                                         .child(icon(icons::PIP_EXIT, 12.0, rgb(ACCENT_INK)))
-                                        .child("返回"),
+                                        .child(self.config.language.tr("返回", "Restore")),
                                 )
                             })
                             .child(self.render_caption_buttons(window, cx)),
@@ -2783,13 +2921,14 @@ impl PlayerView {
         } else {
             s.title.clone()
         };
+        let lang = self.config.language;
         let subtitle = match (s.artist.is_empty(), s.album.is_empty()) {
             (false, false) => format!("{} · {}", s.artist, s.album),
             (false, true) => s.artist.clone(),
             (true, false) => s.album.clone(),
-            (true, true) => "本地音频".into(),
+            (true, true) => lang.tr("本地音频", "Local Audio").into(),
         };
-        let spec_line = s.audio_spec_line();
+        let spec_line = s.audio_spec_line(lang);
         let art_sz = if s.is_paused {
             (ml.art_max * 0.94).round()
         } else {
@@ -3319,11 +3458,16 @@ impl PlayerView {
     // Open URL Modal (`打开链接…` — Paste / Edit / Enter to Play)
     // =========================================================================
     fn render_open_url_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
         let has_text = !self.url_input.is_empty();
         let display_text = if has_text {
             self.url_input.clone()
         } else {
-            "粘贴或输入 http(s)://、rtsp:// 或 \\\\NAS 媒体链接…".into()
+            lang.tr(
+                "粘贴或输入 http(s)://、rtsp:// 或 \\\\NAS 媒体链接…",
+                "Paste or enter http(s)://, rtsp://, or \\\\NAS media URL…",
+            )
+            .into()
         };
 
         div()
@@ -3367,7 +3511,7 @@ impl PlayerView {
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .child("打开网络链接"),
+                                    .child(lang.tr("打开网络链接", "Open Network URL")),
                             )
                             .child(
                                 div()
@@ -3449,7 +3593,7 @@ impl PlayerView {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child("清空"),
+                                        .child(lang.tr("清空", "Clear")),
                                 )
                             }),
                     )
@@ -3478,13 +3622,19 @@ impl PlayerView {
                                             if let Some(clip) = read_clipboard_trimmed(cx) {
                                                 this.url_input = clip;
                                             } else {
-                                                this.show_osd(icons::CLOSE, "剪贴板为空", cx);
+                                                let msg = this
+                                                    .config
+                                                    .language
+                                                    .tr("剪贴板为空", "Clipboard is empty");
+                                                this.show_osd(icons::CLOSE, msg, cx);
                                             }
                                             cx.stop_propagation();
                                             cx.notify();
                                         }),
                                     )
-                                    .child("粘贴剪贴板 (Ctrl+V)"),
+                                    .child(
+                                        lang.tr("粘贴剪贴板 (Ctrl+V)", "Paste Clipboard (Ctrl+V)"),
+                                    ),
                             )
                             .child(
                                 div()
@@ -3512,7 +3662,7 @@ impl PlayerView {
                                                     cx.notify();
                                                 }),
                                             )
-                                            .child("取消"),
+                                            .child(lang.tr("取消", "Cancel")),
                                     )
                                     .child(
                                         div()
@@ -3535,7 +3685,7 @@ impl PlayerView {
                                                     cx.stop_propagation();
                                                 }),
                                             )
-                                            .child("播放"),
+                                            .child(lang.tr("播放", "Play")),
                                     ),
                             ),
                     ),
@@ -3546,6 +3696,7 @@ impl PlayerView {
     // Anchored Tracks & Speed Popover (Subtitles + Audio + 1-Click Speed)
     // =========================================================================
     fn render_tracks_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
         let audio: Vec<MediaTrack> = self
             .tracks
             .iter()
@@ -3592,7 +3743,7 @@ impl PlayerView {
                             .pb(px(4.0))
                             .text_size(px(12.0))
                             .text_color(rgb(TEXT_MUTED))
-                            .child("字幕"),
+                            .child(lang.tr("字幕", "Subtitles")),
                     )
                     .child(
                         div()
@@ -3619,11 +3770,12 @@ impl PlayerView {
                                         this.tracks = eng.query_tracks();
                                     }
                                     this.active_popover = ActivePopover::None;
-                                    this.show_osd(icons::SUBTITLES, "关闭字幕", cx);
+                                    let msg = this.config.language.tr("关闭字幕", "Subtitles: Off");
+                                    this.show_osd(icons::SUBTITLES, msg, cx);
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child("关闭")
+                            .child(lang.tr("关闭", "Off"))
                             .when(no_sub_selected, |r| {
                                 r.child(icon(icons::CHECK, 13.0, rgb(ACCENT_AMBER)))
                             }),
@@ -3678,7 +3830,7 @@ impl PlayerView {
                             .pb(px(4.0))
                             .text_size(px(12.0))
                             .text_color(rgb(TEXT_MUTED))
-                            .child("音轨"),
+                            .child(lang.tr("音轨", "Audio Track")),
                     )
                     .children(audio.into_iter().enumerate().map(|(i, t)| {
                         let id = t.id;
@@ -3730,7 +3882,7 @@ impl PlayerView {
                             .pb(px(4.0))
                             .text_size(px(12.0))
                             .text_color(rgb(TEXT_MUTED))
-                            .child("倍速"),
+                            .child(lang.tr("倍速", "Playback Speed")),
                     )
                     .child(div().px(px(6.0)).pb(px(2.0)).flex().gap(px(4.0)).children(
                         speeds.into_iter().enumerate().map(|(i, sp)| {
@@ -3778,11 +3930,11 @@ impl PlayerView {
                                         }
                                         this.snapshot.speed = sp;
                                         this.active_popover = ActivePopover::None;
-                                        this.show_osd(
-                                            icons::GAUGE,
-                                            format!("倍速 {clean_lbl}"),
-                                            cx,
+                                        let msg = format!(
+                                            "{} {clean_lbl}",
+                                            this.config.language.tr("倍速", "Speed")
                                         );
+                                        this.show_osd(icons::GAUGE, msg, cx);
                                         cx.stop_propagation();
                                     }),
                                 )
@@ -3796,6 +3948,7 @@ impl PlayerView {
     // Right Chapters & Playlist Sidebar (280px Obsidian Glass, True Scroll)
     // =========================================================================
     fn render_right_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
         let tab = self.drawer_tab;
         let cur_ch = self.snapshot.current_chapter;
 
@@ -3852,7 +4005,7 @@ impl PlayerView {
                                     cx.notify();
                                 }),
                             )
-                            .child("章节"),
+                            .child(lang.tr("章节", "Chapters")),
                     )
                     .child(
                         div()
@@ -3883,7 +4036,7 @@ impl PlayerView {
                                     cx.notify();
                                 }),
                             )
-                            .child("播放列表"),
+                            .child(lang.tr("播放列表", "Playlist")),
                     ),
             )
             .child(
@@ -3904,7 +4057,12 @@ impl PlayerView {
                                     .justify_center()
                                     .text_xs()
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child("当前影片无章节信息"),
+                                    .child(
+                                        lang.tr(
+                                            "当前影片无章节信息",
+                                            "No chapters in current media",
+                                        ),
+                                    ),
                             )
                         })
                         .children(chs.into_iter().map(|ch| {
@@ -4053,13 +4211,13 @@ impl PlayerView {
                                 .text_color(rgb(TEXT_PRIMARY))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|_this, _, _, cx| {
-                                        Self::add_files_to_queue_dialog(cx);
+                                    cx.listener(move |_this, _, _, cx| {
+                                        Self::add_files_to_queue_dialog(lang, cx);
                                         cx.stop_propagation();
                                     }),
                                 )
                                 .child(icon(icons::PLUS, 12.0, rgb(TEXT_PRIMARY)))
-                                .child("添加"),
+                                .child(lang.tr("添加", "Add")),
                         )
                         .child(
                             div()
@@ -4091,17 +4249,19 @@ impl PlayerView {
                                     }),
                                 )
                                 .child(icon(icons::TRASH, 12.0, rgb(TEXT_MUTED)))
-                                .child("清空"),
+                                .child(lang.tr("清空", "Clear")),
                         ),
                 )
             })
     }
 
     // =========================================================================
-    // Minimal Preferences Modal (`⚙` or Ctrl+,)
+    // Tabbed Preferences & About Modal (`⚙`, `Ctrl+,`, or Welcome version badge)
     // =========================================================================
     fn render_settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = &self.config;
+        let lang = cfg.language;
+        let tab = self.settings_tab;
         let has_history = !self.history.is_empty();
 
         div()
@@ -4124,7 +4284,7 @@ impl PlayerView {
             .child(
                 div()
                     .id("settings-modal-card")
-                    .w(px(452.0))
+                    .w(px(472.0))
                     .max_w(gpui::relative(0.92))
                     .max_h(gpui::relative(0.90))
                     .overflow_y_scroll()
@@ -4136,8 +4296,9 @@ impl PlayerView {
                     .shadow(elevated_shadow())
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(14.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Modal Header: Segmented Tabs (`常规设置 | 关于` / `General | About`) + Close `✕`
                     .child(
                         div()
                             .flex()
@@ -4145,16 +4306,103 @@ impl PlayerView {
                             .justify_between()
                             .child(
                                 div()
+                                    .p(px(3.0))
+                                    .rounded(px(9.0))
+                                    .bg(rgb(SURFACE_SLATE))
+                                    .border_1()
+                                    .border_color(rgba(0xFFFF_FF10))
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(icon(icons::SETTINGS, 15.0, rgb(ACCENT_AMBER)))
+                                    .gap(px(3.0))
                                     .child(
                                         div()
-                                            .text_size(px(15.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .child("Saker 偏好设置"),
+                                            .id("settings-tab-general")
+                                            .cursor_pointer()
+                                            .px(px(14.0))
+                                            .h(px(28.0))
+                                            .rounded(px(6.5))
+                                            .bg(if tab == SettingsTab::General {
+                                                rgba(0xFFFF_FF18)
+                                            } else {
+                                                rgba(0x0000_0000)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(12.5))
+                                            .font_weight(if tab == SettingsTab::General {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if tab == SettingsTab::General {
+                                                rgb(TEXT_PRIMARY)
+                                            } else {
+                                                rgb(TEXT_MUTED)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.settings_tab = SettingsTab::General;
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(icon(
+                                                icons::SETTINGS,
+                                                13.0,
+                                                if tab == SettingsTab::General {
+                                                    rgb(ACCENT_AMBER)
+                                                } else {
+                                                    rgb(TEXT_MUTED)
+                                                },
+                                            ))
+                                            .child(lang.tr("常规设置", "Preferences")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-tab-about")
+                                            .cursor_pointer()
+                                            .px(px(14.0))
+                                            .h(px(28.0))
+                                            .rounded(px(6.5))
+                                            .bg(if tab == SettingsTab::About {
+                                                rgba(0xFFFF_FF18)
+                                            } else {
+                                                rgba(0x0000_0000)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(12.5))
+                                            .font_weight(if tab == SettingsTab::About {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if tab == SettingsTab::About {
+                                                rgb(TEXT_PRIMARY)
+                                            } else {
+                                                rgb(TEXT_MUTED)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.settings_tab = SettingsTab::About;
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(icon(
+                                                icons::SPARKLES,
+                                                13.0,
+                                                if tab == SettingsTab::About {
+                                                    rgb(ACCENT_AMBER)
+                                                } else {
+                                                    rgb(TEXT_MUTED)
+                                                },
+                                            ))
+                                            .child(lang.tr("关于与更新", "About & Updates")),
                                     ),
                             )
                             .child(
@@ -4180,206 +4428,741 @@ impl PlayerView {
                                     .child(icon(icons::CLOSE, 13.0, rgb(TEXT_MUTED))),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(self.setting_toggle_row(
-                                "sw-hq",
-                                icons::SPARKLES,
-                                "影院 HQ 画质 (Lanczos + 去色带)",
-                                "关闭时保持极速零拷贝最低功耗 (Q)",
-                                cfg.hq_mode,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(eng) = this.engine() {
-                                        let next = eng.toggle_hq_mode();
-                                        this.config.hq_mode = next;
-                                        this.snapshot.hq_mode = next;
-                                    } else {
-                                        this.config.hq_mode = !this.config.hq_mode;
-                                    }
-                                    save_config(&this.config);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                            .child(self.setting_toggle_row(
-                                "sw-dr",
-                                icons::GAUGE,
-                                "高刷屏无抖动锁帧 (Display-Resample)",
-                                "对齐 120Hz/144Hz VSync 消除 24p 抖动 (R)",
-                                cfg.display_resample,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(eng) = this.engine() {
-                                        let next = eng.toggle_display_resample();
-                                        this.config.display_resample = next;
-                                        this.snapshot.display_resample = next;
-                                    } else {
-                                        this.config.display_resample =
-                                            !this.config.display_resample;
-                                    }
-                                    save_config(&this.config);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                            .child(self.setting_toggle_row(
-                                "sw-wasapi",
-                                icons::AUDIO_LINES,
-                                "WASAPI 独占音频直通",
-                                "绕过系统混音器输出无损原声 (E)",
-                                cfg.audio_exclusive,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(eng) = this.engine() {
-                                        let next = eng.toggle_audio_exclusive();
-                                        this.config.audio_exclusive = next;
-                                        this.snapshot.audio_exclusive = next;
-                                    } else {
-                                        this.config.audio_exclusive = !this.config.audio_exclusive;
-                                    }
-                                    save_config(&this.config);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                            .child(self.setting_toggle_row(
-                                "sw-resume",
-                                icons::CLOCK,
-                                "自动记忆并恢复上次播放进度",
-                                "下次打开媒体自动续播至离开位置",
-                                cfg.auto_resume,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.auto_resume = !this.config.auto_resume;
-                                    save_config(&this.config);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                            .child(self.setting_toggle_row(
-                                "sw-folder",
-                                icons::LAYERS,
-                                "同目录媒体自动加入播放列表",
-                                "打开本地视频或音乐时自动扫描同文件夹",
-                                cfg.auto_folder_playlist,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.auto_folder_playlist =
-                                        !this.config.auto_folder_playlist;
-                                    save_config(&this.config);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                            .when(self.snapshot.has_media, |list| {
-                                list.child(self.setting_toggle_row(
-                                    "sw-stats-nerds",
-                                    icons::ACTIVITY,
-                                    "详细统计信息 (Stats for Nerds)",
-                                    "显示实时码率、读取活动、缓冲健康与帧同步曲线 (右键 / I)",
-                                    self.show_stats,
+                    // TAB 1: General Preferences (Language Switcher + Engine Toggles)
+                    .when(tab == SettingsTab::General, |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                // Language Switcher Row (`简体中文` | `English`)
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(10.0))
+                                        .bg(rgb(SURFACE_SLATE))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFF_FF0D))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .child(lang.tr(
+                                                            "界面语言 / Language",
+                                                            "Interface Language / 语言",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .child(lang.tr(
+                                                            "即时切换全部界面与提示文字",
+                                                            "Switch all menus and OSD labels immediately",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .p(px(2.5))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(SURFACE_OBSIDIAN))
+                                                .border_1()
+                                                .border_color(rgba(0xFFFF_FF14))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .id("lang-zh-btn")
+                                                        .cursor_pointer()
+                                                        .px(px(10.0))
+                                                        .h(px(24.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(if lang == UiLang::ZhCn {
+                                                            rgb(ACCENT_AMBER)
+                                                        } else {
+                                                            rgb(SURFACE_OBSIDIAN)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(if lang == UiLang::ZhCn {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if lang == UiLang::ZhCn {
+                                                            rgb(ACCENT_INK)
+                                                        } else {
+                                                            rgb(TEXT_MUTED)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.config.language = UiLang::ZhCn;
+                                                                save_config(&this.config);
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child("简体中文"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("lang-en-btn")
+                                                        .cursor_pointer()
+                                                        .px(px(10.0))
+                                                        .h(px(24.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(if lang == UiLang::En {
+                                                            rgb(ACCENT_AMBER)
+                                                        } else {
+                                                            rgb(SURFACE_OBSIDIAN)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(if lang == UiLang::En {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if lang == UiLang::En {
+                                                            rgb(ACCENT_INK)
+                                                        } else {
+                                                            rgb(TEXT_MUTED)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.config.language = UiLang::En;
+                                                                save_config(&this.config);
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child("English"),
+                                                ),
+                                        ),
+                                )
+                                .child(self.setting_toggle_row(
+                                    "sw-hq",
+                                    icons::SPARKLES,
+                                    lang.tr(
+                                        "影院 HQ 画质 (Lanczos + 去色带)",
+                                        "Cinema HQ Upscaling (Lanczos + Deband)",
+                                    ),
+                                    lang.tr(
+                                        "关闭时保持极速零拷贝最低功耗 (Q)",
+                                        "Off keeps fastest zero-copy lowest power (Q)",
+                                    ),
+                                    cfg.hq_mode,
                                     cx.listener(|this, _, _, cx| {
-                                        this.toggle_stats_for_nerds(cx);
+                                        if let Some(eng) = this.engine() {
+                                            let next = eng.toggle_hq_mode();
+                                            this.config.hq_mode = next;
+                                            this.snapshot.hq_mode = next;
+                                        } else {
+                                            this.config.hq_mode = !this.config.hq_mode;
+                                        }
+                                        save_config(&this.config);
+                                        cx.notify();
                                         cx.stop_propagation();
                                     }),
                                 ))
-                            }),
+                                .child(self.setting_toggle_row(
+                                    "sw-dr",
+                                    icons::GAUGE,
+                                    lang.tr(
+                                        "高刷屏无抖动锁帧 (Display-Resample)",
+                                        "High-Refresh Jitter-Free Sync (Display-Resample)",
+                                    ),
+                                    lang.tr(
+                                        "对齐 120Hz/144Hz VSync 消除 24p 抖动 (R)",
+                                        "Aligns 24p cadence smoothly to 120Hz/144Hz VSync (R)",
+                                    ),
+                                    cfg.display_resample,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(eng) = this.engine() {
+                                            let next = eng.toggle_display_resample();
+                                            this.config.display_resample = next;
+                                            this.snapshot.display_resample = next;
+                                        } else {
+                                            this.config.display_resample =
+                                                !this.config.display_resample;
+                                        }
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
+                                    "sw-wasapi",
+                                    icons::AUDIO_LINES,
+                                    lang.tr(
+                                        "WASAPI 独占音频直通",
+                                        "WASAPI Exclusive Bit-Perfect Audio",
+                                    ),
+                                    lang.tr(
+                                        "绕过系统混音器输出无损原声 (E)",
+                                        "Bypasses Windows mixer for lossless output (E)",
+                                    ),
+                                    cfg.audio_exclusive,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(eng) = this.engine() {
+                                            let next = eng.toggle_audio_exclusive();
+                                            this.config.audio_exclusive = next;
+                                            this.snapshot.audio_exclusive = next;
+                                        } else {
+                                            this.config.audio_exclusive =
+                                                !this.config.audio_exclusive;
+                                        }
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
+                                    "sw-resume",
+                                    icons::CLOCK,
+                                    lang.tr(
+                                        "自动记忆并恢复上次播放进度",
+                                        "Auto-Remember & Resume Playback Position",
+                                    ),
+                                    lang.tr(
+                                        "下次打开媒体自动续播至离开位置",
+                                        "Automatically resumes files where you left off",
+                                    ),
+                                    cfg.auto_resume,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.auto_resume = !this.config.auto_resume;
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
+                                    "sw-folder",
+                                    icons::LAYERS,
+                                    lang.tr(
+                                        "同目录媒体自动加入播放列表",
+                                        "Auto-Queue Sibling Files in Folder",
+                                    ),
+                                    lang.tr(
+                                        "打开本地视频或音乐时自动扫描同文件夹",
+                                        "Scans folder for adjacent video or audio tracks",
+                                    ),
+                                    cfg.auto_folder_playlist,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.auto_folder_playlist =
+                                            !this.config.auto_folder_playlist;
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .when(self.snapshot.has_media, |list| {
+                                    list.child(self.setting_toggle_row(
+                                        "sw-stats-nerds",
+                                        icons::ACTIVITY,
+                                        lang.tr(
+                                            "详细统计信息 (Stats for Nerds)",
+                                            "Stats for Nerds Overlay",
+                                        ),
+                                        lang.tr(
+                                            "显示实时码率、读取活动、缓冲健康与帧同步曲线 (右键 / I)",
+                                            "Live bitrate, read activity, buffer health & sync (Right-Click / I)",
+                                        ),
+                                        self.show_stats,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_stats_for_nerds(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .p(px(11.0))
+                                .rounded(px(10.0))
+                                .bg(rgb(SURFACE_SLATE))
+                                .border_1()
+                                .border_color(rgb(BORDER_HAIRLINE))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("jump-to-about-row")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.settings_tab = SettingsTab::About;
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            img(ImageSource::Image(self.mark_amber.clone()))
+                                                .w(px(26.0))
+                                                .h(px(26.0)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .child(SharedString::from(format!(
+                                                            "Saker v{APP_VERSION}"
+                                                        ))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(ACCENT_AMBER))
+                                                        .child(lang.tr(
+                                                            "查看版本与检查更新 →",
+                                                            "Version info & Check for updates →",
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when(has_history, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("clear-history-settings-btn")
+                                                    .cursor_pointer()
+                                                    .px(px(10.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(rgba(0xFFFF_FF12))
+                                                    .hover(|s| s.bg(rgba(0xFFFF_FF20)))
+                                                    .text_xs()
+                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.history.clear();
+                                                            save_history(&this.history);
+                                                            let msg = this.config.language.tr(
+                                                                "已清空播放记录",
+                                                                "Cleared playback history",
+                                                            );
+                                                            this.show_osd(icons::TRASH, msg, cx);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(lang.tr("清空记录", "Clear History")),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id("default-app-btn")
+                                                .cursor_pointer()
+                                                .px(px(11.0))
+                                                .py(px(6.0))
+                                                .rounded(px(7.0))
+                                                .bg(rgb(ACCENT_AMBER))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(ACCENT_INK))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    open_external_url(
+                                                        "ms-settings:defaultapps?registeredAppUser=Saker",
+                                                    );
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(lang.tr("设为默认", "Set Default")),
+                                        ),
+                                ),
+                        )
+                    })
+                    // TAB 2: About Page (Rich Version Metadata + Async Check for Updates)
+                    .when(tab == SettingsTab::About, |card| {
+                        card.child(self.render_about_tab_body(cx))
+                    }),
+            )
+    }
+
+    fn render_about_tab_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
+        let upd = self.update_state.clone();
+
+        let info_row = |label: &'static str, val: &'static str| {
+            div()
+                .py(px(6.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .text_xs()
+                .child(div().text_color(rgb(TEXT_MUTED)).child(label))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .child(val),
+                )
+        };
+
+        let (status_text, status_color) = match &upd {
+            UpdateUiState::Idle => (
+                format!(
+                    "{} v{APP_VERSION}",
+                    lang.tr("当前已安装正式版", "Installed release")
+                ),
+                rgb(TEXT_MUTED),
+            ),
+            UpdateUiState::Checking => (
+                lang.tr("正在连接 GitHub 检查更新…", "Checking GitHub Releases…")
+                    .to_string(),
+                rgb(ACCENT_AMBER),
+            ),
+            UpdateUiState::UpToDate(v) => (
+                format!(
+                    "✓ {} (v{v})",
+                    lang.tr("当前已是最新版本", "Saker is up to date")
+                ),
+                rgb(0x34D399),
+            ),
+            UpdateUiState::Available { version, .. } => (
+                format!(
+                    "★ {} v{version}",
+                    lang.tr("发现新版本：", "New version available:")
+                ),
+                rgb(ACCENT_AMBER),
+            ),
+            UpdateUiState::Offline(err) => (
+                format!(
+                    "{} ({err})",
+                    lang.tr("无法连接更新服务", "Update check unavailable")
+                ),
+                rgb(0xFCA5A5),
+            ),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            // Hero Brand Header
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(SURFACE_SLATE))
+                    .border_1()
+                    .border_color(rgba(0xFFFF_FF12))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .w(px(54.0))
+                            .h(px(54.0))
+                            .flex_shrink_0()
+                            .rounded(px(14.0))
+                            .bg(rgb(SURFACE_OBSIDIAN))
+                            .border_1()
+                            .border_color(rgba(0xFFFF_FF22))
+                            .shadow(subtle_shadow())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(ImageSource::Image(self.mark_amber.clone()))
+                                    .w(px(34.0))
+                                    .h(px(34.0)),
+                            ),
                     )
                     .child(
                         div()
-                            .p(px(11.0))
-                            .rounded(px(10.0))
-                            .bg(rgb(SURFACE_SLATE))
-                            .border_1()
-                            .border_color(rgb(BORDER_HAIRLINE))
+                            .flex_1()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
+                            .flex_col()
+                            .gap(px(4.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(px(8.0))
                                     .child(
-                                        img(ImageSource::Image(self.mark_amber.clone()))
-                                            .w(px(26.0))
-                                            .h(px(26.0)),
+                                        div()
+                                            .font(self.display_font.clone())
+                                            .text_size(px(20.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child("Saker"),
                                     )
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(TEXT_PRIMARY))
-                                                    .child("Saker 0.2.0"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(rgb(TEXT_MUTED))
-                                                    .child("Rust · GPUI · libmpv · GPL-3.0"),
-                                            ),
+                                            .px(px(8.0))
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0xFFB5_4724))
+                                            .border_1()
+                                            .border_color(rgba(0xFFB5_4766))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ACCENT_AMBER))
+                                            .child(SharedString::from(format!("v{APP_VERSION}"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0xFFFF_FF10))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child("x64 Native"),
                                     ),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .when(has_history, |row| {
-                                        row.child(
-                                            div()
-                                                .id("clear-history-settings-btn")
-                                                .cursor_pointer()
-                                                .px(px(10.0))
-                                                .py(px(6.0))
-                                                .rounded(px(7.0))
-                                                .bg(rgba(0xFFFF_FF12))
-                                                .hover(|s| s.bg(rgba(0xFFFF_FF20)))
-                                                .text_xs()
-                                                .text_color(rgb(TEXT_SECONDARY))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.history.clear();
-                                                        save_history(&this.history);
-                                                        this.show_osd(
-                                                            icons::TRASH,
-                                                            "已清空播放记录",
-                                                            cx,
-                                                        );
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child("清空记录"),
-                                        )
-                                    })
-                                    .child(
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(lang.tr(
+                                        "零唤醒 · 零拷贝 4K HDR 原生影院与无损音乐播放器",
+                                        "Zero-Wakeup, Zero-Copy 4K HDR Native Cinema & Music Player",
+                                    )),
+                            ),
+                    ),
+            )
+            // Check for Updates Action Bar
+            .child(
+                div()
+                    .px(px(13.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(SURFACE_SLATE))
+                    .border_1()
+                    .border_color(rgb(BORDER_HAIRLINE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_color)
+                            .child(SharedString::from(status_text)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when_some(
+                                match &upd {
+                                    UpdateUiState::Available { url, .. } => Some(url.clone()),
+                                    _ => None,
+                                },
+                                |row, dl_url| {
+                                    row.child(
                                         div()
-                                            .id("default-app-btn")
+                                            .id("download-update-btn")
                                             .cursor_pointer()
-                                            .px(px(11.0))
-                                            .py(px(6.0))
+                                            .px(px(12.0))
+                                            .h(px(30.0))
                                             .rounded(px(7.0))
                                             .bg(rgb(ACCENT_AMBER))
+                                            .hover(|s| s.opacity(0.9))
+                                            .flex()
+                                            .items_center()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(ACCENT_INK))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                let _ = std::process::Command::new("cmd")
-                                                    .args([
-                                                        "/C",
-                                                        "start",
-                                                        "ms-settings:defaultapps?registeredAppUser=Saker",
-                                                    ])
-                                                    .spawn();
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                open_external_url(&dl_url);
                                                 cx.stop_propagation();
                                             })
-                                            .child("设为默认"),
-                                    ),
+                                            .child(lang.tr("前往下载", "Download Update")),
+                                    )
+                                },
+                            )
+                            .child({
+                                let is_checking = upd == UpdateUiState::Checking;
+                                let has_avail = matches!(upd, UpdateUiState::Available { .. });
+                                div()
+                                    .id("check-updates-btn")
+                                    .cursor_pointer()
+                                    .px(px(13.0))
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(if has_avail || is_checking {
+                                        rgba(0xFFFF_FF14)
+                                    } else {
+                                        rgba(0xFFB5_47E6)
+                                    })
+                                    .hover(|s| s.opacity(0.92))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if has_avail || is_checking {
+                                        rgb(TEXT_SECONDARY)
+                                    } else {
+                                        rgb(ACCENT_INK)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.trigger_update_check(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if is_checking {
+                                        lang.tr("检查中…", "Checking…")
+                                    } else {
+                                        lang.tr("检查更新 (Check for Updates)", "Check for Updates")
+                                    })
+                            }),
+                    ),
+            )
+            // Version & Architecture Metadata Table
+            .child(
+                div()
+                    .rounded(px(10.0))
+                    .bg(rgb(SURFACE_SLATE))
+                    .border_1()
+                    .border_color(rgba(0xFFFF_FF0F))
+                    .flex()
+                    .flex_col()
+                    .child(info_row(
+                        lang.tr("应用版本", "Version"),
+                        "0.2.0 (Windows x86_64 · Fat-LTO Release)",
+                    ))
+                    .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
+                    .child(info_row(
+                        lang.tr("图形引擎", "UI Engine"),
+                        "Zed GPUI 0.2.2 (Direct3D 11 / DirectComposition)",
+                    ))
+                    .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
+                    .child(info_row(
+                        lang.tr("媒体内核", "Media Core"),
+                        "libmpv (vo=gpu-next · d3d11va Zero-Copy)",
+                    ))
+                    .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
+                    .child(info_row(
+                        lang.tr("音频输出", "Audio Output"),
+                        "Windows WASAPI (Shared & Bit-Perfect Exclusive)",
+                    ))
+                    .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
+                    .child(info_row(
+                        lang.tr("开源许可", "License & Build"),
+                        "GPL-3.0 · Rust 2024 Edition",
+                    )),
+            )
+            // Footer Actions: Copy Diagnostic Version Info | GitHub & Releases
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("copy-about-info-btn")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .h(px(30.0))
+                            .rounded(px(7.0))
+                            .bg(rgba(0xFFFF_FF12))
+                            .hover(|s| s.bg(rgba(0xFFFF_FF20)))
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let summary = format!(
+                                        "Saker v{APP_VERSION} (x86_64-pc-windows, Rust 2024, GPUI 0.2.2, libmpv vo=gpu-next d3d11va, WASAPI)"
+                                    );
+                                    cx.write_to_clipboard(ClipboardItem::new_string(summary));
+                                    let msg = this.config.language.tr(
+                                        "已复制版本信息到剪贴板",
+                                        "Copied version info to clipboard",
+                                    );
+                                    this.show_osd(icons::CHECK, msg, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang.tr("复制版本信息", "Copy Version Info")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("open-github-btn")
+                                    .cursor_pointer()
+                                    .px(px(12.0))
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xFFFF_FF10))
+                                    .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        open_external_url(REPO_HOME_URL);
+                                        cx.stop_propagation();
+                                    })
+                                    .child("GitHub"),
+                            )
+                            .child(
+                                div()
+                                    .id("open-releases-btn")
+                                    .cursor_pointer()
+                                    .px(px(12.0))
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xFFFF_FF14))
+                                    .hover(|s| s.bg(rgba(0xFFFF_FF22)))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        open_external_url(RELEASES_PAGE_URL);
+                                        cx.stop_propagation();
+                                    })
+                                    .child(lang.tr("发行说明", "Release Notes")),
                             ),
                     ),
             )
@@ -4473,14 +5256,15 @@ impl PlayerView {
     // Right-Click Context Menu (Quick access to `Stats for Nerds`, Open, PiP)
     // =========================================================================
     fn render_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
         let vp = window.viewport_size();
         let win_w = f32::from(vp.width);
         let win_h = f32::from(vp.height);
-        let menu_w = 228.0_f32;
+        let menu_w = 236.0_f32;
         let menu_h = if self.snapshot.is_audio_only {
-            162.0_f32
+            230.0_f32
         } else {
-            196.0_f32
+            264.0_f32
         };
         let x = self
             .context_menu_pos
@@ -4571,9 +5355,9 @@ impl PlayerView {
                     "ctx-play-pause",
                     if is_paused { icons::PLAY } else { icons::PAUSE },
                     if is_paused {
-                        "继续播放"
+                        lang.tr("继续播放", "Resume")
                     } else {
-                        "暂停播放"
+                        lang.tr("暂停播放", "Pause")
                     },
                     "Space",
                     false,
@@ -4591,11 +5375,18 @@ impl PlayerView {
                 ),
             )
             .child(
-                item("ctx-open-file", icons::UPLOAD, "打开文件…", "O", false).on_mouse_down(
+                item(
+                    "ctx-open-file",
+                    icons::UPLOAD,
+                    lang.tr("打开文件…", "Open File…"),
+                    "O",
+                    false,
+                )
+                .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(move |this, _, _, cx| {
                         this.active_popover = ActivePopover::None;
-                        Self::open_file_dialog(cx);
+                        Self::open_file_dialog(lang, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -4605,7 +5396,7 @@ impl PlayerView {
                 item(
                     "ctx-open-url",
                     icons::PLUS,
-                    "打开网络链接…",
+                    lang.tr("打开网络链接…", "Open URL…"),
                     "Ctrl+U",
                     false,
                 )
@@ -4619,7 +5410,14 @@ impl PlayerView {
             )
             .when(!is_audio, |m| {
                 m.child(
-                    item("ctx-pip", icons::PIP_ENTER, "画中画模式", "P", pip_on).on_mouse_down(
+                    item(
+                        "ctx-pip",
+                        icons::PIP_ENTER,
+                        lang.tr("画中画模式", "Picture in Picture"),
+                        "P",
+                        pip_on,
+                    )
+                    .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             this.active_popover = ActivePopover::None;
@@ -4634,7 +5432,7 @@ impl PlayerView {
                 item(
                     "ctx-stats-nerds",
                     icons::ACTIVITY,
-                    "统计信息 (Stats for Nerds)",
+                    lang.tr("统计信息 (Stats for Nerds)", "Stats for Nerds"),
                     "I",
                     stats_on,
                 )
@@ -4643,6 +5441,38 @@ impl PlayerView {
                     cx.listener(|this, _, _, cx| {
                         this.active_popover = ActivePopover::None;
                         this.toggle_stats_for_nerds(cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(
+                item(
+                    "ctx-settings",
+                    icons::SETTINGS,
+                    lang.tr("偏好设置…", "Preferences…"),
+                    "Ctrl+,",
+                    false,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.open_settings_tab(SettingsTab::General, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(
+                item(
+                    "ctx-about",
+                    icons::SPARKLES,
+                    lang.tr("关于与检查更新…", "About & Check for Updates…"),
+                    "",
+                    false,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.open_settings_tab(SettingsTab::About, cx);
                         cx.stop_propagation();
                     }),
                 ),
@@ -5191,9 +6021,10 @@ impl Render for PlayerView {
                     if this.snapshot.is_audio_only {
                         cx.notify();
                     } else {
+                        let lbl = this.config.language.tr("音量", "Volume");
                         this.show_osd_bar(
                             volume_icon_for(false, v),
-                            format!("音量 {v:.0}%"),
+                            format!("{lbl} {v:.0}%"),
                             (v / 100.0) as f32,
                             cx,
                         );

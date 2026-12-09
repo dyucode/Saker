@@ -3,7 +3,7 @@ use crate::mpv_ffi::{
     MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING,
     MpvEventEndFile, MpvEventProperty, MpvLib,
 };
-use crate::storage::{AUDIO_EXTS, SakerConfig, is_audio_path};
+use crate::storage::{AUDIO_EXTS, SakerConfig, UiLang, is_audio_path};
 use crate::video_host::{MmcssGuard, ProcessMetricsSampler, WakeSignal, set_display_keep_awake};
 use async_channel::Sender;
 use parking_lot::Mutex;
@@ -251,7 +251,7 @@ impl PlaybackSnapshot {
 
     /// Formats a clean audio spec line matching Saker Music Mode (e.g., `FLAC · 24-bit / 96 kHz · WASAPI`).
     #[must_use]
-    pub fn audio_spec_line(&self) -> String {
+    pub fn audio_spec_line(&self, lang: UiLang) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(3);
         let codec = if self.audio_codec.is_empty() {
             Path::new(&self.file_path)
@@ -289,7 +289,7 @@ impl PlaybackSnapshot {
         }
 
         parts.push(if self.audio_exclusive {
-            "WASAPI 独占".into()
+            lang.tr("WASAPI 独占", "WASAPI Exclusive").into()
         } else {
             "WASAPI".into()
         });
@@ -1208,25 +1208,27 @@ impl MpvEngine {
         }
     }
 
-    pub fn cycle_audio(&self) -> String {
+    pub fn cycle_audio(&self, lang: UiLang) -> String {
         // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.command_cstr(self.handle.0, &[c"cycle", c"audio"]) };
         // SAFETY: Valid `mpv_handle`.
-        unsafe { self.lib.get_prop_string_cstr(self.handle.0, c"aid") }
-            .map_or_else(|| "已切换音轨".into(), |id| format!("音轨 #{id}"))
+        unsafe { self.lib.get_prop_string_cstr(self.handle.0, c"aid") }.map_or_else(
+            || lang.tr("已切换音轨", "Switched Audio Track").into(),
+            |id| format!("{} #{id}", lang.tr("音轨", "Audio")),
+        )
     }
 
-    pub fn cycle_subtitle(&self) -> String {
+    pub fn cycle_subtitle(&self, lang: UiLang) -> String {
         // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.command_cstr(self.handle.0, &[c"cycle", c"sub"]) };
         // SAFETY: Valid `mpv_handle`.
         unsafe { self.lib.get_prop_string_cstr(self.handle.0, c"sid") }.map_or_else(
-            || "已切换字幕".into(),
+            || lang.tr("已切换字幕", "Switched Subtitles").into(),
             |id| {
                 if id == "no" {
-                    "字幕：关闭".into()
+                    lang.tr("字幕：关闭", "Subtitles: Off").into()
                 } else {
-                    format!("字幕 #{id}")
+                    format!("{} #{id}", lang.tr("字幕", "Subtitles"))
                 }
             },
         )
@@ -1242,7 +1244,7 @@ impl MpvEngine {
         unsafe { self.lib.command_cstr(self.handle.0, &[cmd]) };
     }
 
-    pub fn screenshot(&self) -> String {
+    pub fn screenshot(&self, lang: UiLang) -> String {
         let dir = std::env::var("USERPROFILE")
             .map_or_else(|_| ".".into(), |u| format!("{u}\\Pictures\\Saker"));
         let _ = std::fs::create_dir_all(&dir);
@@ -1253,7 +1255,7 @@ impl MpvEngine {
             self.lib
                 .command_cstr(self.handle.0, &[c"screenshot", c"subtitles"]);
         }
-        format!("已保存截图至 {dir}")
+        format!("{} {dir}", lang.tr("已保存截图至", "Saved screenshot to"))
     }
 }
 

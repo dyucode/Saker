@@ -19,9 +19,30 @@ pub fn is_audio_path(path: &str) -> bool {
         .is_some_and(|ext| AUDIO_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiLang {
+    #[default]
+    ZhCn,
+    En,
+}
+
+impl UiLang {
+    /// Zero-allocation compile-time / 1-cycle static string selector.
+    #[inline]
+    #[must_use]
+    pub const fn tr(self, zh: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Self::ZhCn => zh,
+            Self::En => en,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SakerConfig {
+    pub language: UiLang,
     pub hq_mode: bool,
     pub audio_exclusive: bool,
     pub display_resample: bool,
@@ -32,6 +53,7 @@ pub struct SakerConfig {
 impl Default for SakerConfig {
     fn default() -> Self {
         Self {
+            language: UiLang::ZhCn,
             hq_mode: false,
             audio_exclusive: false,
             display_resample: true,
