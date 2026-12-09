@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
-    Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject},
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
@@ -25,16 +25,18 @@ use windows_sys::Win32::{
         Threading::{GetCurrentProcess, GetProcessTimes},
     },
     UI::{
+        Input::KeyboardAndMouse::ReleaseCapture,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-            GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
-            HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE, PostMessageW,
-            PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE,
-            SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            ShowWindowAsync, SystemParametersInfoW, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE,
-            WM_DESTROY, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_MOVE, WM_SHOWWINDOW, WM_SIZE,
+            GetClientRect, GetPropW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCAPTION,
+            HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE,
+            PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MOVE, SM_CXSCREEN,
+            SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetPropW,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, SystemParametersInfoW,
+            WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_DESTROY, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE,
+            WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
             WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
             WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
         },
@@ -357,6 +359,147 @@ pub fn bring_hwnd_to_front(gpui_hwnd_raw: isize) {
     {
         let _ = gpui_hwnd_raw;
     }
+}
+
+/// Starts a native Win32 window move loop (`SC_DRAGMOVE`) for press-and-drag on the video canvas.
+/// The command is POSTED (not sent) so the modal move loop starts only after GPUI's input handler has
+/// released its `AppCell` borrow — zero re-entrancy.
+pub fn begin_native_window_move(gpui_hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        const SC_DRAGMOVE: usize = 0xF012;
+        let hwnd = gpui_hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: `hwnd` is our own top-level window; `ReleaseCapture` drops GPUI's `SetCapture` so
+        // `DefWindowProcW(WM_SYSCOMMAND, SC_DRAGMOVE)` can take over the pointer for the move loop.
+        unsafe {
+            ReleaseCapture();
+            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, SC_DRAGMOVE, 0);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = gpui_hwnd_raw;
+    }
+}
+
+#[cfg(target_os = "windows")]
+const CAPTION_DRAG_SUBCLASS_ID: usize = 0x5341_4B43; // "SAKC"
+
+/// Installs a lightweight Win32 subclass on the main GPUI window that routes title-bar presses
+/// (`WM_NCLBUTTONDOWN` + `HTCAPTION`) straight to `DefWindowProcW`.
+///
+/// Why: GPUI 0.2.2 dispatches non-client presses to its element tree first, and the root
+/// `track_focus` handler calls `prevent_default()`, which makes GPUI swallow the message —
+/// so `WindowControlArea::Drag` regions never start the native move loop. Bypassing GPUI for
+/// caption presses restores native dragging (incl. Aero Snap & drag-to-restore when maximized).
+/// Must be called on the UI thread that owns the window.
+pub fn install_native_caption_drag(gpui_hwnd_raw: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = gpui_hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return false;
+        }
+        // SAFETY: `hwnd` is our own top-level window owned by the calling UI thread; the subclass
+        // proc carries no reference data and removes itself on `WM_NCDESTROY`.
+        unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(caption_drag_subclass_proc),
+                CAPTION_DRAG_SUBCLASS_ID,
+                0,
+            ) != 0
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = gpui_hwnd_raw;
+        false
+    }
+}
+
+/// Increments a tiny diagnostic counter stored as a window property (readable cross-process via
+/// `GetPropW`), used by automated tests to prove native move commands reached `DefWindowProcW`.
+#[cfg(target_os = "windows")]
+unsafe fn bump_window_prop_counter(hwnd: HWND, name: &[u16]) {
+    // SAFETY: Caller passes our own valid HWND and a NUL-terminated UTF-16 property name.
+    unsafe {
+        let cur = GetPropW(hwnd, name.as_ptr()) as usize;
+        let _ = SetPropW(hwnd, name.as_ptr(), cur.wrapping_add(1) as HANDLE);
+    }
+}
+
+#[cfg(target_os = "windows")]
+const PROP_NC_DRAG: &[u16] = &[
+    b'S' as u16,
+    b'a' as u16,
+    b'k' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'N' as u16,
+    b'c' as u16,
+    b'D' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'g' as u16,
+    0,
+];
+#[cfg(target_os = "windows")]
+const PROP_SC_MOVE: &[u16] = &[
+    b'S' as u16,
+    b'a' as u16,
+    b'k' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'S' as u16,
+    b'c' as u16,
+    b'M' as u16,
+    b'o' as u16,
+    b'v' as u16,
+    b'e' as u16,
+    0,
+];
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn caption_drag_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid_subclass: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_NCLBUTTONDOWN if wparam == HTCAPTION as usize => {
+            // SAFETY: Own window; native caption press handled entirely by the default window proc.
+            unsafe {
+                bump_window_prop_counter(hwnd, PROP_NC_DRAG);
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+        }
+        WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_MOVE as usize => {
+            // SAFETY: Own window; diagnostic counter only, message continues down the chain.
+            unsafe { bump_window_prop_counter(hwnd, PROP_SC_MOVE) };
+        }
+        WM_NCDESTROY => {
+            // SAFETY: Unhook & drop diagnostic properties before the window is destroyed.
+            unsafe {
+                let _ = RemovePropW(hwnd, PROP_NC_DRAG.as_ptr());
+                let _ = RemovePropW(hwnd, PROP_SC_MOVE.as_ptr());
+                let _ = RemoveWindowSubclass(
+                    hwnd,
+                    Some(caption_drag_subclass_proc),
+                    CAPTION_DRAG_SUBCLASS_ID,
+                );
+            }
+        }
+        _ => {}
+    }
+    // SAFETY: Standard Win32 subclass chain invocation.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 /// Returns `true` if the Win32 window currently has `WS_MAXIMIZE` (`IsZoomed`).

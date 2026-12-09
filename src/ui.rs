@@ -10,8 +10,9 @@ use crate::updater::{
     check_github_updates_blocking, open_external_url,
 };
 use crate::video_host::{
-    NativeVideoHost, WakeSignal, bring_hwnd_to_front, format_local_stats_date, hide_hwnd_and_quit,
-    is_hwnd_maximized, resize_hwnd_centered, toggle_maximize_hwnd,
+    NativeVideoHost, WakeSignal, begin_native_window_move, bring_hwnd_to_front,
+    format_local_stats_date, hide_hwnd_and_quit, install_native_caption_drag, is_hwnd_maximized,
+    resize_hwnd_centered, toggle_maximize_hwnd,
 };
 use async_channel::{Receiver, Sender};
 use gpui::prelude::FluentBuilder;
@@ -288,7 +289,8 @@ pub struct PlayerView {
     music_ended_idle: bool,
     last_activity: Instant,
     osd: Option<OsdMessage>,
-    last_click: Option<Instant>,
+    /// Pending left-press on the video canvas (logical px) awaiting click-vs-window-drag decision.
+    canvas_press: Option<(f32, f32)>,
 
     // Smooth seekbar & volume dragging state (zero snap-back, coalesced decoder scrub)
     is_dragging_seek: bool,
@@ -324,6 +326,10 @@ impl PlayerView {
         let history = load_history();
         let (wake_tx, wake_rx) = async_channel::bounded::<WakeSignal>(16);
         let gpui_hwnd = extract_win32_hwnd(window).ok();
+        if let Some(hwnd) = gpui_hwnd {
+            // Route title-bar / drag-strip presses straight to native Win32 window moving.
+            let _ = install_native_caption_drag(hwnd);
+        }
 
         let handles = SharedEngineHandles {
             video_host: Arc::new(Mutex::new(None)),
@@ -408,7 +414,7 @@ impl PlayerView {
             music_ended_idle: false,
             last_activity: Instant::now(),
             osd: None,
-            last_click: None,
+            canvas_press: None,
             is_dragging_seek: false,
             seek_hover_ratio: None,
             seek_drag_ratio: None,
@@ -2123,7 +2129,8 @@ impl PlayerView {
                             .h(px(31.0))
                             .mt(px(5.0))
                             .ml(px(5.0))
-                            .window_control_area(WindowControlArea::Drag),
+                            .window_control_area(WindowControlArea::Drag)
+                            .block_mouse_except_scroll(),
                     )
                     .child(self.render_caption_buttons(window, cx)),
             )
@@ -2621,6 +2628,7 @@ impl PlayerView {
                             .items_center()
                             .gap(px(8.0))
                             .window_control_area(WindowControlArea::Drag)
+                            .block_mouse_except_scroll()
                             .child(
                                 div()
                                     .max_w(px(420.0))
@@ -3312,7 +3320,8 @@ impl PlayerView {
                             .flex_1()
                             .h(px(31.0))
                             .mt(px(5.0))
-                            .window_control_area(WindowControlArea::Drag),
+                            .window_control_area(WindowControlArea::Drag)
+                            .block_mouse_except_scroll(),
                     )
                     .child(self.render_caption_buttons(window, cx)),
             )
@@ -6184,6 +6193,24 @@ impl Render for PlayerView {
         let osd = self.osd.clone();
 
         let move_listener = cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+            // Video canvas press-and-drag => native Win32 window move (works windowed, maximized & PiP)
+            if let Some((px0, py0)) = this.canvas_press {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let dx = f32::from(ev.position.x) - px0;
+                    let dy = f32::from(ev.position.y) - py0;
+                    if dx * dx + dy * dy >= 16.0 {
+                        this.canvas_press = None;
+                        if !window.is_fullscreen()
+                            && let Some(hwnd) = this.gpui_hwnd
+                        {
+                            begin_native_window_move(hwnd);
+                        }
+                        return;
+                    }
+                } else {
+                    this.canvas_press = None;
+                }
+            }
             // Guard against sticky drag if left button was released while cursor was outside the window!
             if ev.pressed_button != Some(MouseButton::Left) {
                 if this.is_dragging_seek {
@@ -6241,6 +6268,14 @@ impl Render for PlayerView {
             }
         });
         let up_listener = cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            if this.canvas_press.take().is_some() {
+                // Released in place on the video canvas => plain click
+                if this.is_pip {
+                    this.wake_chrome(cx);
+                } else {
+                    this.toggle_play_or_replay(cx);
+                }
+            }
             if this.is_dragging_seek {
                 this.finish_seek_drag(cx);
             }
@@ -6338,7 +6373,8 @@ impl Render for PlayerView {
                                 .left(px(44.0))
                                 .right(px(172.0))
                                 .h(px(31.0))
-                                .window_control_area(WindowControlArea::Drag),
+                                .window_control_area(WindowControlArea::Drag)
+                                .block_mouse_except_scroll(),
                         )
                     },
                 )
@@ -6347,13 +6383,9 @@ impl Render for PlayerView {
                         .id("video-hit-surface")
                         .absolute()
                         .when(self.is_pip, |s| {
-                            // Full-canvas PiP drag surface (leaving 5px outer resize border):
-                            // foreground buttons & OSC capsule carry `.occlude()` so they stay clickable!
-                            s.top(px(5.0))
-                                .bottom(px(5.0))
-                                .left(px(5.0))
-                                .right(px(5.0))
-                                .window_control_area(WindowControlArea::Drag)
+                            // Full-canvas PiP surface (leaving 5px outer resize border). Press-and-drag
+                            // moves the window natively via `SC_DRAGMOVE`; foreground controls occlude it.
+                            s.top(px(5.0)).bottom(px(5.0)).left(px(5.0)).right(px(5.0))
                         })
                         .when(!self.is_pip, |s| {
                             s.top(px(36.0)).bottom_0().left_0().right_0()
@@ -6361,46 +6393,38 @@ impl Render for PlayerView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
                                 if this.active_popover != ActivePopover::None {
                                     this.active_popover = ActivePopover::None;
                                     this.sync_subtitle_margin();
-                                    cx.stop_propagation();
                                     cx.notify();
                                     return;
                                 }
                                 if this.drawer_open {
                                     this.drawer_open = false;
                                     this.sync_subtitle_margin();
-                                    cx.stop_propagation();
                                     cx.notify();
                                     return;
                                 }
-                                if this.is_pip {
-                                    this.wake_chrome(cx);
-                                    if ev.click_count >= 2 {
-                                        this.last_click = None;
+                                if ev.click_count >= 2 {
+                                    this.canvas_press = None;
+                                    if this.is_pip {
                                         this.toggle_pip(window, cx);
-                                        cx.stop_propagation();
-                                    }
-                                    // Single press in PiP purposefully propagates to Win32
-                                    // `DefWindowProcW(WM_NCLBUTTONDOWN, HTCAPTION)` for native window move!
-                                    return;
-                                }
-                                let now = Instant::now();
-                                if let Some(prev) = this.last_click
-                                    && now.duration_since(prev) < Duration::from_millis(280)
-                                {
-                                    this.last_click = None;
-                                    // Undo the first click's pause toggle so fullscreen entry never pauses playback!
-                                    this.toggle_play_or_replay(cx);
-                                    window.toggle_fullscreen();
-                                    if let Some(h) = this.video_host() {
-                                        h.sync_now();
+                                    } else {
+                                        // Undo the first click's pause toggle so fullscreen entry never pauses playback!
+                                        this.toggle_play_or_replay(cx);
+                                        window.toggle_fullscreen();
+                                        if let Some(h) = this.video_host() {
+                                            h.sync_now();
+                                        }
                                     }
                                     return;
                                 }
-                                this.last_click = Some(now);
-                                this.toggle_play_or_replay(cx);
+                                // Defer click-vs-drag decision: moving >= 4px starts a native window
+                                // move; releasing in place toggles playback (handled in capture listeners).
+                                this.canvas_press =
+                                    Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+                                this.wake_chrome(cx);
                             }),
                         )
                         .on_mouse_down(

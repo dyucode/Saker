@@ -1,4 +1,4 @@
-name: Release VeloMPV (Windows x64)
+name: Release Saker (Windows x64)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.1.0)'
+        description: 'Release version (e.g. 1.0.0)'
         required: true
-        default: '0.1.0'
+        default: '1.0.0'
 
 permissions:
   contents: write
@@ -37,12 +37,21 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Quality gate (fmt + clippy -D warnings + tests)
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
       - name: Fetch latest win-x64 libmpv-2.dll
         shell: pwsh
         run: .\scripts\fetch-libmpv.ps1
 
-      - name: Build VeloMPV Installer
+      - name: Build Saker Installer
         shell: pwsh
         run: .\scripts\build-installer.ps1 -Version "${{ steps.ver.outputs.version }}"
 
@@ -50,7 +59,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          name: VeloMPV ${{ steps.ver.outputs.tag }}
+          name: Saker ${{ steps.ver.outputs.tag }}
           generate_release_notes: true
           files: |
-            dist/VeloMPV-Setup-${{ steps.ver.outputs.version }}-x64.exe
+            dist/Saker-Setup-${{ steps.ver.outputs.version }}-x64.exe
