@@ -87,12 +87,19 @@ fn extract_id3v2_apic(file: &mut File) -> Option<(ImageFormat, Vec<u8>)> {
         } else {
             u32::from_be_bytes([tag[pos + 4], tag[pos + 5], tag[pos + 6], tag[pos + 7]]) as usize
         };
+        let flags_2 = tag[pos + 9];
         pos += 10;
         if frame_size == 0 || pos + frame_size > tag.len() {
             break;
         }
         if frame_id == b"APIC" {
-            let payload = &tag[pos..pos + frame_size];
+            // Handle optional ID3v2.4 4-byte Data Length Indicator prefix
+            let slice_start = if major == 4 && (flags_2 & 0x01) != 0 && frame_size > 4 {
+                pos + 4
+            } else {
+                pos
+            };
+            let payload = &tag[slice_start..pos + frame_size];
             if let Some(res) = parse_apic_payload(payload) {
                 return Some(res);
             }

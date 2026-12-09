@@ -41,7 +41,7 @@ fn main() {
             // immersive Music (900x520), or full Cinema Video (1180x680) with zero resize flash!
             let (win_w, win_h) = match initial_file.as_deref() {
                 None => (700.0, 490.0),
-                Some(p) if storage::is_audio_path(p) => (900.0, 520.0),
+                Some(p) if storage::is_audio_path(p) => (900.0, 560.0),
                 Some(_) => (1180.0, 680.0),
             };
             let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
@@ -51,6 +51,7 @@ fn main() {
             let _ = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(460.0), px(270.0))),
                     window_background: WindowBackgroundAppearance::Transparent,
                     titlebar: Some(TitlebarOptions {
                         title: Some("Saker".into()),

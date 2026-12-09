@@ -29,12 +29,14 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
             GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
-            HWND_TOPMOST, IsIconic, IsWindowVisible, MA_NOACTIVATE, PostMessageW, PostQuitMessage,
-            RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            ShowWindow, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_DESTROY, WM_EXITSIZEMOVE,
-            WM_MOUSEACTIVATE, WM_MOVE, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW,
-            WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
+            HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE, PostMessageW,
+            PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE,
+            SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            SystemParametersInfoW, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_DESTROY,
+            WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_MOVE, WM_SHOWWINDOW, WM_SIZE,
+            WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+            WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -218,50 +220,64 @@ impl NativeVideoHost {
         }
     }
 
-    /// Toggles compact Picture-in-Picture (`480x270` bottom-right, always-on-top) with 1-click return.
-    pub fn set_pip_mode(&self, enable: bool) {
-        #[cfg(target_os = "windows")]
-        {
-            let hwnd = self.state.gpui_hwnd;
-            // SAFETY: `hwnd` is the valid main GPUI window; standard Win32 `SetWindowPos` positioning.
-            unsafe {
-                if enable {
-                    let mut rc = RECT {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    if GetWindowRect(hwnd, &raw mut rc) != 0 {
-                        *self.state.saved_normal_rect.lock() = Some(rc);
-                    }
-                    let screen_w = GetSystemMetrics(SM_CXSCREEN).max(800);
-                    let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
-                    let pip_w = 480;
-                    let pip_h = 270;
-                    let x = (screen_w - pip_w - 28).max(20);
-                    let y = (screen_h - pip_h - 68).max(20);
-                    SetWindowPos(hwnd, HWND_TOPMOST, x, y, pip_w, pip_h, SWP_SHOWWINDOW);
-                } else {
-                    let saved = self.state.saved_normal_rect.lock().take();
-                    if let Some(rc) = saved {
-                        SetWindowPos(
-                            hwnd,
-                            HWND_NOTOPMOST,
-                            rc.left,
-                            rc.top,
-                            (rc.right - rc.left).max(800),
-                            (rc.bottom - rc.top).max(480),
-                            SWP_SHOWWINDOW,
-                        );
-                    } else {
-                        SetWindowPos(hwnd, HWND_NOTOPMOST, 160, 100, 1180, 680, SWP_SHOWWINDOW);
-                    }
-                }
-            }
-            self.sync_now();
+    /// Returns a Send closure to apply Picture-in-Picture outside GPUI's `AppCell` borrow so
+    /// Win32 `WM_SIZE` synchronously triggers `window.bounds_changed(cx)` with zero re-entrancy!
+    pub fn deferred_pip_setter(&self) -> impl FnOnce(bool) + Send + 'static {
+        let state = self.state.clone();
+        move |enable| {
+            Self::apply_pip_on_state(&state, enable);
         }
     }
+
+    #[cfg(target_os = "windows")]
+    fn apply_pip_on_state(state: &SharedHostState, enable: bool) {
+        let hwnd = state.gpui_hwnd;
+        // SAFETY: `hwnd` is the valid main GPUI window; standard Win32 `SetWindowPos` positioning.
+        unsafe {
+            if enable {
+                if IsZoomed(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(hwnd, &raw mut rc) != 0 {
+                    *state.saved_normal_rect.lock() = Some(rc);
+                }
+                let scale = query_hwnd_scale_factor(hwnd);
+                let screen_w = GetSystemMetrics(SM_CXSCREEN).max(800);
+                let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
+                let pip_w = (480.0 * scale).round() as i32;
+                let pip_h = (270.0 * scale).round() as i32;
+                let x = (screen_w - pip_w - (24.0 * scale).round() as i32).max(20);
+                let y = (screen_h - pip_h - (64.0 * scale).round() as i32).max(20);
+                SetWindowPos(hwnd, HWND_TOPMOST, x, y, pip_w, pip_h, SWP_SHOWWINDOW);
+            } else {
+                let saved = state.saved_normal_rect.lock().take();
+                if let Some(rc) = saved {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        rc.left,
+                        rc.top,
+                        (rc.right - rc.left).max(700),
+                        (rc.bottom - rc.top).max(420),
+                        SWP_SHOWWINDOW,
+                    );
+                } else {
+                    SetWindowPos(hwnd, HWND_NOTOPMOST, 160, 100, 1180, 680, SWP_SHOWWINDOW);
+                }
+            }
+            let show = state.visible.load(Ordering::SeqCst);
+            sync_video_backdrop(state, show, true);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn apply_pip_on_state(_state: &SharedHostState, _enable: bool) {}
 
     pub fn sync_now(&self) {
         #[cfg(target_os = "windows")]
@@ -320,34 +336,116 @@ pub fn bring_hwnd_to_front(gpui_hwnd_raw: isize) {
     }
 }
 
-/// Smoothly centers and resizes the main Win32 window when switching between Welcome / Video / Music.
-pub fn resize_hwnd_centered(gpui_hwnd_raw: isize, width: i32, height: i32) {
+/// Returns `true` if the Win32 window currently has `WS_MAXIMIZE` (`IsZoomed`).
+#[must_use]
+pub fn is_hwnd_maximized(gpui_hwnd_raw: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = gpui_hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return false;
+        }
+        // SAFETY: `IsZoomed` is a read-only Win32 query on our main HWND.
+        unsafe { IsZoomed(hwnd) != 0 }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = gpui_hwnd_raw;
+        false
+    }
+}
+
+/// Reliably toggles Win32 Maximize / Restore (`SW_MAXIMIZE` <-> `SW_RESTORE`).
+/// Fixes GPUI 0.2.2's one-way `window.zoom_window()` on Windows!
+pub fn toggle_maximize_hwnd(gpui_hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
     {
         let hwnd = gpui_hwnd_raw as HWND;
         if hwnd.is_null() {
             return;
         }
-        // SAFETY: Standard Win32 `SetWindowPos` centering our own top-level HWND on the primary display.
+        // SAFETY: Standard Win32 `ShowWindow` toggle on our own top-level HWND.
         unsafe {
-            let screen_w = GetSystemMetrics(SM_CXSCREEN).max(width);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN).max(height);
-            let x = ((screen_w - width) / 2).max(20);
-            let y = ((screen_h - height) / 2).max(20);
+            if IsZoomed(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = gpui_hwnd_raw;
+    }
+}
+
+/// Queries the per-window DPI scale factor (`1.0` at 96 DPI, `1.5` at 144 DPI, `2.0` at 192 DPI).
+#[cfg(target_os = "windows")]
+fn query_hwnd_scale_factor(hwnd: HWND) -> f32 {
+    // SAFETY: Dynamically resolves `GetDpiForWindow` from `user32.dll` (Win10 1607+ / Win11).
+    unsafe {
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(user32.as_ptr());
+        if !hmod.is_null()
+            && let Some(proc_addr) = GetProcAddress(hmod, c"GetDpiForWindow".as_ptr().cast::<u8>())
+        {
+            let get_dpi: unsafe extern "system" fn(HWND) -> u32 = std::mem::transmute(proc_addr);
+            let dpi = get_dpi(hwnd);
+            if dpi >= 72 {
+                return dpi as f32 / 96.0;
+            }
+        }
+    }
+    1.0
+}
+
+/// Smoothly centers and resizes the main Win32 window using **DPI-scaled logical pixels**!
+/// Never resizes if the user has maximized the window (`IsZoomed`), preserving `WS_MAXIMIZE` integrity.
+pub fn resize_hwnd_centered(gpui_hwnd_raw: isize, logical_width: i32, logical_height: i32) {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = gpui_hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: Respects `IsZoomed`, scales by window DPI, and clamps to usable desktop work area.
+        unsafe {
+            if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+                return;
+            }
+            let scale = query_hwnd_scale_factor(hwnd);
+            let mut work = RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            };
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&raw mut work).cast::<std::ffi::c_void>(),
+                0,
+            );
+            let avail_w = (work.right - work.left - 32).max(480);
+            let avail_h = (work.bottom - work.top - 32).max(360);
+            let phys_w = ((logical_width as f32 * scale).round() as i32).min(avail_w);
+            let phys_h = ((logical_height as f32 * scale).round() as i32).min(avail_h);
+            let x = work.left + ((work.right - work.left - phys_w) / 2).max(12);
+            let y = work.top + ((work.bottom - work.top - phys_h) / 2).max(12);
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
                 x,
                 y,
-                width,
-                height,
+                phys_w,
+                phys_h,
                 SWP_SHOWWINDOW,
             );
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (gpui_hwnd_raw, width, height);
+        let _ = (gpui_hwnd_raw, logical_width, logical_height);
     }
 }
 
