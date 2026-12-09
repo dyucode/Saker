@@ -3,7 +3,7 @@ use crate::mpv_ffi::{
     MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING,
     MpvEventEndFile, MpvEventProperty, MpvLib,
 };
-use crate::storage::{AUDIO_EXTS, SakerConfig, UiLang, is_audio_path};
+use crate::storage::{AUDIO_EXTS, SakerConfig, UiLang, is_audio_path, normalize_media_metadata};
 use crate::video_host::{MmcssGuard, ProcessMetricsSampler, WakeSignal, set_display_keep_awake};
 use async_channel::Sender;
 use parking_lot::Mutex;
@@ -541,12 +541,15 @@ impl MpvEngine {
                                 )
                             };
                             {
+                                let clean_artist = normalize_media_metadata(&artist);
+                                let clean_album = normalize_media_metadata(&album);
+                                let clean_date = normalize_media_metadata(&date);
                                 let mut c = ev_cold.lock();
-                                c.artist = artist;
-                                c.album = if !album.is_empty() && !date.is_empty() {
-                                    format!("{album} · {date}")
+                                c.artist = clean_artist;
+                                c.album = if !clean_album.is_empty() && !clean_date.is_empty() {
+                                    format!("{clean_album} · {clean_date}")
                                 } else {
-                                    album
+                                    clean_album
                                 };
                             }
                             ev_hot.cold_gen.fetch_add(1, Ordering::Release);
@@ -644,7 +647,7 @@ impl MpvEngine {
                                 (OBS_TITLE, MPV_FORMAT_STRING) => {
                                     // SAFETY: `MPV_FORMAT_STRING` carries `*const *const c_char`.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
-                                        ev_cold.lock().title = v;
+                                        ev_cold.lock().title = normalize_media_metadata(&v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
                                 }

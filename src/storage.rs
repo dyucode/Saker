@@ -245,8 +245,174 @@ impl WatchHistoryEntry {
 
 #[must_use]
 pub fn data_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("SAKER_DATA_DIR")
+        && !override_dir.is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     PathBuf::from(base).join("Saker")
+}
+
+/// Maps a Unicode scalar back to its original single byte if it resulted from decoding raw bytes
+/// through Windows-1252 (`CP1252`) or `ISO-8859-1` (`Latin-1`).
+#[inline]
+fn char_to_cp1252_byte(ch: char) -> Option<u8> {
+    let u = ch as u32;
+    if u <= 0xFF {
+        Some(u as u8)
+    } else {
+        match ch {
+            '€' => Some(0x80),
+            '‚' => Some(0x82),
+            'ƒ' => Some(0x83),
+            '„' => Some(0x84),
+            '…' => Some(0x85),
+            '†' => Some(0x86),
+            '‡' => Some(0x87),
+            'ˆ' => Some(0x88),
+            '‰' => Some(0x89),
+            'Š' => Some(0x8A),
+            '‹' => Some(0x8B),
+            'Œ' => Some(0x8C),
+            'Ž' => Some(0x8E),
+            '‘' => Some(0x91),
+            '’' => Some(0x92),
+            '“' => Some(0x93),
+            '”' => Some(0x94),
+            '•' => Some(0x95),
+            '–' => Some(0x96),
+            '—' => Some(0x97),
+            '˜' => Some(0x98),
+            '™' => Some(0x99),
+            'š' => Some(0x9A),
+            '›' => Some(0x9B),
+            'œ' => Some(0x9C),
+            'ž' => Some(0x9E),
+            'Ÿ' => Some(0x9F),
+            _ => None,
+        }
+    }
+}
+
+/// Losslessly unwraps single- or multi-layer `UTF-8 -> Windows-1252/Latin-1 -> UTF-8` mojibake
+/// (such as `"ÃƒÆ’Ã†â€™..."` produced when BOM-less UTF-8 JSON is saved by ANSI/CP1252 tools).
+/// Leaves valid CJK (`"海扁王2.mp4"`), ASCII, and genuine Latin-1 (`"Frédéric Chopin"`) untouched.
+#[must_use]
+pub fn repair_utf8_mojibake(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
+    let mut current = input.to_string();
+    for _ in 0..12 {
+        if current.is_ascii() {
+            break;
+        }
+        let mut bytes = Vec::with_capacity(current.len());
+        let mut all_mapped = true;
+        let mut has_high = false;
+        for ch in current.chars() {
+            if let Some(b) = char_to_cp1252_byte(ch) {
+                if b >= 0x80 {
+                    has_high = true;
+                }
+                bytes.push(b);
+            } else {
+                all_mapped = false;
+                break;
+            }
+        }
+        if !all_mapped || !has_high {
+            break;
+        }
+        let Ok(decoded) = std::str::from_utf8(&bytes) else {
+            break;
+        };
+        if decoded == current {
+            break;
+        }
+        current = decoded.to_string();
+    }
+    current
+}
+
+/// Repairs both `UTF-8-as-CP1252` mojibake AND legacy `GBK (CP936)` Chinese MP3 ID3v1/ID3v2 tags
+/// that `libavformat` decoded as `ISO-8859-1` (`Latin-1`), while preserving genuine European text.
+#[must_use]
+pub fn normalize_media_metadata(raw: &str) -> String {
+    let repaired = repair_utf8_mojibake(raw);
+    if repaired.is_ascii() || repaired.chars().any(|c| (c as u32) > 0xFF) {
+        return repaired;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let bytes: Vec<u8> = repaired.chars().map(|c| c as u8).collect();
+        // Require at least one contiguous double-byte GB2312/GBK Hanzi pair (`>= 0xA1, >= 0xA1`)
+        // so single European accented vowels (`"Frédéric"`, `"Björk"`) are never misclassified as GBK.
+        if !bytes.windows(2).any(|w| w[0] >= 0xA1 && w[1] >= 0xA1) {
+            return repaired;
+        }
+        if let Some(gbk_decoded) = try_decode_gbk_strict(&bytes)
+            && gbk_decoded
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        {
+            return gbk_decoded;
+        }
+    }
+    repaired
+}
+
+#[cfg(target_os = "windows")]
+fn try_decode_gbk_strict(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    type MultiByteToWideCharFn =
+        unsafe extern "system" fn(u32, u32, *const u8, i32, *mut u16, i32) -> i32;
+    const CP_GBK: u32 = 936;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return None;
+    }
+    let kernel32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+    // SAFETY: Resolves `MultiByteToWideChar` from always-loaded `kernel32.dll` and performs strict
+    // (`MB_ERR_INVALID_CHARS`) two-pass UTF-16 length query + conversion into bounded `Vec<u16>`.
+    unsafe {
+        let hmod = GetModuleHandleW(kernel32.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let addr = GetProcAddress(hmod, c"MultiByteToWideChar".as_ptr().cast::<u8>())?;
+        let mb_to_wc = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            MultiByteToWideCharFn,
+        >(addr);
+        let needed = mb_to_wc(
+            CP_GBK,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0_u16; needed as usize];
+        let written = mb_to_wc(
+            CP_GBK,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            needed,
+        );
+        if written <= 0 {
+            return None;
+        }
+        String::from_utf16(&wide[..written as usize]).ok()
+    }
 }
 
 #[must_use]
@@ -272,12 +438,27 @@ pub fn save_config(cfg: &SakerConfig) {
 #[must_use]
 pub fn load_history() -> Vec<WatchHistoryEntry> {
     let path = data_dir().join("history.json");
-    std::fs::read_to_string(&path)
+    let mut entries = std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| {
             serde_json::from_str::<Vec<WatchHistoryEntry>>(raw.trim_start_matches('\u{feff}')).ok()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    let mut healed = false;
+    for entry in &mut entries {
+        let clean_path = repair_utf8_mojibake(&entry.path);
+        let clean_title = normalize_media_metadata(&entry.title);
+        if clean_path != entry.path || clean_title != entry.title {
+            entry.path = clean_path;
+            entry.title = clean_title;
+            healed = true;
+        }
+    }
+    if healed {
+        save_history(&entries);
+    }
+    entries
 }
 
 pub fn save_history(entries: &[WatchHistoryEntry]) {
@@ -297,9 +478,13 @@ pub fn record_watch_progress(
     position_secs: f64,
     duration_secs: f64,
 ) {
-    if path.trim().is_empty() {
+    let healed_path = repair_utf8_mojibake(path.trim());
+    if healed_path.is_empty() {
         return;
     }
+    let path = healed_path.as_str();
+    let healed_title = normalize_media_metadata(title);
+    let title = healed_title.as_str();
     let clean_pos = if duration_secs > 10.0 && position_secs > duration_secs - 10.0 {
         0.0
     } else if position_secs.is_finite() && position_secs >= 0.0 {
@@ -421,6 +606,75 @@ mod tests {
         for non_sc_id in [0x0404, 0x0C04, 0x1404, 0x7C04, 0x0409, 0x0411] {
             if is_simplified_chinese_langid(non_sc_id) {
                 return Err("Non-Simplified-Chinese Win32 LANGID must default to English");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_mojibake_and_legacy_gbk_self_healing() -> Result<(), &'static str> {
+        // 1. Multi-layer UTF-8 -> CP1252 -> UTF-8 mojibake (exact regression from PowerShell 5.1 ANSI read)
+        let clean = r"\\192.168.0.99\Movie\海扁王2.mp4";
+        let mut garbled = clean.to_string();
+        for _ in 0..4 {
+            // Simulate decoding UTF-8 bytes as Latin-1/CP1252 and re-encoding as UTF-8
+            let mut next = String::new();
+            for &b in garbled.as_bytes() {
+                let ch = match b {
+                    0x80 => '€',
+                    0x82 => '‚',
+                    0x83 => 'ƒ',
+                    0x84 => '„',
+                    0x85 => '…',
+                    0x86 => '†',
+                    0x87 => '‡',
+                    0x88 => 'ˆ',
+                    0x89 => '‰',
+                    0x8A => 'Š',
+                    0x8B => '‹',
+                    0x8C => 'Œ',
+                    0x8E => 'Ž',
+                    0x91 => '‘',
+                    0x92 => '’',
+                    0x93 => '“',
+                    0x94 => '”',
+                    0x95 => '•',
+                    0x96 => '–',
+                    0x97 => '—',
+                    0x98 => '˜',
+                    0x99 => '™',
+                    0x9A => 'š',
+                    0x9B => '›',
+                    0x9C => 'œ',
+                    0x9E => 'ž',
+                    0x9F => 'Ÿ',
+                    other => other as char,
+                };
+                next.push(ch);
+            }
+            garbled = next;
+        }
+        if repair_utf8_mojibake(&garbled) != clean {
+            return Err("Failed to unwrap 4-layer UTF-8/CP1252 mojibake");
+        }
+
+        // 2. Clean CJK and genuine European accented text must stay 100% untouched
+        if normalize_media_metadata("海扁王2.mp4") != "海扁王2.mp4" {
+            return Err("Clean CJK string was unexpectedly altered");
+        }
+        if normalize_media_metadata("Frédéric Chopin · Op. 9") != "Frédéric Chopin · Op. 9" {
+            return Err("European accented Latin-1 string was unexpectedly altered");
+        }
+
+        // 3. Legacy GBK-in-Latin1 MP3 ID3 tag (`"筷子兄弟"` = `[0xBF, 0xEA, 0xD7, 0xD3, 0xD0, 0xD6, 0xB5, 0xDC]`)
+        #[cfg(target_os = "windows")]
+        {
+            let gbk_latin1: String = [0xBF_u8, 0xEA, 0xD7, 0xD3, 0xD0, 0xD6, 0xB5, 0xDC]
+                .into_iter()
+                .map(char::from)
+                .collect();
+            if normalize_media_metadata(&gbk_latin1) != "筷子兄弟" {
+                return Err("Failed to decode legacy GBK-in-Latin1 MP3 ID3 tag");
             }
         }
         Ok(())
