@@ -504,8 +504,7 @@ impl MpvEngine {
                                 let val = format!("{pos:.2}");
                                 // SAFETY: `raw_handle` is valid; universal seek-on-load resume.
                                 unsafe {
-                                    ev_lib
-                                        .command(raw_handle, &["seek", &val, "absolute", "exact"]);
+                                    ev_lib.command(raw_handle, &["seek", &val, "absolute+exact"]);
                                 }
                             }
                             // Pull audio tags once on file load (zero per-frame cost)
@@ -1139,7 +1138,7 @@ impl MpvEngine {
         unsafe {
             if paused && at_eof {
                 self.lib
-                    .command_cstr(self.handle.0, &[c"seek", c"0", c"absolute", c"exact"]);
+                    .command_cstr(self.handle.0, &[c"seek", c"0", c"absolute+exact"]);
             }
             self.lib
                 .set_prop_flag_async(self.handle.0, c"pause", !paused);
@@ -1147,29 +1146,37 @@ impl MpvEngine {
     }
 
     pub fn seek_relative(&self, seconds: f64) {
-        let val = format!("{seconds:.2}");
-        // SAFETY: Valid `mpv_handle`.
-        unsafe {
-            self.lib
-                .command(self.handle.0, &["seek", &val, "relative", "keyframes"]);
-        }
+        self.dispatch_seek_cstr(seconds, c"relative+keyframes");
     }
 
     pub fn seek_fast(&self, seconds: f64) {
-        let val = format!("{:.3}", seconds.max(0.0));
-        // SAFETY: Valid `mpv_handle`.
-        unsafe {
-            self.lib
-                .command(self.handle.0, &["seek", &val, "absolute", "keyframes"]);
-        }
+        self.dispatch_seek_cstr(seconds.max(0.0), c"absolute+keyframes");
     }
 
     pub fn seek_exact(&self, seconds: f64) {
-        let val = format!("{:.3}", seconds.max(0.0));
-        // SAFETY: Valid `mpv_handle`.
+        self.dispatch_seek_cstr(seconds.max(0.0), c"absolute+exact");
+    }
+
+    /// Zero-heap-allocation async seek dispatch using a 32-byte stack buffer (`0 B` allocated per scrub tick).
+    fn dispatch_seek_cstr(&self, seconds: f64, flags: &std::ffi::CStr) {
+        use std::io::Write as _;
+        if !seconds.is_finite() {
+            return;
+        }
+        let mut buf = [0_u8; 32];
+        let mut cursor = std::io::Cursor::new(&mut buf[..31]);
+        if write!(cursor, "{seconds:.3}").is_err() {
+            return;
+        }
+        let written = cursor.position() as usize;
+        buf[written] = 0;
+        let Ok(target_cstr) = std::ffi::CStr::from_bytes_with_nul(&buf[..=written]) else {
+            return;
+        };
+        // SAFETY: Valid `mpv_handle`; `target_cstr` lives on stack across synchronous `mpv_command_async` enqueue.
         unsafe {
             self.lib
-                .command(self.handle.0, &["seek", &val, "absolute", "exact"]);
+                .command_cstr(self.handle.0, &[c"seek", target_cstr, flags]);
         }
     }
 

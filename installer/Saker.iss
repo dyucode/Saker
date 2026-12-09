@@ -1,6 +1,6 @@
 #define MyAppName "Saker"
 #ifndef MyAppVersion
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "1.0.0"
 #endif
 #define MyAppPublisher "dyucode"
 #define MyAppURL "https://github.com/dyucode/Saker"

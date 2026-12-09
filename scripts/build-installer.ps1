@@ -1,11 +1,11 @@
 param(
-    [string]$Version = "0.1.0"
+    [string]$Version = "1.0.0"
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $distDir = Join-Path $repoRoot "dist"
-$iss = Join-Path $repoRoot "installer\VeloMPV.iss"
+$iss = Join-Path $repoRoot "installer\Saker.iss"
 
 $libmpv = Join-Path $repoRoot "native\win-x64\libmpv-2.dll"
 if (-not (Test-Path $libmpv)) {
@@ -15,7 +15,7 @@ if (-not (Test-Path $libmpv)) {
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
-Write-Host "Building optimized VeloMPV release binary..." -ForegroundColor Cyan
+Write-Host "Building optimized Saker v$Version release binary..." -ForegroundColor Cyan
 Push-Location $repoRoot
 try {
     cargo build --release
@@ -44,10 +44,10 @@ if (-not $iscc) {
     $iscc = Join-Path $dir "ISCC.exe"
 }
 
-Write-Host "Compiling VeloMPV Windows Installer via $iscc..." -ForegroundColor Cyan
+Write-Host "Compiling Saker v$Version Windows Installer via $iscc..." -ForegroundColor Cyan
 & $iscc "/DMyAppVersion=$Version" $iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC compilation failed." }
 
-$outExe = Join-Path $distDir "VeloMPV-Setup-$Version-x64.exe"
+$outExe = Join-Path $distDir "Saker-Setup-$Version-x64.exe"
 $sizeMB = [math]::Round((Get-Item $outExe).Length / 1MB, 2)
 Write-Host "SUCCESS! Installer created: $outExe ($sizeMB MB)" -ForegroundColor Green

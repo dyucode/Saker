@@ -31,10 +31,10 @@ use windows_sys::Win32::{
             GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
             HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE, PostMessageW,
             PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE,
-            SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-            SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-            SystemParametersInfoW, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_DESTROY,
-            WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_MOVE, WM_SHOWWINDOW, WM_SIZE,
+            SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            ShowWindowAsync, SystemParametersInfoW, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE,
+            WM_DESTROY, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_MOVE, WM_SHOWWINDOW, WM_SIZE,
             WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
             WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
         },
@@ -256,7 +256,29 @@ impl NativeVideoHost {
                 let x = (screen_w - pip_w - (24.0 * scale).round() as i32).max(20);
                 let y = (screen_h - pip_h - (64.0 * scale).round() as i32).max(20);
                 SetWindowPos(hwnd, HWND_TOPMOST, x, y, pip_w, pip_h, SWP_SHOWWINDOW);
+                if !state.video_hwnd.is_null() {
+                    SetWindowPos(
+                        state.video_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             } else {
+                if !state.video_hwnd.is_null() {
+                    SetWindowPos(
+                        state.video_hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
                 let saved = state.saved_normal_rect.lock().take();
                 if let Some(rc) = saved {
                     SetWindowPos(

@@ -1,6 +1,6 @@
 [package]
 name = "saker"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 description = "Saker — Zero-wakeup, zero-copy 4K HDR native cinema player built with Rust, Zed GPUI, and libmpv (vo=gpu-next)"
 license = "GPL-3.0"

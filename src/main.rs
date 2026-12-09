@@ -19,13 +19,19 @@ use ui::PlayerView;
 fn main() {
     let initial_file = std::env::args().nth(1);
 
+    let isolated_instance = std::env::var_os("SAKER_NO_SINGLE_INSTANCE").is_some();
+
     // Single-instance reuse: if Saker is already running, hand off the file path and exit in <5ms
-    if single_instance::try_forward_to_running_instance(initial_file.as_deref()) {
+    if !isolated_instance
+        && single_instance::try_forward_to_running_instance(initial_file.as_deref())
+    {
         return;
     }
 
     let (ipc_tx, ipc_rx) = async_channel::bounded::<String>(8);
-    single_instance::spawn_listener(ipc_tx);
+    if !isolated_instance {
+        single_instance::spawn_listener(ipc_tx);
+    }
 
     Application::new()
         .with_assets(icons::SakerAssets)

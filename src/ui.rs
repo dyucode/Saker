@@ -290,10 +290,13 @@ pub struct PlayerView {
     osd: Option<OsdMessage>,
     last_click: Option<Instant>,
 
-    // Smooth seekbar & volume dragging state
+    // Smooth seekbar & volume dragging state (zero snap-back, coalesced decoder scrub)
     is_dragging_seek: bool,
     seek_hover_ratio: Option<f32>,
     seek_drag_ratio: Option<f32>,
+    last_scrub_dispatch: Instant,
+    last_scrub_secs: f64,
+    seek_settle_target: Option<(f64, Instant)>,
     is_dragging_volume: bool,
 
     // Draggable Stats for Nerds state + live graph history + right-click context menu anchor
@@ -409,6 +412,9 @@ impl PlayerView {
             is_dragging_seek: false,
             seek_hover_ratio: None,
             seek_drag_ratio: None,
+            last_scrub_dispatch: Instant::now(),
+            last_scrub_secs: -1.0,
+            seek_settle_target: None,
             is_dragging_volume: false,
             stats_pos: (14.0, 44.0),
             is_dragging_stats: false,
@@ -459,7 +465,9 @@ impl PlayerView {
                     if !view.snapshot.has_media {
                         if has_osd { Some(250) } else { None }
                     } else if view.snapshot.is_paused {
-                        if view.show_stats || has_osd {
+                        if view.seek_settle_target.is_some() {
+                            Some(120)
+                        } else if view.show_stats || has_osd {
                             Some(250)
                         } else {
                             None
@@ -524,6 +532,7 @@ impl PlayerView {
                                 host.set_visible(hot_has_media && !hot_audio);
                             }
                             let _ = eng.sync_snapshot(&mut view.snapshot);
+                            view.apply_seek_settle_guard();
                             if !hot_has_media {
                                 // Stream/codec load failure recovery: return cleanly to Welcome instead of black screen!
                                 view.switch_window_mode(WindowMode::Welcome, true, cx);
@@ -543,6 +552,7 @@ impl PlayerView {
                             changed = true;
                         } else if hot_paused != view.snapshot.is_paused {
                             let _ = eng.sync_snapshot(&mut view.snapshot);
+                            view.apply_seek_settle_guard();
                             if hot_paused {
                                 view.save_current_progress();
                             }
@@ -551,6 +561,7 @@ impl PlayerView {
                             let poll_stats = view.show_stats && tick_count.is_multiple_of(2);
                             if poll_stats {
                                 eng.refresh_detailed_stats(&mut view.snapshot);
+                                view.apply_seek_settle_guard();
                                 push_sample(
                                     &mut view.bitrate_history,
                                     view.snapshot.total_bitrate_kbps,
@@ -561,8 +572,14 @@ impl PlayerView {
                                     view.snapshot.cache_ahead_secs,
                                 );
                                 changed = true;
-                            } else if eng.sync_snapshot(&mut view.snapshot) {
-                                changed = true;
+                            } else {
+                                let prev_pos = view.snapshot.position;
+                                let snap_changed = eng.sync_snapshot(&mut view.snapshot);
+                                view.apply_seek_settle_guard();
+                                if snap_changed || (view.snapshot.position - prev_pos).abs() > 0.08
+                                {
+                                    changed = true;
+                                }
                             }
 
                             if !hot_audio
@@ -771,6 +788,10 @@ impl PlayerView {
         self.snapshot.has_media = false;
         self.snapshot.is_audio_only = false;
         self.music_ended_idle = false;
+        self.is_dragging_seek = false;
+        self.seek_drag_ratio = None;
+        self.seek_hover_ratio = None;
+        self.seek_settle_target = None;
         self.album_art = None;
         self.drawer_open = false;
         self.show_stats = false;
@@ -858,6 +879,10 @@ impl PlayerView {
             None
         };
         self.music_ended_idle = false;
+        self.is_dragging_seek = false;
+        self.seek_drag_ratio = None;
+        self.seek_hover_ratio = None;
+        self.seek_settle_target = None;
         self.bitrate_history.clear();
         self.read_history.clear();
         self.buffer_history.clear();
@@ -910,6 +935,9 @@ impl PlayerView {
         if let Some(eng) = self.engine() {
             eng.toggle_pause();
             self.snapshot.is_paused = !self.snapshot.is_paused;
+            if self.snapshot.is_paused {
+                self.save_current_progress();
+            }
             self.wake_chrome(cx);
             cx.notify();
         }
@@ -1154,11 +1182,17 @@ impl PlayerView {
         cx.notify();
     }
 
-    fn toggle_pip(&mut self, cx: &mut Context<Self>) {
+    fn toggle_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.snapshot.is_audio_only || !self.snapshot.has_media {
             return;
         }
         let next_pip = !self.is_pip;
+        let was_fullscreen = next_pip && window.is_fullscreen();
+        if was_fullscreen {
+            // Exit GPUI fullscreen first so `WindowsWindowState::is_fullscreen()` clears and
+            // `WS_THICKFRAME` / `WM_NCHITTEST` (`WindowControlArea::Drag`) are restored for PiP!
+            window.toggle_fullscreen();
+        }
         self.is_pip = next_pip;
         self.active_popover = ActivePopover::None;
         self.drawer_open = false;
@@ -1166,6 +1200,11 @@ impl PlayerView {
             let apply_pip = host.deferred_pip_setter();
             let win_handle = self.win_handle;
             cx.spawn(async move |this, cx| {
+                if was_fullscreen {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(32))
+                        .await;
+                }
                 apply_pip(next_pip);
                 let _ = update_view_safe(win_handle, &this, cx, |_, cx| {
                     cx.notify();
@@ -1384,14 +1423,116 @@ impl PlayerView {
             let dock_w = self.video_osc_width(win_w);
             let dock_left = (win_w - dock_w) * 0.5;
             let side = if self.is_pip {
-                12.0
+                1.0 + 12.0
             } else {
-                VIDEO_OSC_PAD_X + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP
+                1.0 + VIDEO_OSC_PAD_X + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP
             };
             let track_left = dock_left + side;
             let track_w = (dock_w - side * 2.0).max(1.0);
             ((mouse_x - track_left) / track_w).clamp(0.0, 1.0)
         }
+    }
+
+    /// Prevents post-drag seekbar backward snap while `libmpv` asynchronously finishes `hr-seek`
+    /// from the preceding GOP keyframe up to the exact target timestamp.
+    fn apply_seek_settle_guard(&mut self) {
+        let duration = self.snapshot.duration;
+        if self.is_dragging_seek
+            && let Some(rel) = self.seek_drag_ratio
+            && duration > 0.1
+        {
+            self.snapshot.position = (f64::from(rel) * duration).clamp(0.0, duration);
+            return;
+        }
+        self.snapshot.position = settle_seek_position(
+            self.snapshot.position,
+            duration,
+            self.snapshot.is_paused,
+            &mut self.seek_settle_target,
+            Instant::now(),
+        );
+    }
+
+    /// Starts seekbar scrubbing with instant 1:1 thumb placement and immediate preview seek.
+    fn begin_seek_drag(&mut self, rel: f32, cx: &mut Context<Self>) {
+        let clamped = rel.clamp(0.0, 1.0);
+        self.is_dragging_seek = true;
+        self.seek_drag_ratio = Some(clamped);
+        self.seek_hover_ratio = Some(clamped);
+        self.seek_settle_target = None;
+        let duration = self.snapshot.duration;
+        if duration > 0.1 {
+            let target = (f64::from(clamped) * duration).clamp(0.0, duration);
+            self.snapshot.position = target;
+            self.last_scrub_dispatch = Instant::now();
+            self.last_scrub_secs = target;
+            if let Some(eng) = self.engine() {
+                eng.hot
+                    .position_bits
+                    .store(target.to_bits(), Ordering::Relaxed);
+                if self.snapshot.is_audio_only {
+                    eng.seek_exact(target);
+                } else {
+                    eng.seek_fast(target);
+                }
+            }
+        }
+        self.wake_chrome(cx);
+        cx.notify();
+    }
+
+    /// Updates seekbar thumb at full 120Hz/240Hz display rate while coalescing intermediate
+    /// `libmpv` hardware-decoder scrub requests to ~35 Hz (`28ms`) so `d3d11va` never stalls.
+    fn update_seek_drag(&mut self, rel: f32, cx: &mut Context<Self>) {
+        let clamped = rel.clamp(0.0, 1.0);
+        self.seek_drag_ratio = Some(clamped);
+        self.seek_hover_ratio = Some(clamped);
+        let duration = self.snapshot.duration;
+        if duration > 0.1 {
+            let target = (f64::from(clamped) * duration).clamp(0.0, duration);
+            self.snapshot.position = target;
+            if self.last_scrub_dispatch.elapsed() >= Duration::from_millis(28)
+                && (target - self.last_scrub_secs).abs() >= 0.04
+            {
+                self.last_scrub_dispatch = Instant::now();
+                self.last_scrub_secs = target;
+                if let Some(eng) = self.engine() {
+                    eng.hot
+                        .position_bits
+                        .store(target.to_bits(), Ordering::Relaxed);
+                    if self.snapshot.is_audio_only {
+                        eng.seek_exact(target);
+                    } else {
+                        eng.seek_fast(target);
+                    }
+                }
+            }
+        }
+        self.last_activity = Instant::now();
+        cx.notify();
+    }
+
+    /// Commits the exact final timestamp on mouse release with optimistic position pinning so
+    /// the progress bar never twitches backward to an earlier GOP keyframe.
+    fn finish_seek_drag(&mut self, cx: &mut Context<Self>) {
+        self.is_dragging_seek = false;
+        if let Some(rel) = self.seek_drag_ratio.take() {
+            let duration = self.snapshot.duration;
+            if duration > 0.1 {
+                let target = (f64::from(rel.clamp(0.0, 1.0)) * duration).clamp(0.0, duration);
+                self.snapshot.position = target;
+                self.last_scrub_secs = target;
+                self.seek_settle_target = Some((target, Instant::now()));
+                if let Some(eng) = self.engine() {
+                    eng.hot
+                        .position_bits
+                        .store(target.to_bits(), Ordering::Relaxed);
+                    eng.seek_exact(target);
+                }
+            }
+        }
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+        cx.notify();
     }
 
     /// Exact pixel-accurate volume slider ratio (`0.0..1.0` -> `0%..100%`) for click-to-jump AND drag!
@@ -1406,7 +1547,7 @@ impl PlayerView {
             let dock_w = self.video_osc_width(win_w);
             let side_w = Self::video_side_cluster_width(dock_w);
             let dock_left = (win_w - dock_w) * 0.5;
-            let track_left = dock_left + VIDEO_OSC_PAD_X + 34.0 + 6.0;
+            let track_left = dock_left + 1.0 + VIDEO_OSC_PAD_X + 34.0 + 6.0;
             let track_w = (side_w - 34.0 - 6.0).max(24.0);
             ((mouse_x - track_left) / track_w).clamp(0.0, 1.0)
         }
@@ -1547,6 +1688,7 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
+                    self.seek_settle_target = None;
                     let delta = if shift { -30.0 } else { -10.0 };
                     eng.seek_relative(delta);
                     if !self.snapshot.is_audio_only {
@@ -1563,6 +1705,7 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
+                    self.seek_settle_target = None;
                     let delta = if shift { 30.0 } else { 10.0 };
                     eng.seek_relative(delta);
                     if !self.snapshot.is_audio_only {
@@ -1631,7 +1774,7 @@ impl PlayerView {
                     }
                 }
             }
-            "p" => self.toggle_pip(cx),
+            "p" => self.toggle_pip(window, cx),
             "l" => {
                 if self.snapshot.has_media && !self.snapshot.is_audio_only {
                     self.toggle_drawer(cx);
@@ -1639,7 +1782,7 @@ impl PlayerView {
             }
             "f" | "f11" | "enter" if self.snapshot.has_media => {
                 if self.is_pip {
-                    self.toggle_pip(cx);
+                    self.toggle_pip(window, cx);
                 } else {
                     window.toggle_fullscreen();
                     if let Some(host) = self.video_host() {
@@ -1660,7 +1803,7 @@ impl PlayerView {
                     self.show_stats = false;
                     cx.notify();
                 } else if self.is_pip {
-                    self.toggle_pip(cx);
+                    self.toggle_pip(window, cx);
                 } else if window.is_fullscreen() {
                     window.toggle_fullscreen();
                     if let Some(host) = self.video_host() {
@@ -1807,106 +1950,114 @@ impl PlayerView {
     fn render_caption_buttons(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_max = self.is_window_maximized(window) || window.is_fullscreen();
         let settings_open = self.active_popover == ActivePopover::Settings;
+        let is_pip = self.is_pip;
 
         div()
             .h_full()
             .flex()
             .items_center()
-            .child(
-                div()
-                    .id("win-settings-btn")
-                    .cursor_pointer()
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|st| st.bg(rgba(0xFFFF_FF14)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_popover(ActivePopover::Settings, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(icon(
-                        icons::SETTINGS,
-                        13.0,
-                        if settings_open {
-                            rgb(ACCENT_AMBER)
-                        } else {
-                            rgb(TEXT_MUTED)
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .id("win-min-btn")
-                    .cursor_pointer()
-                    .w(px(44.0))
-                    .h(px(36.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|st| st.bg(rgba(0xFFFF_FF18)))
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.minimize_window();
-                        cx.stop_propagation();
-                    })
-                    .child(icon(icons::WIN_MIN, 11.0, rgba(0xFFFF_FFD9))),
-            )
-            .child(
-                div()
-                    .id("win-max-btn")
-                    .cursor_pointer()
-                    .w(px(44.0))
-                    .h(px(36.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|st| st.bg(rgba(0xFFFF_FF18)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            if this.is_pip {
-                                this.toggle_pip(cx);
-                            } else if window.is_fullscreen() {
-                                window.toggle_fullscreen();
-                            } else if let Some(hwnd) = this.gpui_hwnd {
-                                // Run `ShowWindow(SW_MAXIMIZE / SW_RESTORE)` AFTER `on_mouse_down`
-                                // releases its `Window` lease so GPUI's `on_resize` -> `bounds_changed`
-                                // updates DirectX viewport & hitboxes to full screen immediately!
-                                let win_handle = this.win_handle;
-                                cx.spawn(async move |this, cx| {
-                                    toggle_maximize_hwnd(hwnd);
-                                    let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
-                                        if let Some(h) = view.video_host() {
-                                            h.sync_now();
-                                        }
-                                        cx.notify();
-                                    })
-                                    .await;
-                                })
-                                .detach();
+            .when(!is_pip, |row| {
+                row.child(
+                    div()
+                        .id("win-settings-btn")
+                        .occlude()
+                        .cursor_pointer()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|st| st.bg(rgba(0xFFFF_FF14)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_popover(ActivePopover::Settings, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(icon(
+                            icons::SETTINGS,
+                            13.0,
+                            if settings_open {
+                                rgb(ACCENT_AMBER)
                             } else {
-                                window.zoom_window();
-                            }
+                                rgb(TEXT_MUTED)
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .id("win-min-btn")
+                        .occlude()
+                        .cursor_pointer()
+                        .w(px(44.0))
+                        .h(px(36.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.minimize_window();
                             cx.stop_propagation();
-                        }),
-                    )
-                    .child(icon(
-                        if is_max {
-                            icons::WIN_RESTORE
-                        } else {
-                            icons::WIN_MAX
-                        },
-                        11.0,
-                        rgba(0xFFFF_FFD9),
-                    )),
-            )
+                        })
+                        .child(icon(icons::WIN_MIN, 11.0, rgba(0xFFFF_FFD9))),
+                )
+                .child(
+                    div()
+                        .id("win-max-btn")
+                        .occlude()
+                        .cursor_pointer()
+                        .w(px(44.0))
+                        .h(px(36.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                if this.is_pip {
+                                    this.toggle_pip(window, cx);
+                                } else if window.is_fullscreen() {
+                                    window.toggle_fullscreen();
+                                } else if let Some(hwnd) = this.gpui_hwnd {
+                                    // Run `ShowWindow(SW_MAXIMIZE / SW_RESTORE)` AFTER `on_mouse_down`
+                                    // releases its `Window` lease so GPUI's `on_resize` -> `bounds_changed`
+                                    // updates DirectX viewport & hitboxes to full screen immediately!
+                                    let win_handle = this.win_handle;
+                                    cx.spawn(async move |this, cx| {
+                                        toggle_maximize_hwnd(hwnd);
+                                        let _ =
+                                            update_view_safe(win_handle, &this, cx, |view, cx| {
+                                                if let Some(h) = view.video_host() {
+                                                    h.sync_now();
+                                                }
+                                                cx.notify();
+                                            })
+                                            .await;
+                                    })
+                                    .detach();
+                                } else {
+                                    window.zoom_window();
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(icon(
+                            if is_max {
+                                icons::WIN_RESTORE
+                            } else {
+                                icons::WIN_MAX
+                            },
+                            11.0,
+                            rgba(0xFFFF_FFD9),
+                        )),
+                )
+            })
             .child(
                 div()
                     .id("win-close-btn")
+                    .occlude()
                     .cursor_pointer()
                     .w(px(44.0))
                     .h(px(36.0))
@@ -2439,6 +2590,7 @@ impl PlayerView {
                     .child(
                         div()
                             .id("video-back-btn")
+                            .occlude()
                             .cursor_pointer()
                             .w(px(30.0))
                             .h(px(30.0))
@@ -2501,6 +2653,7 @@ impl PlayerView {
                                 el.child(
                                     div()
                                         .id("exit-pip-top-btn")
+                                        .occlude()
                                         .cursor_pointer()
                                         .px(px(10.0))
                                         .h(px(26.0))
@@ -2514,8 +2667,8 @@ impl PlayerView {
                                         .text_color(rgb(ACCENT_INK))
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.toggle_pip(cx);
+                                            cx.listener(|this, _, window, cx| {
+                                                this.toggle_pip(window, cx);
                                                 cx.stop_propagation();
                                             }),
                                         )
@@ -2607,6 +2760,7 @@ impl PlayerView {
             .child(
                 div()
                     .id("video-osc-capsule")
+                    .occlude()
                     .relative()
                     .w(px(dock_w))
                     .px(px(if self.is_pip { 12.0 } else { VIDEO_OSC_PAD_X }))
@@ -2817,8 +2971,8 @@ impl PlayerView {
                                                 ib("pip-btn", icons::PIP_ENTER, 18.0, false)
                                                     .on_mouse_down(
                                                         MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.toggle_pip(cx);
+                                                        cx.listener(|this, _, window, cx| {
+                                                            this.toggle_pip(window, cx);
                                                             cx.stop_propagation();
                                                         }),
                                                     ),
@@ -2885,6 +3039,9 @@ impl PlayerView {
                                     }))
                                     .on_mouse_move(cx.listener(
                                         |this, ev: &MouseMoveEvent, window, cx| {
+                                            if this.is_dragging_seek {
+                                                return;
+                                            }
                                             let vp = window.viewport_size();
                                             let rel = this.seek_ratio_from_window_x(
                                                 f32::from(vp.width),
@@ -2898,26 +3055,16 @@ impl PlayerView {
                                     ))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(
-                                            move |this, ev: &MouseDownEvent, window, cx| {
-                                                let vp = window.viewport_size();
-                                                let rel = this.seek_ratio_from_window_x(
-                                                    f32::from(vp.width),
-                                                    f32::from(vp.height),
-                                                    f32::from(ev.position.x),
-                                                );
-                                                this.is_dragging_seek = true;
-                                                this.seek_drag_ratio = Some(rel);
-                                                if duration > 0.1
-                                                    && let Some(eng) = this.engine()
-                                                {
-                                                    eng.seek_fast(f64::from(rel) * duration);
-                                                }
-                                                this.wake_chrome(cx);
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            },
-                                        ),
+                                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                            let vp = window.viewport_size();
+                                            let rel = this.seek_ratio_from_window_x(
+                                                f32::from(vp.width),
+                                                f32::from(vp.height),
+                                                f32::from(ev.position.x),
+                                            );
+                                            this.begin_seek_drag(rel, cx);
+                                            cx.stop_propagation();
+                                        }),
                                     )
                                     .when_some(
                                         hover_ratio.filter(|_| duration > 1.0 && !self.is_pip),
@@ -3295,6 +3442,9 @@ impl PlayerView {
                                             }))
                                             .on_mouse_move(cx.listener(
                                                 |this, ev: &MouseMoveEvent, window, cx| {
+                                                    if this.is_dragging_seek {
+                                                        return;
+                                                    }
                                                     let vp = window.viewport_size();
                                                     this.seek_hover_ratio =
                                                         Some(this.seek_ratio_from_window_x(
@@ -3309,25 +3459,15 @@ impl PlayerView {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(
-                                                    move |this, ev: &MouseDownEvent, window, cx| {
+                                                    |this, ev: &MouseDownEvent, window, cx| {
                                                         let vp = window.viewport_size();
                                                         let rel = this.seek_ratio_from_window_x(
                                                             f32::from(vp.width),
                                                             f32::from(vp.height),
                                                             f32::from(ev.position.x),
                                                         );
-                                                        this.is_dragging_seek = true;
-                                                        this.seek_drag_ratio = Some(rel);
-                                                        if duration > 0.1
-                                                            && let Some(eng) = this.engine()
-                                                        {
-                                                            eng.seek_fast(
-                                                                f64::from(rel) * duration,
-                                                            );
-                                                        }
-                                                        this.wake_chrome(cx);
+                                                        this.begin_seek_drag(rel, cx);
                                                         cx.stop_propagation();
-                                                        cx.notify();
                                                     },
                                                 ),
                                             )
@@ -3615,6 +3755,7 @@ impl PlayerView {
 
         div()
             .id("open-url-backdrop")
+            .occlude()
             .absolute()
             .top(px(36.0))
             .bottom_0()
@@ -3861,6 +4002,7 @@ impl PlayerView {
 
         div()
             .id("tracks-popover")
+            .occlude()
             .absolute()
             .bottom(px(92.0))
             .right(px(0.0))
@@ -4100,6 +4242,7 @@ impl PlayerView {
 
         div()
             .id("right-drawer")
+            .occlude()
             .absolute()
             .top(px(44.0))
             .bottom(px(122.0))
@@ -4229,10 +4372,16 @@ impl PlayerView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
+                                        this.snapshot.position = target_t;
+                                        this.seek_settle_target = Some((target_t, Instant::now()));
                                         if let Some(eng) = this.engine() {
-                                            eng.seek_fast(target_t);
+                                            eng.hot
+                                                .position_bits
+                                                .store(target_t.to_bits(), Ordering::Relaxed);
+                                            eng.seek_exact(target_t);
                                         }
                                         cx.stop_propagation();
+                                        cx.notify();
                                     }),
                                 )
                                 .child(
@@ -4412,6 +4561,7 @@ impl PlayerView {
 
         div()
             .id("settings-modal-backdrop")
+            .occlude()
             .absolute()
             .top(px(36.0))
             .bottom_0()
@@ -5214,7 +5364,10 @@ impl PlayerView {
                     .flex_col()
                     .child(info_row(
                         lang.tr("应用版本", "Version"),
-                        "0.2.0 (Windows x86_64 · Fat-LTO Release)",
+                        concat!(
+                            env!("CARGO_PKG_VERSION"),
+                            " (Windows x86_64 · Fat-LTO Release)"
+                        ),
                     ))
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
@@ -5487,6 +5640,7 @@ impl PlayerView {
 
         div()
             .id("player-context-menu")
+            .occlude()
             .absolute()
             .left(px(x))
             .top(px(y))
@@ -5568,9 +5722,9 @@ impl PlayerView {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
                             this.active_popover = ActivePopover::None;
-                            this.toggle_pip(cx);
+                            this.toggle_pip(window, cx);
                             cx.stop_propagation();
                         }),
                     ),
@@ -5908,6 +6062,7 @@ impl PlayerView {
 
         div()
             .id("stats-overlay")
+            .occlude()
             .absolute()
             .left(px(self.stats_pos.0))
             .top(px(self.stats_pos.1))
@@ -6028,6 +6183,71 @@ impl Render for PlayerView {
             || self.active_popover != ActivePopover::None;
         let osd = self.osd.clone();
 
+        let move_listener = cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+            // Guard against sticky drag if left button was released while cursor was outside the window!
+            if ev.pressed_button != Some(MouseButton::Left) {
+                if this.is_dragging_seek {
+                    this.finish_seek_drag(cx);
+                }
+                this.is_dragging_volume = false;
+                this.is_dragging_stats = false;
+            }
+            if this.is_dragging_seek {
+                let vp = window.viewport_size();
+                let rel = this.seek_ratio_from_window_x(
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    f32::from(ev.position.x),
+                );
+                this.update_seek_drag(rel, cx);
+                return;
+            }
+            if this.is_dragging_volume {
+                let vp = window.viewport_size();
+                this.apply_volume_from_mouse_x(
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    f32::from(ev.position.x),
+                    cx,
+                );
+                return;
+            }
+            if this.is_dragging_stats {
+                let win_size = window.viewport_size();
+                let max_x = (f32::from(win_size.width) - 512.0).max(8.0);
+                let max_y = (f32::from(win_size.height) - 230.0).max(38.0);
+                this.stats_pos = (
+                    (f32::from(ev.position.x) - this.stats_drag_anchor.0).clamp(8.0, max_x),
+                    (f32::from(ev.position.y) - this.stats_drag_anchor.1).clamp(38.0, max_y),
+                );
+                cx.notify();
+                return;
+            }
+            if this.seek_hover_ratio.is_some() {
+                let h = f32::from(window.viewport_size().height);
+                let y = f32::from(ev.position.y);
+                let outside = if this.snapshot.is_audio_only {
+                    (y - h * 0.65).abs() > 90.0
+                } else {
+                    y < h - 96.0
+                };
+                if outside {
+                    this.seek_hover_ratio = None;
+                    cx.notify();
+                }
+            }
+            if this.snapshot.has_media {
+                this.wake_chrome(cx);
+            }
+        });
+        let up_listener = cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            if this.is_dragging_seek {
+                this.finish_seek_drag(cx);
+            }
+            this.is_dragging_stats = false;
+            this.is_dragging_volume = false;
+        });
+
         div()
             .id("saker-root")
             .track_focus(&self.focus_handle)
@@ -6043,93 +6263,29 @@ impl Render for PlayerView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.handle_drop(paths, cx);
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                // Guard against sticky drag if left button was released while cursor was outside the window!
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    if this.is_dragging_seek {
-                        this.is_dragging_seek = false;
-                        if let Some(rel) = this.seek_drag_ratio.take()
-                            && this.snapshot.duration > 0.1
-                            && let Some(eng) = this.engine()
-                        {
-                            eng.seek_exact(f64::from(rel) * this.snapshot.duration);
-                        }
-                        cx.notify();
-                    }
-                    this.is_dragging_volume = false;
-                    this.is_dragging_stats = false;
-                }
-                if this.is_dragging_seek {
-                    let vp = window.viewport_size();
-                    let rel = this.seek_ratio_from_window_x(
-                        f32::from(vp.width),
-                        f32::from(vp.height),
-                        f32::from(ev.position.x),
-                    );
-                    this.seek_drag_ratio = Some(rel);
-                    this.seek_hover_ratio = Some(rel);
-                    if this.snapshot.duration > 0.1
-                        && let Some(eng) = this.engine()
-                    {
-                        eng.seek_fast(f64::from(rel) * this.snapshot.duration);
-                    }
-                    cx.notify();
-                    return;
-                }
-                if this.is_dragging_volume {
-                    let vp = window.viewport_size();
-                    this.apply_volume_from_mouse_x(
-                        f32::from(vp.width),
-                        f32::from(vp.height),
-                        f32::from(ev.position.x),
-                        cx,
-                    );
-                    return;
-                }
-                if this.is_dragging_stats {
-                    let win_size = window.viewport_size();
-                    let max_x = (f32::from(win_size.width) - 512.0).max(8.0);
-                    let max_y = (f32::from(win_size.height) - 230.0).max(38.0);
-                    this.stats_pos = (
-                        (f32::from(ev.position.x) - this.stats_drag_anchor.0).clamp(8.0, max_x),
-                        (f32::from(ev.position.y) - this.stats_drag_anchor.1).clamp(38.0, max_y),
-                    );
-                    cx.notify();
-                    return;
-                }
-                if this.seek_hover_ratio.is_some() {
-                    let h = f32::from(window.viewport_size().height);
-                    let y = f32::from(ev.position.y);
-                    let outside = if this.snapshot.is_audio_only {
-                        (y - h * 0.65).abs() > 90.0
-                    } else {
-                        y < h - 96.0
-                    };
-                    if outside {
-                        this.seek_hover_ratio = None;
-                        cx.notify();
-                    }
-                }
-                if this.snapshot.has_media {
-                    this.wake_chrome(cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.is_dragging_seek {
-                        this.is_dragging_seek = false;
-                        if let Some(rel) = this.seek_drag_ratio.take()
-                            && this.snapshot.duration > 0.1
-                            && let Some(eng) = this.engine()
-                        {
-                            eng.seek_exact(f64::from(rel) * this.snapshot.duration);
-                        }
-                        cx.notify();
-                    }
-                    this.is_dragging_stats = false;
-                    this.is_dragging_volume = false;
-                }),
+            // Window-wide capture listeners so `.occlude()` foreground overlays (`video-osc-capsule`,
+            // `stats-overlay`, PiP controls) never block active seekbar, volume, or stats dragging!
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture {
+                                move_listener(ev, window, cx);
+                            }
+                        });
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && ev.button == MouseButton::Left
+                            {
+                                up_listener(ev, window, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .w(px(0.0))
+                .h(px(0.0)),
             )
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
                 if !this.snapshot.has_media
@@ -6171,39 +6327,63 @@ impl Render for PlayerView {
             })
             // Page 2: Zero-Copy Video Playback Mode
             .when(has_media && !is_audio, |el| {
-                el.when(!show_video_chrome && !window.is_fullscreen(), |v| {
-                    // Invisible top drag strip when chrome is hidden so window dragging always works on pixel 1!
-                    v.child(
-                        div()
-                            .absolute()
-                            .top(px(5.0))
-                            .left(px(44.0))
-                            .right(px(172.0))
-                            .h(px(31.0))
-                            .window_control_area(WindowControlArea::Drag),
-                    )
-                })
+                el.when(
+                    !show_video_chrome && !window.is_fullscreen() && !self.is_pip,
+                    |v| {
+                        // Invisible top drag strip when chrome is hidden so window dragging always works on pixel 1!
+                        v.child(
+                            div()
+                                .absolute()
+                                .top(px(5.0))
+                                .left(px(44.0))
+                                .right(px(172.0))
+                                .h(px(31.0))
+                                .window_control_area(WindowControlArea::Drag),
+                        )
+                    },
+                )
                 .child(
                     div()
                         .id("video-hit-surface")
                         .absolute()
-                        .top(px(36.0))
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
+                        .when(self.is_pip, |s| {
+                            // Full-canvas PiP drag surface (leaving 5px outer resize border):
+                            // foreground buttons & OSC capsule carry `.occlude()` so they stay clickable!
+                            s.top(px(5.0))
+                                .bottom(px(5.0))
+                                .left(px(5.0))
+                                .right(px(5.0))
+                                .window_control_area(WindowControlArea::Drag)
+                        })
+                        .when(!self.is_pip, |s| {
+                            s.top(px(36.0)).bottom_0().left_0().right_0()
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
+                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                 if this.active_popover != ActivePopover::None {
                                     this.active_popover = ActivePopover::None;
                                     this.sync_subtitle_margin();
+                                    cx.stop_propagation();
                                     cx.notify();
                                     return;
                                 }
                                 if this.drawer_open {
                                     this.drawer_open = false;
                                     this.sync_subtitle_margin();
+                                    cx.stop_propagation();
                                     cx.notify();
+                                    return;
+                                }
+                                if this.is_pip {
+                                    this.wake_chrome(cx);
+                                    if ev.click_count >= 2 {
+                                        this.last_click = None;
+                                        this.toggle_pip(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    // Single press in PiP purposefully propagates to Win32
+                                    // `DefWindowProcW(WM_NCLBUTTONDOWN, HTCAPTION)` for native window move!
                                     return;
                                 }
                                 let now = Instant::now();
@@ -6213,13 +6393,9 @@ impl Render for PlayerView {
                                     this.last_click = None;
                                     // Undo the first click's pause toggle so fullscreen entry never pauses playback!
                                     this.toggle_play_or_replay(cx);
-                                    if this.is_pip {
-                                        this.toggle_pip(cx);
-                                    } else {
-                                        window.toggle_fullscreen();
-                                        if let Some(h) = this.video_host() {
-                                            h.sync_now();
-                                        }
+                                    window.toggle_fullscreen();
+                                    if let Some(h) = this.video_host() {
+                                        h.sync_now();
                                     }
                                     return;
                                 }
@@ -6468,6 +6644,38 @@ fn extract_win32_hwnd(window: &Window) -> Result<isize, String> {
     }
 }
 
+/// Holds the user's exact target seek position during `libmpv`'s asynchronous `hr-seek` decode
+/// window (`<= 750ms`) so stale pre-seek or backward GOP keyframe `OBS_TIME_POS` updates never
+/// cause a visual backward snap on mouse release.
+fn settle_seek_position(
+    live_pos: f64,
+    duration: f64,
+    is_paused: bool,
+    guard: &mut Option<(f64, Instant)>,
+    now: Instant,
+) -> f64 {
+    let Some((target, settled_at)) = *guard else {
+        return live_pos;
+    };
+    let elapsed = now.saturating_duration_since(settled_at);
+    if elapsed >= Duration::from_millis(750) {
+        *guard = None;
+        return live_pos;
+    }
+    let near_eof = duration > 0.5 && target >= duration - 0.5 && live_pos >= duration - 0.85;
+    let caught_up = if is_paused {
+        (live_pos - target).abs() <= 0.35 || near_eof
+    } else {
+        (live_pos >= target - 0.25 && live_pos <= target + 1.8) || near_eof
+    };
+    if caught_up {
+        *guard = None;
+        live_pos
+    } else {
+        target
+    }
+}
+
 fn format_time(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
         return "0:00".into();
@@ -6543,6 +6751,54 @@ mod tests {
         let date_str = format_local_stats_date();
         if !date_str.contains("GMT") {
             return Err("Stats for Nerds date formatter should include GMT offset");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_seek_settle_guard_prevents_backward_keyframe_snap() -> Result<(), &'static str> {
+        if APP_VERSION != "1.0.0" {
+            return Err("Expected Saker release version to be 1.0.0");
+        }
+        let t0 = Instant::now();
+        let mut guard = Some((84.2_f64, t0));
+
+        // 1. Stale pre-drag or preceding GOP keyframe (e.g. 78.0s while hr-seek decodes to 84.2s)
+        // MUST be pinned to 84.2s so the seekbar never snaps backward on mouse release!
+        let held = settle_seek_position(
+            78.0,
+            240.0,
+            false,
+            &mut guard,
+            t0 + Duration::from_millis(45),
+        );
+        if (held - 84.2).abs() > 1e-6 || guard.is_none() {
+            return Err("Guard failed to hold target against stale GOP keyframe");
+        }
+
+        // 2. Once libmpv hr-seek catches up to 84.25s, guard clears automatically and yields live time!
+        let live = settle_seek_position(
+            84.25,
+            240.0,
+            false,
+            &mut guard,
+            t0 + Duration::from_millis(120),
+        );
+        if (live - 84.25).abs() > 1e-6 || guard.is_some() {
+            return Err("Guard did not release once hr-seek caught up");
+        }
+
+        // 3. Even if a malformed stream never reaches target, guard expires cleanly after 750ms.
+        let mut timeout_guard = Some((120.0_f64, t0));
+        let expired = settle_seek_position(
+            110.0,
+            240.0,
+            true,
+            &mut timeout_guard,
+            t0 + Duration::from_millis(760),
+        );
+        if (expired - 110.0).abs() > 1e-6 || timeout_guard.is_some() {
+            return Err("Guard should expire cleanly after 750ms");
         }
         Ok(())
     }
