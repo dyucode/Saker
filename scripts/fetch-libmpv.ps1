@@ -4,7 +4,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 Write-Host "Fetching latest libmpv (win-x64) release..." -ForegroundColor Cyan
-$releases = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{"User-Agent"="Saker-Setup"}
+$headers = @{ "User-Agent" = "Saker-Setup" }
+if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
+$releases = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
 $asset = $releases.assets | Where-Object { $_.name -like "mpv-dev-x86_64-2*.7z" } | Select-Object -First 1
 if (-not $asset) { throw "Could not find mpv-dev-x86_64 asset." }
 
