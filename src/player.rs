@@ -258,53 +258,6 @@ impl PlaybackSnapshot {
         let h = self.hwdec_current.as_ref();
         !h.is_empty() && !h.eq_ignore_ascii_case("no") && !contains_ascii_nocase(h, b"copy")
     }
-
-    /// Formats a clean audio spec line matching Saker Music Mode (e.g., `FLAC · 24-bit / 96 kHz · WASAPI`).
-    #[must_use]
-    pub fn audio_spec_line(&self, lang: UiLang) -> String {
-        let mut parts: Vec<String> = Vec::with_capacity(3);
-        let codec = if self.audio_codec.is_empty() {
-            Path::new(self.file_path.as_ref())
-                .extension()
-                .and_then(|e| e.to_str())
-                .map_or_else(|| "AUDIO".into(), str::to_ascii_uppercase)
-        } else {
-            self.audio_codec.to_ascii_uppercase()
-        };
-        parts.push(codec);
-
-        let depth = match self.audio_format.as_ref() {
-            "s16" | "s16p" => Some("16-bit"),
-            "s24" | "s24p" => Some("24-bit"),
-            "s32" | "s32p" => Some("32-bit"),
-            "float" | "floatp" => Some("32-bit Float"),
-            "double" | "doublep" => Some("64-bit"),
-            _ => None,
-        };
-        let khz = if self.audio_samplerate > 0 {
-            let k = f64::from(self.audio_samplerate) / 1000.0;
-            if (k - k.round()).abs() < 0.05 {
-                Some(format!("{k:.0} kHz"))
-            } else {
-                Some(format!("{k:.1} kHz"))
-            }
-        } else {
-            None
-        };
-        match (depth, khz) {
-            (Some(d), Some(k)) => parts.push(format!("{d} / {k}")),
-            (None, Some(k)) => parts.push(k),
-            (Some(d), None) => parts.push(d.into()),
-            (None, None) => {}
-        }
-
-        parts.push(if self.audio_exclusive {
-            lang.tr("WASAPI 独占", "WASAPI Exclusive").into()
-        } else {
-            "WASAPI".into()
-        });
-        parts.join(" · ")
-    }
 }
 
 struct SendPtr(*mut c_void);
@@ -397,10 +350,55 @@ pub fn enable_current_thread_eco_qos() {
     set_current_thread_qos(ThreadQoS::Eco);
 }
 
-/// Queries system physical RAM via Win32 `GlobalMemoryStatusEx` to size `libmpv`'s circular GOP
-/// packet ring cache dynamically (`384MiB / 192MiB` on >= 4 GB available RAM, keeping tens of
-/// seconds of 4K HDR packets resident in RAM for 0-disk-I/O bidirectional scrubbing!).
-fn query_optimal_demuxer_cache() -> (&'static CStr, &'static CStr, &'static CStr) {
+/// Classifies whether `path` resides on a remote network transport (HTTP/HTTPS/RTSP URL,
+/// SMB/UNC share `\\server\share`, or a mapped Windows network drive `GetDriveTypeW == DRIVE_REMOTE`).
+#[must_use]
+fn is_remote_or_network_media_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.contains("://") {
+        return true;
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return true;
+        }
+        rest
+    } else if trimmed.starts_with(r"\\") {
+        return true;
+    } else {
+        trimmed
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        let bytes = normalized.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            const DRIVE_REMOTE_TYPE: u32 = 4;
+            let root: [u16; 4] = [u16::from(bytes[0]), u16::from(b':'), u16::from(b'\\'), 0];
+            // SAFETY: `root` is a NUL-terminated 4-element UTF-16 `X:\` drive root buffer on stack.
+            let drive_type =
+                unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+            return drive_type == DRIVE_REMOTE_TYPE;
+        }
+    }
+    false
+}
+
+/// Storage-medium-aware demuxer packet ring sizing:
+/// - **Local `NVMe` / SSD / Fixed Drive**: Lean `48MiB` forward / `24MiB` backward (`5s` readahead) keeps
+///   active GOP packets hot for instant scrubbing while avoiding `~450 MB` of redundant user-space
+///   duplication on top of the Windows NT Standby Page Cache.
+/// - **Remote HTTP / RTSP / SMB / NAS / Mapped Network Drive**: Scales dynamically up to
+///   `384MiB` forward / `192MiB` backward (`20s` readahead) via `GlobalMemoryStatusEx` to absorb
+///   Wi-Fi / WAN / NAS spin-up jitter.
+fn query_optimal_demuxer_cache_for_path(
+    path: Option<&str>,
+) -> (&'static CStr, &'static CStr, &'static CStr) {
+    let is_remote = path.is_some_and(is_remote_or_network_media_path);
+    if !is_remote {
+        return (c"48MiB", c"24MiB", c"5");
+    }
+
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -491,8 +489,9 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"gpu-api", c"d3d11");
             lib.set_option_cstr(handle, c"d3d11-flip", c"yes");
             lib.set_option_cstr(handle, c"hwdec", c"d3d11va,auto-safe");
-            // 12 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
-            lib.set_option_cstr(handle, c"hwdec-extra-frames", c"12");
+            // 6 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
+            // while saving ~150 MB RAM on 4K 10-bit P010 streams vs over-provisioning 12 surfaces.
+            lib.set_option_cstr(handle, c"hwdec-extra-frames", c"6");
             lib.set_option_cstr(handle, c"d3d11-output-csp", c"auto");
             lib.set_option_cstr(handle, c"target-colorspace-hint", c"yes");
             lib.set_option_cstr(handle, c"gpu-shader-cache", c"yes");
@@ -512,8 +511,10 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"dscale", c"mitchell");
             lib.set_option_cstr(handle, c"deband", if cfg.hq_mode { c"yes" } else { c"no" });
 
-            // Dynamic RAM-aware circular GOP packet cache (up to 384MiB fwd / 192MiB back on >=4GB free RAM)
-            let (fwd_bytes, back_bytes, readahead_secs) = query_optimal_demuxer_cache();
+            // Storage-medium-aware circular GOP packet cache (lean 48MiB/24MiB on local NVMe/SSD;
+            // auto-scales up to 384MiB/192MiB on NAS/SMB/HTTP streams in `load_file`)
+            let (fwd_bytes, back_bytes, readahead_secs) =
+                query_optimal_demuxer_cache_for_path(None);
             lib.set_option_cstr(handle, c"vd-lavc-threads", c"4");
             lib.set_option_cstr(handle, c"vd-lavc-dr", c"yes");
             lib.set_option_cstr(handle, c"cache", c"auto");
@@ -1303,8 +1304,16 @@ impl MpvEngine {
         }
         self.hot.cold_gen.fetch_add(1, Ordering::Release);
         let is_http = path.starts_with("http://") || path.starts_with("https://");
+        let (fwd_bytes, back_bytes, readahead_secs) =
+            query_optimal_demuxer_cache_for_path(Some(path));
         // SAFETY: Valid `mpv_handle`; `vid=no` disables GPU video rendering entirely for audio-only files!
         unsafe {
+            self.lib
+                .set_prop_cstr(self.handle.0, c"demuxer-max-bytes", fwd_bytes);
+            self.lib
+                .set_prop_cstr(self.handle.0, c"demuxer-max-back-bytes", back_bytes);
+            self.lib
+                .set_prop_cstr(self.handle.0, c"demuxer-readahead-secs", readahead_secs);
             self.lib.set_prop_cstr(
                 self.handle.0,
                 c"vid",
@@ -1637,6 +1646,36 @@ mod tests {
         };
         if (settle_secs - 135.75).abs() > 0.01 || !settle_exact {
             return Err("settle coordinate or exact=true mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_storage_medium_aware_demuxer_cache_tiers() -> Result<(), &'static str> {
+        if is_remote_or_network_media_path(r"C:\Movies\Tears_of_Steel_4K_HDR10.mkv") {
+            return Err("local C: path misclassified as remote");
+        }
+        if is_remote_or_network_media_path(r"\\?\C:\Movies\Tears_of_Steel_4K_HDR10.mkv") {
+            return Err("extended-length local C: path misclassified as remote");
+        }
+        if !is_remote_or_network_media_path(r"\\NAS01\Cinema\Dune2_Remux.mkv") {
+            return Err("UNC SMB path should be classified as remote");
+        }
+        if !is_remote_or_network_media_path(r"\\?\UNC\NAS01\Cinema\Dune2_Remux.mkv") {
+            return Err("extended UNC path should be classified as remote");
+        }
+        if !is_remote_or_network_media_path("https://stream.example.com/uhd.m3u8") {
+            return Err("HTTPS stream should be classified as remote");
+        }
+        let (local_fwd, local_back, local_ahead) =
+            query_optimal_demuxer_cache_for_path(Some(r"C:\Video\clip.mp4"));
+        if local_fwd != c"48MiB" || local_back != c"24MiB" || local_ahead != c"5" {
+            return Err("local SSD tier must use lean 48MiB/24MiB/5s cache");
+        }
+        let (remote_fwd, _, _) =
+            query_optimal_demuxer_cache_for_path(Some(r"\\NAS01\Cinema\clip.mkv"));
+        if remote_fwd == c"48MiB" {
+            return Err("remote NAS tier must expand beyond 48MiB local cache");
         }
         Ok(())
     }

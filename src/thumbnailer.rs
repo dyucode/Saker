@@ -12,6 +12,7 @@
 //!   flow from the `EcoQoS` producer thread through a cache-line-aligned `SpscRing` to the UI
 //!   consumer frame loop (`window.drop_image`), keeping GPU texture memory strictly bounded.
 
+use crate::hw_thumbnailer::D3d11HwThumbContext;
 use crate::mpv_ffi::{
     MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_SHUTDOWN,
     MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_SW_FORMAT,
@@ -37,7 +38,7 @@ use std::time::{Duration, Instant};
 pub const THUMB_W: usize = 256;
 pub const THUMB_H: usize = 144;
 const MAX_CACHED_THUMBS: usize = 180;
-const SPARSE_WARMUP_ANCHORS: u32 = 28;
+const DECODER_IDLE_HIBERNATE: Duration = Duration::from_secs(8);
 const NO_HOVER_BITS: u64 = u64::MAX;
 
 struct LruThumbCache {
@@ -572,16 +573,25 @@ fn thumbnail_worker_loop(
     vram_reclaim: &SpscRing<Arc<RenderImage>, 512>,
     wake_tx: &Sender<WakeSignal>,
 ) {
-    let mut ctx_opt: Option<IsolatedThumbContext> = None;
+    // Route B Primary Engine: Pure-Rust D3D11 Hardware Video Processor (`0` extra libmpv instance!)
+    let mut hw_ctx: Option<D3d11HwThumbContext> = None;
+    let mut hw_active = false;
+    // Universal Fallback Engine: Lazily spawned ONLY if an exotic codec is unsupported by Media Foundation
+    let mut sw_fallback_ctx: Option<IsolatedThumbContext> = None;
+
     let mut current_gen: u64 = 0;
+    let mut current_path = String::new();
     let mut current_duration: f64 = 0.0;
     let mut current_step: f64 = 2.0;
     let mut max_bucket: u32 = 0;
-    let mut media_ready = false;
-    let mut warmup_idx: u32 = 0;
+    let mut has_eligible_media = false;
+    let mut session_bound = false;
+    let mut last_hover_at: Option<Instant> = None;
 
     while !shutdown.load(Ordering::Acquire) {
-        // 1. Check if a new local video file or clear command was posted
+        // 1. Check if a new local video file or clear command was posted.
+        //    NOTE: We intentionally bind the 2nd hardware decoder LAZILY on first seekbar hover
+        //    so hands-off 4K60 movie watching consumes ZERO secondary decoder RAM/VRAM!
         let next_cmd = pending_cmd.lock().take();
         if let Some(cmd) = next_cmd {
             match cmd {
@@ -593,41 +603,105 @@ fn thumbnail_worker_loop(
                     cache
                         .lock()
                         .reset_into_vram_ring(file_gen, duration_secs, vram_reclaim);
-                    if ctx_opt.is_none() {
-                        ctx_opt = IsolatedThumbContext::create();
+                    if let Some(hw) = hw_ctx.as_mut() {
+                        hw.clear_session();
                     }
+                    sw_fallback_ctx = None;
+                    hw_active = false;
+                    session_bound = false;
+                    last_hover_at = None;
                     current_gen = file_gen;
+                    current_path = path;
                     current_duration = duration_secs;
                     current_step = compute_bucket_step(current_duration);
                     max_bucket = secs_to_bucket(current_duration, current_step);
-                    warmup_idx = 0;
-                    media_ready = if let Some(ctx) = ctx_opt.as_mut() {
-                        ctx.load_video(&path, current_gen, active_gen, shutdown)
-                    } else {
-                        false
-                    };
+                    has_eligible_media = true;
                 }
                 WorkerCommand::Clear { file_gen } => {
                     cache
                         .lock()
                         .reset_into_vram_ring(file_gen, 1.0, vram_reclaim);
+                    if let Some(hw) = hw_ctx.as_mut() {
+                        hw.clear_session();
+                    }
+                    sw_fallback_ctx = None;
+                    hw_active = false;
+                    session_bound = false;
+                    last_hover_at = None;
                     current_gen = file_gen;
-                    media_ready = false;
+                    has_eligible_media = false;
                 }
             }
             continue;
         }
 
-        // If active_gen moved forward without a command yet, park briefly
-        if !media_ready || active_gen.load(Ordering::Acquire) != current_gen {
-            media_ready = false;
+        if !has_eligible_media || active_gen.load(Ordering::Acquire) != current_gen {
+            has_eligible_media = false;
             thread::park_timeout(Duration::from_millis(500));
             continue;
         }
 
-        // 2. Priority 0: Preemptive Hover Request (`[center, +1, -1, +2, -2]`)
+        // 2. On-Demand Preemptive Hover Request (`[center, +1, -1, +2, -2]`)
         let h_bits = hover_secs_bits.load(Ordering::Acquire);
         if h_bits != NO_HOVER_BITS {
+            last_hover_at = Some(Instant::now());
+            if !session_bound {
+                if hw_ctx.is_none() {
+                    hw_ctx = D3d11HwThumbContext::create();
+                }
+                hw_active = hw_ctx
+                    .as_mut()
+                    .is_some_and(|hw| hw.load_video(&current_path));
+                if hw_active {
+                    sw_fallback_ctx = None;
+                    session_bound = true;
+                } else {
+                    if sw_fallback_ctx.is_none() {
+                        sw_fallback_ctx = IsolatedThumbContext::create();
+                    }
+                    session_bound = sw_fallback_ctx.as_mut().is_some_and(|ctx| {
+                        ctx.load_video(&current_path, current_gen, active_gen, shutdown)
+                    });
+                }
+                if !session_bound {
+                    let _ = hover_secs_bits.compare_exchange(
+                        h_bits,
+                        NO_HOVER_BITS,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                    continue;
+                }
+            }
+
+            let mut capture_frame = |target_t: f64| -> Option<Arc<RenderImage>> {
+                if hw_active {
+                    if let Some(hw) = hw_ctx.as_mut()
+                        && let Some(img) =
+                            hw.capture_at(target_t, current_gen, active_gen, shutdown)
+                    {
+                        return Some(img);
+                    }
+                    hw_active = false;
+                    if let Some(hw) = hw_ctx.as_mut() {
+                        hw.clear_session();
+                    }
+                    if sw_fallback_ctx.is_none() {
+                        sw_fallback_ctx = IsolatedThumbContext::create();
+                    }
+                    let loaded = sw_fallback_ctx.as_mut().is_some_and(|ctx| {
+                        ctx.load_video(&current_path, current_gen, active_gen, shutdown)
+                    });
+                    if !loaded {
+                        session_bound = false;
+                        return None;
+                    }
+                }
+                sw_fallback_ctx
+                    .as_mut()
+                    .and_then(|ctx| ctx.capture_at(target_t, current_gen, active_gen, shutdown))
+            };
+
             let h_secs = f64::from_bits(h_bits).clamp(0.0, current_duration);
             let center_b = secs_to_bucket(h_secs, current_step).min(max_bucket);
             let offsets: [i32; 5] = [0, 1, -1, 2, -2];
@@ -646,14 +720,12 @@ fn thumbnail_worker_loop(
                 if cache.lock().has_exact(current_gen, b) {
                     continue;
                 }
-                if let Some(ctx) = ctx_opt.as_mut() {
-                    let target_t = (f64::from(b) * current_step).clamp(0.0, current_duration);
-                    if let Some(img) = ctx.capture_at(target_t, current_gen, active_gen, shutdown) {
-                        cache.lock().insert(current_gen, b, img, vram_reclaim);
-                        decoded_any = true;
-                        if off == 0 {
-                            let _ = wake_tx.try_send(WakeSignal::StateChanged);
-                        }
+                let target_t = (f64::from(b) * current_step).clamp(0.0, current_duration);
+                if let Some(img) = capture_frame(target_t) {
+                    cache.lock().insert(current_gen, b, img, vram_reclaim);
+                    decoded_any = true;
+                    if off == 0 {
+                        let _ = wake_tx.try_send(WakeSignal::StateChanged);
                     }
                 }
                 break;
@@ -669,23 +741,24 @@ fn thumbnail_worker_loop(
             );
         }
 
-        // 3. Priority 1: Gentle sparse overview warmup (28 anchors across video, 0% CPU once done!)
-        if warmup_idx < SPARSE_WARMUP_ANCHORS {
-            let frac = (f64::from(warmup_idx) + 0.5) / f64::from(SPARSE_WARMUP_ANCHORS);
-            warmup_idx += 1;
-            let b = secs_to_bucket(frac * current_duration, current_step).min(max_bucket);
-            if !cache.lock().has_exact(current_gen, b)
-                && let Some(ctx) = ctx_opt.as_mut()
-            {
-                let target_t = (f64::from(b) * current_step).clamp(0.0, current_duration);
-                if let Some(img) = ctx.capture_at(target_t, current_gen, active_gen, shutdown) {
-                    cache.lock().insert(current_gen, b, img, vram_reclaim);
+        // 3. Auto-hibernate the 2nd 4K hardware decoder after 8s of no hover while keeping all
+        //    147 KB `256×144` thumbnails cached in `LruThumbCache`, then park with 0 wakeups/sec!
+        if session_bound {
+            if last_hover_at.is_none_or(|t| t.elapsed() >= DECODER_IDLE_HIBERNATE) {
+                if let Some(hw) = hw_ctx.as_mut() {
+                    hw.clear_session();
                 }
+                sw_fallback_ctx = None;
+                hw_active = false;
+                session_bound = false;
+                last_hover_at = None;
+            } else {
+                thread::park_timeout(DECODER_IDLE_HIBERNATE);
+                continue;
             }
-            continue;
         }
 
-        // 100% idle — zero wakeups until user hovers a new region or opens another video!
+        // 100% idle — zero wakeups and zero secondary 4K reference surfaces!
         thread::park();
     }
 }

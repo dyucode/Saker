@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod artwork;
+mod hw_thumbnailer;
 mod icons;
 mod keyframe_index;
 mod mpv_ffi;
@@ -30,6 +31,10 @@ fn main() {
     {
         return;
     }
+
+    // Extreme-Performance Route A: Asynchronously DMA-prefetch `libmpv-2.dll` code pages into
+    // Windows standby RAM via `PrefetchVirtualMemory` on an `EcoQoS` E-Core while GPUI paints Frame 0!
+    mpv_ffi::spawn_async_dll_prefetch();
 
     let (ipc_tx, ipc_rx) = async_channel::bounded::<String>(8);
     if !isolated_instance {

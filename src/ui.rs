@@ -85,16 +85,11 @@ struct MusicLayout {
     title_sz: f32,
     sub_sz: f32,
     seek_mt: f32,
-    ctrl_mt: f32,
     ctrl_gap: f32,
     play_sz: f32,
     play_icon_sz: f32,
-    btn_sz: f32,
     prev_next_sz: f32,
     mode_icon_sz: f32,
-    show_spec: bool,
-    spec_mt: f32,
-    spec_sz: f32,
     stage_pb: f32,
 }
 
@@ -139,11 +134,6 @@ impl MusicLayout {
         } else {
             (15.0 + 7.0 * expand_t).round()
         };
-        let ctrl_mt = if tight {
-            8.0
-        } else {
-            (12.0 + 6.0 * expand_t).round()
-        };
         let ctrl_gap = if tight {
             4.0
         } else {
@@ -152,13 +142,8 @@ impl MusicLayout {
 
         let play_sz = (46.0 + 12.0 * expand_t).round();
         let play_icon_sz = (19.0 + 3.0 * expand_t).round();
-        let btn_sz = (36.0 + 8.0 * expand_t).round();
-        let prev_next_sz = (20.0 + 2.0 * expand_t).round();
-        let mode_icon_sz = (16.0 + 2.0 * expand_t).round();
-
-        let show_spec = win_h >= 445.0;
-        let spec_mt = (16.0 + 6.0 * expand_t).round();
-        let spec_sz = 11.5 + 0.5 * expand_t;
+        let prev_next_sz = (18.0 + 2.0 * expand_t).round();
+        let mode_icon_sz = (15.5 + 2.0 * expand_t).round();
         let stage_pb = if tight {
             8.0
         } else {
@@ -176,26 +161,12 @@ impl MusicLayout {
             title_sz,
             sub_sz,
             seek_mt,
-            ctrl_mt,
             ctrl_gap,
             play_sz,
             play_icon_sz,
-            btn_sz,
             prev_next_sz,
             mode_icon_sz,
-            show_spec,
-            spec_mt,
-            spec_sz,
             stage_pb,
-        }
-    }
-
-    fn controls_slot_height(&self) -> f32 {
-        let base = self.play_sz + self.ctrl_gap + 20.0;
-        if self.show_spec {
-            base + self.spec_mt + 18.0
-        } else {
-            base
         }
     }
 }
@@ -299,10 +270,22 @@ pub struct PlayerView {
     music_shuffle: bool,
     music_repeat: bool,
     music_ended_idle: bool,
+    music_album_focus: bool,
     last_activity: Instant,
     osd: Option<OsdMessage>,
     /// Pending or active left-button window drag initiated on the video canvas (physical client px).
     canvas_drag: Option<CanvasDragState>,
+
+    // Event-driven 0-idle-CPU micro-animation states & multi-tap progressive speed control
+    chrome_alpha: f32,
+    album_focus_t: f32,
+    music_pause_scale: f32,
+    top_badges_until: Option<Instant>,
+    play_pulse_at: Option<Instant>,
+    chevron_pulse: Option<(i8, Instant)>,
+    thumb_smooth_ratio: Option<f32>,
+    last_fwd_tap: Option<Instant>,
+    last_rew_tap: Option<Instant>,
 
     // Smooth seekbar & volume dragging state (zero snap-back, coalesced decoder scrub)
     is_dragging_seek: bool,
@@ -429,9 +412,19 @@ impl PlayerView {
             music_shuffle: false,
             music_repeat: true,
             music_ended_idle: false,
+            music_album_focus: false,
             last_activity: Instant::now(),
             osd: None,
             canvas_drag: None,
+            chrome_alpha: 1.0,
+            album_focus_t: 0.0,
+            music_pause_scale: 1.0,
+            top_badges_until: None,
+            play_pulse_at: None,
+            chevron_pulse: None,
+            thumb_smooth_ratio: None,
+            last_fwd_tap: None,
+            last_rew_tap: None,
             is_dragging_seek: false,
             seek_hover_ratio: None,
             seek_drag_ratio: None,
@@ -484,7 +477,10 @@ impl PlayerView {
                     break;
                 }
                 let sleep_ms: Option<u64> = try_read_view(loop_win, &this, cx, |view, _| {
-                    let has_osd = view.osd.is_some();
+                    if view.has_active_motion() {
+                        return Some(16);
+                    }
+                    let has_osd = view.osd.is_some() || view.top_badges_until.is_some();
                     if !view.snapshot.has_media {
                         if has_osd { Some(250) } else { None }
                     } else if view.snapshot.is_paused {
@@ -614,6 +610,8 @@ impl PlayerView {
                                         &view.snapshot.file_path,
                                         view.snapshot.duration,
                                     );
+                                    // Flash HW+ / HDR10 / HQ top badges for 2.6s once video stream metadata is live!
+                                    view.flash_top_badges();
                                 }
                             }
 
@@ -654,6 +652,10 @@ impl PlayerView {
                         && osd.shown_at.elapsed() > Duration::from_millis(1500)
                     {
                         view.osd = None;
+                        changed = true;
+                    }
+
+                    if view.step_ui_motion() {
                         changed = true;
                     }
 
@@ -860,6 +862,9 @@ impl PlayerView {
         self.thumbnailer.clear();
         self.thumb_bound_key = None;
         self.music_ended_idle = false;
+        self.music_album_focus = false;
+        self.album_focus_t = 0.0;
+        self.top_badges_until = None;
         self.is_dragging_seek = false;
         self.seek_drag_ratio = None;
         self.seek_hover_ratio = None;
@@ -956,10 +961,16 @@ impl PlayerView {
         self.is_dragging_seek = false;
         self.seek_drag_ratio = None;
         self.seek_hover_ratio = None;
+        self.thumb_smooth_ratio = None;
         self.seek_settle_target = None;
+        self.last_fwd_tap = None;
+        self.last_rew_tap = None;
         self.bitrate_history.reset();
         self.read_history.reset();
         self.buffer_history.reset();
+        if !audio_only {
+            self.flash_top_badges();
+        }
 
         eng.load_file(trimmed, resume);
 
@@ -999,6 +1010,8 @@ impl PlayerView {
 
     /// Toggles pause cleanly, or replays from track start if a song/album finished with Repeat OFF!
     fn toggle_play_or_replay(&mut self, cx: &mut Context<Self>) {
+        self.play_pulse_at = Some(Instant::now());
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
         if self.music_ended_idle {
             let idx = self
                 .playlist_index
@@ -1489,13 +1502,428 @@ impl PlayerView {
     }
 
     fn video_side_cluster_width(dock_w: f32) -> f32 {
-        if dock_w < 460.0 {
-            112.0
-        } else if dock_w < 560.0 {
-            152.0
-        } else {
-            196.0
+        if dock_w < 460.0 { 112.0 } else { 146.0 }
+    }
+
+    /// Triggers a 2.6s transient optical telemetry toast (`HW+`, `HDR10`, `HQ`) in the Video Top Bar
+    /// that smoothly dissolves away so the cinema title bar stays uncluttered during viewing.
+    fn flash_top_badges(&mut self) {
+        self.top_badges_until = Some(Instant::now() + Duration::from_millis(2600));
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+    }
+
+    fn transient_badge_alpha(&self) -> f32 {
+        let Some(until) = self.top_badges_until else {
+            return 0.0;
+        };
+        let now = Instant::now();
+        if now >= until {
+            return 0.0;
         }
+        let rem_ms = until.duration_since(now).as_secs_f32() * 1000.0;
+        (rem_ms / 420.0).clamp(0.0, 1.0)
+    }
+
+    fn target_video_chrome_alpha(&self) -> f32 {
+        if self.show_chrome
+            || self.snapshot.is_paused
+            || self.drawer_open
+            || self.active_popover != ActivePopover::None
+        {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn has_active_motion(&self) -> bool {
+        let now = Instant::now();
+        let target_chrome = self.target_video_chrome_alpha();
+        if self.snapshot.has_media
+            && !self.snapshot.is_audio_only
+            && (self.chrome_alpha - target_chrome).abs() > 0.006
+        {
+            return true;
+        }
+        let target_focus = if self.music_album_focus { 1.0 } else { 0.0 };
+        if self.snapshot.is_audio_only && (self.album_focus_t - target_focus).abs() > 0.006 {
+            return true;
+        }
+        let target_pause_scale = if self.snapshot.is_paused { 0.935 } else { 1.0 };
+        if self.snapshot.is_audio_only
+            && (self.music_pause_scale - target_pause_scale).abs() > 0.004
+        {
+            return true;
+        }
+        if let Some(target_r) = self.seek_drag_ratio.or(self.seek_hover_ratio)
+            && self
+                .thumb_smooth_ratio
+                .is_none_or(|cur| (cur - target_r).abs() > 0.003)
+        {
+            return true;
+        }
+        if self
+            .play_pulse_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(190))
+        {
+            return true;
+        }
+        if self
+            .chevron_pulse
+            .is_some_and(|(_, t)| now.duration_since(t) < Duration::from_millis(230))
+        {
+            return true;
+        }
+        if let Some(until) = self.top_badges_until
+            && until <= now + Duration::from_millis(450)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Advances all active UI micro-animations by one 60Hz exponential-ease frame, returning `true`
+    /// if any visual value changed. Immediately settles to `0` wakeups/sec once targets converge.
+    fn step_ui_motion(&mut self) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+
+        let target_chrome = self.target_video_chrome_alpha();
+        if (self.chrome_alpha - target_chrome).abs() > 0.006 {
+            self.chrome_alpha += (target_chrome - self.chrome_alpha) * 0.28;
+            if (self.chrome_alpha - target_chrome).abs() <= 0.008 {
+                self.chrome_alpha = target_chrome;
+            }
+            changed = true;
+        } else if (self.chrome_alpha - target_chrome).abs() > 0.0 {
+            self.chrome_alpha = target_chrome;
+            changed = true;
+        }
+
+        let target_focus = if self.music_album_focus { 1.0 } else { 0.0 };
+        if (self.album_focus_t - target_focus).abs() > 0.006 {
+            self.album_focus_t += (target_focus - self.album_focus_t) * 0.26;
+            if (self.album_focus_t - target_focus).abs() <= 0.008 {
+                self.album_focus_t = target_focus;
+            }
+            changed = true;
+        } else if (self.album_focus_t - target_focus).abs() > 0.0 {
+            self.album_focus_t = target_focus;
+            changed = true;
+        }
+
+        let target_pause_scale = if self.snapshot.is_paused { 0.935 } else { 1.0 };
+        if (self.music_pause_scale - target_pause_scale).abs() > 0.004 {
+            self.music_pause_scale += (target_pause_scale - self.music_pause_scale) * 0.24;
+            if (self.music_pause_scale - target_pause_scale).abs() <= 0.005 {
+                self.music_pause_scale = target_pause_scale;
+            }
+            changed = true;
+        }
+
+        if let Some(target_r) = self.seek_drag_ratio.or(self.seek_hover_ratio) {
+            let next_r = match self.thumb_smooth_ratio {
+                Some(cur) if (cur - target_r).abs() > 0.003 => cur + (target_r - cur) * 0.38,
+                _ => target_r,
+            };
+            if self
+                .thumb_smooth_ratio
+                .is_none_or(|c| (c - next_r).abs() > 0.001)
+            {
+                self.thumb_smooth_ratio = Some(next_r);
+                changed = true;
+            }
+        } else if self.thumb_smooth_ratio.take().is_some() {
+            changed = true;
+        }
+
+        if let Some(t) = self.play_pulse_at {
+            if now.duration_since(t) >= Duration::from_millis(190) {
+                self.play_pulse_at = None;
+            }
+            changed = true;
+        }
+
+        if let Some((_, t)) = self.chevron_pulse {
+            if now.duration_since(t) >= Duration::from_millis(230) {
+                self.chevron_pulse = None;
+            }
+            changed = true;
+        }
+
+        if let Some(until) = self.top_badges_until {
+            if now >= until {
+                self.top_badges_until = None;
+                changed = true;
+            } else if until <= now + Duration::from_millis(450) {
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    fn hero_play_spring_scale(&self) -> f32 {
+        let Some(t) = self.play_pulse_at else {
+            return 1.0;
+        };
+        let p = (t.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+        if p < 0.35 {
+            1.0 - 0.10 * (p / 0.35)
+        } else if p < 0.75 {
+            0.90 + 0.14 * ((p - 0.35) / 0.40)
+        } else {
+            1.04 - 0.04 * ((p - 0.75) / 0.25)
+        }
+    }
+
+    fn chevron_nudge_dx(&self, dir: i8) -> f32 {
+        let Some((active_dir, t)) = self.chevron_pulse else {
+            return 0.0;
+        };
+        if active_dir != dir {
+            return 0.0;
+        }
+        let p = (t.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+        let wave = (p * std::f32::consts::PI).sin();
+        f32::from(dir) * 4.2 * wave
+    }
+
+    fn handle_forward_tap(&mut self, cx: &mut Context<Self>) {
+        self.chevron_pulse = Some((1, Instant::now()));
+        let now = Instant::now();
+        let rapid = self
+            .last_fwd_tap
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(950));
+        self.last_fwd_tap = Some(now);
+
+        let Some(eng) = self.engine() else {
+            return;
+        };
+        let sp = self.snapshot.speed;
+        let lang = self.config.lang();
+
+        if !rapid && (sp - 1.0).abs() < 0.03 {
+            eng.seek_relative(10.0);
+            self.show_osd(icons::FORWARD, lang.tr("快进 +10 秒", "Forward +10 s"), cx);
+        } else {
+            let next = if sp < 0.97 {
+                1.0
+            } else if (sp - 1.0).abs() < 0.06 {
+                1.2
+            } else if (sp - 1.2).abs() < 0.08 {
+                1.5
+            } else if (sp - 1.5).abs() < 0.12 {
+                2.0
+            } else {
+                1.0
+            };
+            eng.set_speed(next);
+            self.snapshot.speed = next;
+            if (next - 1.0).abs() < 0.01 {
+                self.show_osd(
+                    icons::FORWARD,
+                    lang.tr("倍速 1.0× (正常)", "Speed 1.0× (Normal)"),
+                    cx,
+                );
+            }
+        }
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+        cx.notify();
+    }
+
+    fn handle_rewind_tap(&mut self, cx: &mut Context<Self>) {
+        self.chevron_pulse = Some((-1, Instant::now()));
+        let now = Instant::now();
+        let rapid = self
+            .last_rew_tap
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(950));
+        self.last_rew_tap = Some(now);
+
+        let Some(eng) = self.engine() else {
+            return;
+        };
+        let sp = self.snapshot.speed;
+        let lang = self.config.lang();
+
+        if !rapid && (sp - 1.0).abs() < 0.03 {
+            eng.seek_relative(-10.0);
+            self.show_osd(icons::REWIND, lang.tr("快退 -10 秒", "Rewind -10 s"), cx);
+        } else {
+            let next = if sp > 1.8 {
+                1.5
+            } else if sp > 1.35 {
+                1.2
+            } else if sp > 1.05 {
+                1.0
+            } else if (sp - 1.0).abs() < 0.06 {
+                0.8
+            } else if (sp - 0.8).abs() < 0.08 {
+                0.5
+            } else {
+                1.0
+            };
+            eng.set_speed(next);
+            self.snapshot.speed = next;
+            if (next - 1.0).abs() < 0.01 {
+                self.show_osd(
+                    icons::REWIND,
+                    lang.tr("倍速 1.0× (正常)", "Speed 1.0× (Normal)"),
+                    cx,
+                );
+            }
+        }
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+        cx.notify();
+    }
+
+    fn reset_playback_speed(&mut self, cx: &mut Context<Self>) {
+        if (self.snapshot.speed - 1.0).abs() > 0.01
+            && let Some(eng) = self.engine()
+        {
+            eng.set_speed(1.0);
+            self.snapshot.speed = 1.0;
+            let msg = self
+                .config
+                .lang()
+                .tr("倍速 1.0× (正常)", "Speed 1.0× (Normal)");
+            self.show_osd(icons::PLAY, msg, cx);
+            cx.notify();
+        }
+    }
+
+    fn render_hero_play_button(
+        &self,
+        id: &'static str,
+        base_sz: f32,
+        icon_sz: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let spring = self.hero_play_spring_scale();
+        let sz = (base_sz * spring).round();
+        let ic_sz = (icon_sz * spring).round();
+        let is_paused = self.snapshot.is_paused;
+
+        div()
+            .w(px(base_sz + 4.0))
+            .h(px(base_sz + 4.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .w(px(sz))
+                    .h(px(sz))
+                    .rounded(px(sz * 0.5))
+                    .bg(rgb(ACCENT_AMBER))
+                    .hover(|st| st.bg(rgb(0xFFC46B)))
+                    .border_1()
+                    .border_color(rgba(0xFFE2_A8B8))
+                    .shadow(subtle_shadow())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_paused, |b| b.pl(px(1.5)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_play_or_replay(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(icon(
+                        if is_paused { icons::PLAY } else { icons::PAUSE },
+                        ic_sz,
+                        rgb(ACCENT_INK),
+                    )),
+            )
+    }
+
+    fn render_speed_transport_button(
+        &self,
+        id: &'static str,
+        is_forward: bool,
+        btn_h: f32,
+        icon_sz: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sp = self.snapshot.speed;
+        let active_speed = ((is_forward && sp > 1.03) || (!is_forward && sp < 0.97)).then_some(sp);
+        let dx = self.chevron_nudge_dx(if is_forward { 1 } else { -1 });
+        let glyph = if is_forward {
+            icons::FORWARD
+        } else {
+            icons::REWIND
+        };
+
+        div()
+            .id(id)
+            .cursor_pointer()
+            .h(px(btn_h))
+            .when(active_speed.is_none(), |b| b.w(px(btn_h)))
+            .when(active_speed.is_some(), |b| {
+                b.px(px(6.5))
+                    .bg(rgba(0xFFB5_4726))
+                    .border_1()
+                    .border_color(rgba(0xFFB5_478C))
+            })
+            .rounded(px(8.0))
+            .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(2.5))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if is_forward {
+                        this.handle_forward_tap(cx);
+                    } else {
+                        this.handle_rewind_tap(cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.reset_playback_speed(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .when_some(active_speed, |el, val| {
+                let label = if ((val * 10.0).round() - val * 10.0).abs() < 0.05 {
+                    format!("{val:.1}×")
+                } else {
+                    format!("{val:.2}×")
+                };
+                el.when(!is_forward, |r| {
+                    r.child(icon(icons::REWIND, 11.0, rgb(ACCENT_AMBER)))
+                })
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ACCENT_AMBER))
+                        .child(SharedString::from(label)),
+                )
+                .when(is_forward, |r| {
+                    r.child(icon(icons::FORWARD, 11.0, rgb(ACCENT_AMBER)))
+                })
+            })
+            .when(active_speed.is_none(), |el| {
+                el.child(
+                    div()
+                        .ml(px(dx))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(glyph, icon_sz, rgba(0xFFFF_FFE6))),
+                )
+            })
     }
 
     /// Exact pixel-accurate seekbar ratio for BOTH Video OSC and Responsive Music Mode.
@@ -1890,6 +2318,10 @@ impl PlayerView {
                 } else if self.show_stats {
                     self.show_stats = false;
                     cx.notify();
+                } else if self.snapshot.is_audio_only && self.music_album_focus {
+                    self.music_album_focus = false;
+                    let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+                    cx.notify();
                 } else if self.is_pip {
                     self.toggle_pip(window, cx);
                 } else if window.is_fullscreen() {
@@ -1983,6 +2415,7 @@ impl PlayerView {
                     self.config.hq_mode = hq;
                     save_config(&self.config);
                     self.snapshot.hq_mode = hq;
+                    self.flash_top_badges();
                     self.show_osd(
                         if hq {
                             icons::HQ_OPTICAL_ON
@@ -2662,12 +3095,15 @@ impl PlayerView {
             None
         };
 
+        let badge_alpha = self.transient_badge_alpha();
+
         div()
             .absolute()
-            .top_0()
+            .top(px(-10.0 * (1.0 - self.chrome_alpha)))
             .left_0()
             .right_0()
             .h(px(88.0))
+            .opacity(self.chrome_alpha)
             .bg(linear_gradient(
                 180.0,
                 linear_color_stop(rgba(0x080A_0FC0), 0.0),
@@ -2734,92 +3170,80 @@ impl PlayerView {
                                         .child(SharedString::from(ch)),
                                 )
                             })
-                            // Leica-style Optical Viewfinder Telemetry Micro-Badges (HW+ · HDR10 · HQ · Speed)
-                            .when(!self.is_pip && self.snapshot.is_zero_copy(), |row| {
+                            // Transient 2.6s Optical Telemetry Toast Badges (HW+ · HDR10 · HQ)
+                            // Appear ONLY on media load / HQ toggle, then dissolve cleanly to 0% clutter!
+                            .when(!self.is_pip && badge_alpha > 0.01, |row| {
                                 row.child(
                                     div()
-                                        .px(px(5.5))
-                                        .h(px(18.0))
-                                        .rounded(px(4.0))
-                                        .bg(rgba(0x0E12_1BD9))
-                                        .border_1()
-                                        .border_color(rgba(0x34D3_9966))
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.5))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0x34D399))
-                                        .child(icon(icons::HW_CHIP, 11.0, rgb(0x34D399)))
-                                        .child("HW+"),
+                                        .gap(px(6.0))
+                                        .opacity(badge_alpha)
+                                        .when(self.snapshot.is_zero_copy(), |b| {
+                                            b.child(
+                                                div()
+                                                    .px(px(5.5))
+                                                    .h(px(18.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0x0E12_1BD9))
+                                                    .border_1()
+                                                    .border_color(rgba(0x34D3_9966))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.5))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0x34D399))
+                                                    .child(icon(
+                                                        icons::HW_CHIP,
+                                                        11.0,
+                                                        rgb(0x34D399),
+                                                    ))
+                                                    .child("HW+"),
+                                            )
+                                        })
+                                        .when(self.snapshot.is_hdr(), |b| {
+                                            b.child(
+                                                div()
+                                                    .px(px(5.5))
+                                                    .h(px(18.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0xFFB5_4722))
+                                                    .border_1()
+                                                    .border_color(rgba(0xFFB5_4780))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(ACCENT_AMBER))
+                                                    .child("HDR10"),
+                                            )
+                                        })
+                                        .when(self.snapshot.hq_mode, |b| {
+                                            b.child(
+                                                div()
+                                                    .px(px(5.5))
+                                                    .h(px(18.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0xFFB5_4722))
+                                                    .border_1()
+                                                    .border_color(rgba(0xFFB5_4780))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(ACCENT_AMBER))
+                                                    .child(icon(
+                                                        icons::HQ_OPTICAL_ON,
+                                                        10.5,
+                                                        rgb(ACCENT_AMBER),
+                                                    ))
+                                                    .child("HQ"),
+                                            )
+                                        }),
                                 )
-                            })
-                            .when(!self.is_pip && self.snapshot.is_hdr(), |row| {
-                                row.child(
-                                    div()
-                                        .px(px(5.5))
-                                        .h(px(18.0))
-                                        .rounded(px(4.0))
-                                        .bg(rgba(0xFFB5_4722))
-                                        .border_1()
-                                        .border_color(rgba(0xFFB5_4780))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(ACCENT_AMBER))
-                                        .child("HDR10"),
-                                )
-                            })
-                            .when(!self.is_pip && self.snapshot.hq_mode, |row| {
-                                row.child(
-                                    div()
-                                        .px(px(5.5))
-                                        .h(px(18.0))
-                                        .rounded(px(4.0))
-                                        .bg(rgba(0xFFB5_4722))
-                                        .border_1()
-                                        .border_color(rgba(0xFFB5_4780))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(3.0))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(ACCENT_AMBER))
-                                        .child(icon(icons::HQ_OPTICAL_ON, 10.5, rgb(ACCENT_AMBER)))
-                                        .child("HQ"),
-                                )
-                            })
-                            .when(
-                                !self.is_pip && (self.snapshot.speed - 1.0).abs() > 0.01,
-                                |row| {
-                                    let sp = format!("{:.2}×", self.snapshot.speed)
-                                        .trim_end_matches("0×")
-                                        .to_string();
-                                    let label = if sp.ends_with('×') {
-                                        sp
-                                    } else if sp.ends_with('.') {
-                                        format!("{sp}0×")
-                                    } else {
-                                        format!("{sp}×")
-                                    };
-                                    row.child(
-                                        div()
-                                            .px(px(5.5))
-                                            .h(px(18.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(0xFFFF_FF14))
-                                            .border_1()
-                                            .border_color(rgba(0xFFFF_FF2E))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .child(SharedString::from(label)),
-                                    )
-                                },
-                            ),
+                            }),
                     )
                     // Right: PiP exit pill + Caption cluster (STRICTLY OUTSIDE Drag!)
                     .child(
@@ -2934,10 +3358,11 @@ impl PlayerView {
 
         div()
             .absolute()
-            .bottom_0()
+            .bottom(px(-12.0 * (1.0 - self.chrome_alpha)))
             .left_0()
             .right_0()
-            .h(px(if self.is_pip { 104.0 } else { 132.0 }))
+            .h(px(if self.is_pip { 108.0 } else { 138.0 }))
+            .opacity(self.chrome_alpha)
             .flex()
             .items_end()
             .justify_center()
@@ -3044,73 +3469,21 @@ impl PlayerView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(6.0))
+                                    .gap(px(8.0))
                                     .when(!self.is_pip, |row| {
-                                        row.child(
-                                            ib("seek-back", icons::REWIND, 20.0, false)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        if let Some(eng) = this.engine() {
-                                                            eng.seek_relative(-10.0);
-                                                            let msg = this
-                                                                .config
-                                                                .lang()
-                                                                .tr("-10 秒", "-10 s");
-                                                            this.show_osd(icons::REWIND, msg, cx);
-                                                        }
-                                                        cx.stop_propagation();
-                                                    }),
-                                                ),
-                                        )
+                                        row.child(self.render_speed_transport_button(
+                                            "seek-back",
+                                            false,
+                                            34.0,
+                                            17.5,
+                                            cx,
+                                        ))
                                     })
-                                    .child(
-                                        div()
-                                            .id("play-btn")
-                                            .cursor_pointer()
-                                            .w(px(44.0))
-                                            .h(px(44.0))
-                                            .rounded(px(22.0))
-                                            .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(s.is_paused, |b| b.pl(px(2.0)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.toggle_play_or_replay(cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .child(icon(
-                                                if s.is_paused {
-                                                    icons::PLAY
-                                                } else {
-                                                    icons::PAUSE
-                                                },
-                                                20.0,
-                                                rgb(TEXT_PRIMARY),
-                                            )),
-                                    )
+                                    .child(self.render_hero_play_button("play-btn", 44.0, 21.0, cx))
                                     .when(!self.is_pip, |row| {
-                                        row.child(
-                                            ib("seek-fwd", icons::FORWARD, 20.0, false)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        if let Some(eng) = this.engine() {
-                                                            eng.seek_relative(10.0);
-                                                            let msg = this
-                                                                .config
-                                                                .lang()
-                                                                .tr("+10 秒", "+10 s");
-                                                            this.show_osd(icons::FORWARD, msg, cx);
-                                                        }
-                                                        cx.stop_propagation();
-                                                    }),
-                                                ),
-                                        )
+                                        row.child(self.render_speed_transport_button(
+                                            "seek-fwd", true, 34.0, 17.5, cx,
+                                        ))
                                     }),
                             )
                             .when(!self.is_pip, |el| {
@@ -3120,7 +3493,7 @@ impl PlayerView {
                                         .flex()
                                         .items_center()
                                         .justify_end()
-                                        .gap(px(1.5))
+                                        .gap(px(2.5))
                                         .child(
                                             ib(
                                                 "tracks-btn",
@@ -3141,71 +3514,6 @@ impl PlayerView {
                                                 }),
                                             ),
                                         )
-                                        .when(dock_w >= 560.0, |r| {
-                                            let hq_on = s.hq_mode;
-                                            r.child(
-                                                ib(
-                                                    "osc-hq-btn",
-                                                    if hq_on {
-                                                        icons::HQ_OPTICAL_ON
-                                                    } else {
-                                                        icons::HQ_OPTICAL
-                                                    },
-                                                    17.0,
-                                                    hq_on,
-                                                )
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        if let Some(eng) = this.engine() {
-                                                            let hq = eng.toggle_hq_mode();
-                                                            this.config.hq_mode = hq;
-                                                            save_config(&this.config);
-                                                            this.snapshot.hq_mode = hq;
-                                                            let lang = this.config.lang();
-                                                            this.show_osd(
-                                                                if hq {
-                                                                    icons::HQ_OPTICAL_ON
-                                                                } else {
-                                                                    icons::HQ_OPTICAL
-                                                                },
-                                                                if hq {
-                                                                    lang.tr(
-                                                                        "画质：影院 HQ",
-                                                                        "Quality: Cinema HQ",
-                                                                    )
-                                                                } else {
-                                                                    lang.tr(
-                                                                        "画质：极速零拷贝",
-                                                                        "Quality: Fast Zero-Copy",
-                                                                    )
-                                                                },
-                                                                cx,
-                                                            );
-                                                        }
-                                                        cx.stop_propagation();
-                                                    }),
-                                                ),
-                                            )
-                                            .child(
-                                                ib("osc-capture-btn", icons::CAPTURE, 16.5, false)
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            if let Some(eng) = this.engine() {
-                                                                let msg = eng
-                                                                    .screenshot(this.config.lang());
-                                                                this.show_osd(
-                                                                    icons::CAPTURE,
-                                                                    msg,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                            cx.stop_propagation();
-                                                        }),
-                                                    ),
-                                            )
-                                        })
                                         .child(
                                             ib(
                                                 "osc-drawer-btn",
@@ -3334,8 +3642,11 @@ impl PlayerView {
                                                 .request_and_get(hover_secs, duration);
 
                                             if let Some(frame_img) = thumb {
+                                                let smooth_hr =
+                                                    self.thumb_smooth_ratio.unwrap_or(hr);
                                                 let card_w = 168.0_f32;
-                                                let card_left = (hr * seek_track_w - card_w * 0.5)
+                                                let card_left = (smooth_hr * seek_track_w
+                                                    - card_w * 0.5)
                                                     .clamp(0.0, (seek_track_w - card_w).max(0.0));
                                                 bar.child(
                                                     div()
@@ -3546,21 +3857,23 @@ impl PlayerView {
             (true, false) => s.album.clone(),
             (true, true) => SharedString::new_static(lang.tr("本地音频", "Local Audio")),
         };
-        let spec_line = s.audio_spec_line(lang);
-        let art_sz = if s.is_paused {
-            (ml.art_max * 0.94).round()
-        } else {
-            ml.art_max
-        };
+        let focus_t = self.album_focus_t;
+        let focus_art_max = (win_h - 86.0).min(win_w - 64.0).clamp(160.0, 560.0);
+        let base_art_max = ml.art_max + (focus_art_max - ml.art_max) * focus_t;
+        let art_sz = (base_art_max * self.music_pause_scale).round();
+        let art_radius = ml.art_radius + 6.0 * focus_t;
+        let show_art = ml.show_art || focus_t > 0.05;
+        let chrome_opacity = (1.0 - focus_t * 1.15).clamp(0.0, 1.0);
         let track_thick = self.is_dragging_seek || self.seek_hover_ratio.is_some();
 
         let ib = |id: &'static str, path: &'static str, sz: f32, active: bool| {
             div()
                 .id(id)
                 .cursor_pointer()
-                .w(px(ml.btn_sz))
-                .h(px(ml.btn_sz))
-                .rounded(px(10.0))
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded(px(8.0))
+                .when(active, |st| st.bg(rgba(0xFFB5_471F)))
                 .hover(|st| st.bg(rgba(0xFFFF_FF18)))
                 .flex()
                 .items_center()
@@ -3585,7 +3898,7 @@ impl PlayerView {
             .flex_col()
             .bg(linear_gradient(
                 165.0,
-                linear_color_stop(rgb(0x161824), 0.0),
+                linear_color_stop(rgb(0x141722), 0.0),
                 linear_color_stop(rgb(CANVAS_VOID), 1.0),
             ))
             .on_mouse_down(
@@ -3617,7 +3930,7 @@ impl PlayerView {
                     cx.notify();
                 }),
             )
-            // Fixed 36px Top Row (`←` Back & Win11 Caption Buttons ALWAYS mounted so clicking from outside window border never misses!)
+            // Fixed 36px Top Row (`←` Back & Win11 Caption Buttons)
             .child(
                 div()
                     .h(px(36.0))
@@ -3626,12 +3939,12 @@ impl PlayerView {
                     .pl(px(8.0))
                     .flex()
                     .items_center()
-                    .opacity(if show_controls {
+                    .opacity(if show_controls && focus_t < 0.7 {
                         1.0
                     } else if window.is_fullscreen() {
                         0.0
                     } else {
-                        0.42
+                        0.38
                     })
                     .child(
                         div()
@@ -3664,41 +3977,45 @@ impl PlayerView {
                     )
                     .child(self.render_caption_buttons(window, cx)),
             )
-            // Centered Single-Column Immersive Music Stage (Cohesive at ANY size up to 4K!)
+            // Centered Immersive Stage: Click Album Cover to toggle Pure Album-Centric Minimal Stage!
             .child(
                 div()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .pb(px(ml.stage_pb))
+                    .pb(px(ml.stage_pb * (1.0 - focus_t)))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
                     .child(
                         div()
-                            .w(px(ml.col_w))
                             .flex()
                             .flex_col()
                             .items_center()
-                            // Album Cover (scales smoothly from 72px -> 232px -> 400px on 4K maximized!)
-                            .when(ml.show_art, |col| {
+                            .when(show_art, |col| {
                                 col.child(
                                     div()
-                                        .w(px(ml.art_max))
-                                        .h(px(ml.art_max))
-                                        .mb(px(ml.art_mb))
+                                        .w(px(base_art_max))
+                                        .h(px(base_art_max))
+                                        .mb(px(ml.art_mb * (1.0 - focus_t)))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .child(
                                             div()
+                                                .id("music-album-cover")
+                                                .cursor_pointer()
                                                 .w(px(art_sz))
                                                 .h(px(art_sz))
-                                                .rounded(px(ml.art_radius))
+                                                .rounded(px(art_radius))
                                                 .overflow_hidden()
                                                 .border_1()
-                                                .border_color(rgba(0xFFFF_FF16))
+                                                .border_color(if focus_t > 0.5 {
+                                                    rgba(0xFFB5_4738)
+                                                } else {
+                                                    rgba(0xFFFF_FF1A)
+                                                })
                                                 .shadow(elevated_shadow())
                                                 .bg(linear_gradient(
                                                     150.0,
@@ -3708,377 +4025,559 @@ impl PlayerView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.music_album_focus =
+                                                            !this.music_album_focus;
+                                                        let _ = this
+                                                            .wake_tx
+                                                            .try_send(WakeSignal::StateChanged);
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }),
+                                                )
                                                 .when_some(self.album_art.clone(), |box_el, art| {
                                                     box_el.child(
                                                         img(ImageSource::Image(art))
                                                             .size_full()
+                                                            .rounded(px(art_radius))
                                                             .object_fit(gpui::ObjectFit::Cover),
                                                     )
                                                 })
                                                 .when(self.album_art.is_none(), |box_el| {
                                                     box_el.child(icon(
                                                         icons::MUSIC,
-                                                        (art_sz * 0.28).clamp(28.0, 96.0),
-                                                        rgba(0xFFFF_FF40),
+                                                        (art_sz * 0.28).clamp(28.0, 112.0),
+                                                        rgba(0xFFB5_4766),
                                                     ))
                                                 }),
                                         ),
                                 )
                             })
-                            // Song Title + Artist · Album (widened centered container prevents left-clipping on long titles!)
-                            .child({
+                            // Title + Unified Darkroom Optical Control Capsule (dissolves cleanly in Album Focus Mode!)
+                            .when(chrome_opacity > 0.01, |col| {
                                 let title_box_w = (win_w - 72.0).clamp(ml.col_w, 680.0);
-                                div()
-                                    .w(px(title_box_w))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_center()
-                                            .font(self.display_font.clone())
-                                            .text_size(px(ml.title_sz))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_center()
-                                            .text_size(px(ml.sub_sz))
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .truncate()
-                                            .child(subtitle),
-                                    )
-                            })
-                            // Seek Row (Always gently visible even in immersive idle)
-                            .child(
-                                div()
-                                    .mt(px(ml.seek_mt))
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(MUSIC_SEEK_GAP))
-                                    .text_size(px(ml.time_sz))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(
-                                        div()
-                                            .w(px(ml.time_col_w))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .justify_end()
-                                            .child(cur_str),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("music-seek-hit")
-                                            .cursor_pointer()
-                                            .flex_1()
-                                            .h(px(22.0))
-                                            .flex()
-                                            .items_center()
-                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                                if !*hovered && !this.is_dragging_seek {
-                                                    this.seek_hover_ratio = None;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .on_mouse_move(cx.listener(
-                                                |this, ev: &MouseMoveEvent, window, cx| {
-                                                    if this.is_dragging_seek {
-                                                        return;
-                                                    }
-                                                    let vp = window.viewport_size();
-                                                    this.seek_hover_ratio =
-                                                        Some(this.seek_ratio_from_window_x(
-                                                            f32::from(vp.width),
-                                                            f32::from(vp.height),
-                                                            f32::from(ev.position.x),
-                                                        ));
-                                                    this.wake_chrome(cx);
-                                                    cx.notify();
-                                                },
-                                            ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(
-                                                    |this, ev: &MouseDownEvent, window, cx| {
-                                                        let vp = window.viewport_size();
-                                                        let rel = this.seek_ratio_from_window_x(
-                                                            f32::from(vp.width),
-                                                            f32::from(vp.height),
-                                                            f32::from(ev.position.x),
-                                                        );
-                                                        this.begin_seek_drag(rel, cx);
-                                                        cx.stop_propagation();
-                                                    },
-                                                ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .relative()
-                                                    .w_full()
-                                                    .h(px(if track_thick { 5.5 } else { 4.5 }))
-                                                    .rounded(px(3.0))
-                                                    .bg(rgba(0xFFFF_FF2B))
-                                                    .child(
-                                                        div()
-                                                            .h_full()
-                                                            .w(gpui::relative(display_pct))
-                                                            .rounded(px(3.0))
-                                                            .bg(rgb(ACCENT_AMBER)),
-                                                    )
-                                                    .when(track_thick, |bar| {
-                                                        bar.child(
-                                                            div()
-                                                                .absolute()
-                                                                .top(px(-3.5))
-                                                                .left(gpui::relative(display_pct))
-                                                                .ml(px(-6.5))
-                                                                .w(px(13.0))
-                                                                .h(px(13.0))
-                                                                .rounded(px(6.5))
-                                                                .bg(rgb(0xFFFFFF))
-                                                                .shadow(subtle_shadow()),
-                                                        )
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div().w(px(ml.time_col_w)).flex_shrink_0().child(rem_str),
-                                    ),
-                            )
-                            // Transport Row + Aligned Volume Row + Cohesive Spec Line (fixed slot height = zero jump on auto-hide!)
-                            .child(
-                                div()
-                                    .mt(px(ml.ctrl_mt))
-                                    .w_full()
-                                    .min_h(px(ml.controls_slot_height()))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(ml.ctrl_gap))
-                                    .when(show_controls, |ctrl| {
-                                        ctrl.child(
-                                            div()
-                                                .w_full()
-                                                .px(px(6.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    ib(
-                                                        "m-shuffle-btn",
-                                                        icons::SHUFFLE,
-                                                        ml.mode_icon_sz,
-                                                        self.music_shuffle,
-                                                    )
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.music_shuffle =
-                                                                !this.music_shuffle;
-                                                            cx.stop_propagation();
-                                                            cx.notify();
-                                                        }),
-                                                    ),
-                                                )
-                                                .child(
-                                                    ib(
-                                                        "m-prev-btn",
-                                                        icons::PREV,
-                                                        ml.prev_next_sz,
-                                                        false,
-                                                    )
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.play_playlist_delta(-1, cx);
-                                                            cx.stop_propagation();
-                                                        }),
-                                                    ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("m-play-btn")
-                                                        .cursor_pointer()
-                                                        .w(px(ml.play_sz))
-                                                        .h(px(ml.play_sz))
-                                                        .rounded(px(ml.play_sz * 0.5))
-                                                        .bg(rgb(0xFFFFFF))
-                                                        .hover(|st| st.bg(rgb(0xE8EEF5)))
-                                                        .shadow(subtle_shadow())
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .when(s.is_paused, |b| b.pl(px(2.0)))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                this.toggle_play_or_replay(cx);
-                                                                cx.stop_propagation();
-                                                            }),
-                                                        )
-                                                        .child(icon(
-                                                            if s.is_paused {
-                                                                icons::PLAY
-                                                            } else {
-                                                                icons::PAUSE
-                                                            },
-                                                            ml.play_icon_sz,
-                                                            rgb(CANVAS_VOID),
-                                                        )),
-                                                )
-                                                .child(
-                                                    ib(
-                                                        "m-next-btn",
-                                                        icons::NEXT,
-                                                        ml.prev_next_sz,
-                                                        false,
-                                                    )
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.play_playlist_delta(1, cx);
-                                                            cx.stop_propagation();
-                                                        }),
-                                                    ),
-                                                )
-                                                .child(
-                                                    ib(
-                                                        "m-repeat-btn",
-                                                        icons::REPEAT,
-                                                        ml.mode_icon_sz,
-                                                        self.music_repeat,
-                                                    )
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.music_repeat = !this.music_repeat;
-                                                            cx.stop_propagation();
-                                                            cx.notify();
-                                                        }),
-                                                    ),
-                                                ),
-                                        )
-                                        // Aligned Volume Row: Quiet Icon · Slim Clickable/Draggable Bar · Loud Icon
+                                col.child(
+                                    div()
+                                        .opacity(chrome_opacity)
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
                                         .child(
                                             div()
-                                                .w_full()
+                                                .w(px(title_box_w))
                                                 .flex()
+                                                .flex_col()
                                                 .items_center()
-                                                .gap(px(MUSIC_SEEK_GAP))
+                                                .gap(px(3.5))
                                                 .child(
                                                     div()
-                                                        .id("m-mute-btn")
-                                                        .cursor_pointer()
-                                                        .w(px(ml.time_col_w))
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .justify_end()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                if let Some(eng) = this.engine() {
-                                                                    eng.toggle_mute();
-                                                                    this.snapshot.is_muted =
-                                                                        !this.snapshot.is_muted;
-                                                                    cx.notify();
-                                                                }
-                                                                cx.stop_propagation();
-                                                            }),
-                                                        )
-                                                        .child(icon(
-                                                            if s.is_muted || s.volume < 1.0 {
-                                                                icons::VOL_MUTE
-                                                            } else {
-                                                                icons::VOL_LOW
-                                                            },
-                                                            15.0,
-                                                            rgb(TEXT_MUTED),
-                                                        )),
+                                                        .w_full()
+                                                        .text_center()
+                                                        .font(self.display_font.clone())
+                                                        .text_size(px(ml.title_sz))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .truncate()
+                                                        .child(title),
                                                 )
                                                 .child(
                                                     div()
-                                                        .id("music-vol-slider")
-                                                        .cursor_pointer()
-                                                        .flex_1()
-                                                        .h(px(20.0))
-                                                        .flex()
-                                                        .items_center()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(
-                                                                |this,
-                                                                 ev: &MouseDownEvent,
-                                                                 window,
-                                                                 cx| {
-                                                                    this.is_dragging_volume = true;
-                                                                    let vp = window.viewport_size();
-                                                                    this.apply_volume_from_mouse_x(
-                                                                        f32::from(vp.width),
-                                                                        f32::from(vp.height),
-                                                                        f32::from(ev.position.x),
-                                                                        cx,
-                                                                    );
-                                                                    this.wake_chrome(cx);
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .relative()
-                                                                .w_full()
-                                                                .h(px(3.5))
-                                                                .rounded(px(2.0))
-                                                                .bg(rgba(0xFFFF_FF1F))
-                                                                .child(
-                                                                    div()
-                                                                        .h_full()
-                                                                        .w(gpui::relative(
-                                                                            vol_ratio,
-                                                                        ))
-                                                                        .rounded(px(2.0))
-                                                                        .bg(rgba(0xF8FA_FCA6)),
-                                                                ),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(ml.time_col_w))
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .justify_start()
-                                                        .child(icon(
-                                                            icons::VOL_HIGH,
-                                                            15.0,
-                                                            rgb(TEXT_MUTED),
-                                                        )),
+                                                        .w_full()
+                                                        .text_center()
+                                                        .text_size(px(ml.sub_sz))
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .truncate()
+                                                        .child(subtitle),
                                                 ),
                                         )
-                                        // Audio Spec Line tucked cohesively INSIDE the centered column!
-                                        .when(ml.show_spec, |c| {
-                                            c.child(
-                                                div()
-                                                    .mt(px(ml.spec_mt - ml.ctrl_gap))
-                                                    .px(px(10.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(rgba(0xFFFF_FF08))
-                                                    .text_size(px(ml.spec_sz))
-                                                    .text_color(rgba(0x8B94_9ECC))
-                                                    .child(SharedString::from(spec_line)),
-                                            )
-                                        })
-                                    }),
-                            ),
+                                        // Unified Darkroom Optical Capsule (100% consistent with Video OSC!)
+                                        .child(
+                                            div()
+                                                .mt(px(ml.seek_mt))
+                                                .px(px(16.0))
+                                                .pt(px(11.0))
+                                                .pb(px(11.0))
+                                                .rounded(px(12.0))
+                                                .bg(rgba(GLASS_OBSIDIAN))
+                                                .border_1()
+                                                .border_color(rgba(GLASS_BORDER))
+                                                .shadow(subtle_shadow())
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(
+                                                    div()
+                                                        .w(px(ml.col_w))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(ml.ctrl_gap.max(7.0)))
+                                                        // Row 1: Current Time | Amber Seekbar | Remaining Time
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(MUSIC_SEEK_GAP))
+                                                                .text_size(px(ml.time_sz))
+                                                                .text_color(rgb(TEXT_MUTED))
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(ml.time_col_w))
+                                                                        .flex_shrink_0()
+                                                                        .flex()
+                                                                        .justify_end()
+                                                                        .text_color(rgba(
+                                                                            0xFFFF_FFE0,
+                                                                        ))
+                                                                        .child(cur_str),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("music-seek-hit")
+                                                                        .cursor_pointer()
+                                                                        .flex_1()
+                                                                        .h(px(20.0))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .on_hover(cx.listener(
+                                                                            |this,
+                                                                             hovered: &bool,
+                                                                             _,
+                                                                             cx| {
+                                                                                if !*hovered
+                                                                                    && !this
+                                                                                        .is_dragging_seek
+                                                                                {
+                                                                                    this.seek_hover_ratio =
+                                                                                        None;
+                                                                                    cx.notify();
+                                                                                }
+                                                                            },
+                                                                        ))
+                                                                        .on_mouse_move(cx.listener(
+                                                                            |this,
+                                                                             ev: &MouseMoveEvent,
+                                                                             window,
+                                                                             cx| {
+                                                                                if this
+                                                                                    .is_dragging_seek
+                                                                                {
+                                                                                    return;
+                                                                                }
+                                                                                let vp = window
+                                                                                    .viewport_size();
+                                                                                this.seek_hover_ratio =
+                                                                                    Some(
+                                                                                        this.seek_ratio_from_window_x(
+                                                                                            f32::from(
+                                                                                                vp.width,
+                                                                                            ),
+                                                                                            f32::from(
+                                                                                                vp.height,
+                                                                                            ),
+                                                                                            f32::from(
+                                                                                                ev.position
+                                                                                                    .x,
+                                                                                            ),
+                                                                                        ),
+                                                                                    );
+                                                                                this.wake_chrome(cx);
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                |this,
+                                                                                 ev: &MouseDownEvent,
+                                                                                 window,
+                                                                                 cx| {
+                                                                                    let vp = window
+                                                                                        .viewport_size();
+                                                                                    let rel = this
+                                                                                        .seek_ratio_from_window_x(
+                                                                                            f32::from(
+                                                                                                vp.width,
+                                                                                            ),
+                                                                                            f32::from(
+                                                                                                vp.height,
+                                                                                            ),
+                                                                                            f32::from(
+                                                                                                ev.position
+                                                                                                    .x,
+                                                                                            ),
+                                                                                        );
+                                                                                    this.begin_seek_drag(
+                                                                                        rel, cx,
+                                                                                    );
+                                                                                    cx.stop_propagation();
+                                                                                },
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .relative()
+                                                                                .w_full()
+                                                                                .h(px(
+                                                                                    if track_thick {
+                                                                                        5.5
+                                                                                    } else {
+                                                                                        4.0
+                                                                                    },
+                                                                                ))
+                                                                                .rounded(px(3.0))
+                                                                                .bg(rgba(0xFFFF_FF29))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .h_full()
+                                                                                        .w(gpui::relative(
+                                                                                            display_pct,
+                                                                                        ))
+                                                                                        .rounded(px(3.0))
+                                                                                        .bg(rgb(
+                                                                                            ACCENT_AMBER,
+                                                                                        )),
+                                                                                )
+                                                                                .when(
+                                                                                    track_thick,
+                                                                                    |bar| {
+                                                                                        bar.child(
+                                                                                            div()
+                                                                                                .absolute()
+                                                                                                .top(px(
+                                                                                                    -3.25,
+                                                                                                ))
+                                                                                                .left(
+                                                                                                    gpui::relative(
+                                                                                                        display_pct,
+                                                                                                    ),
+                                                                                                )
+                                                                                                .ml(px(
+                                                                                                    -6.0,
+                                                                                                ))
+                                                                                                .w(px(12.0))
+                                                                                                .h(px(12.0))
+                                                                                                .rounded(px(
+                                                                                                    6.0,
+                                                                                                ))
+                                                                                                .bg(rgb(
+                                                                                                    0xFFFFFF,
+                                                                                                ))
+                                                                                                .shadow(
+                                                                                                    subtle_shadow(),
+                                                                                                ),
+                                                                                        )
+                                                                                    },
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(ml.time_col_w))
+                                                                        .flex_shrink_0()
+                                                                        .child(rem_str),
+                                                                ),
+                                                        )
+                                                        // Row 2: Unified Transport (Shuffle · Prev · « · Solid Amber Hero Play · » · Next · Repeat)
+                                                        .when(show_controls, |capsule| {
+                                                            capsule
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .child(
+                                                                            ib(
+                                                                                "m-shuffle-btn",
+                                                                                icons::SHUFFLE,
+                                                                                ml.mode_icon_sz,
+                                                                                self.music_shuffle,
+                                                                            )
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    |this, _, _, cx| {
+                                                                                        this.music_shuffle =
+                                                                                            !this
+                                                                                                .music_shuffle;
+                                                                                        cx.stop_propagation();
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                ),
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            ib(
+                                                                                "m-prev-btn",
+                                                                                icons::PREV,
+                                                                                ml.prev_next_sz,
+                                                                                false,
+                                                                            )
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    |this, _, _, cx| {
+                                                                                        this.play_playlist_delta(
+                                                                                            -1, cx,
+                                                                                        );
+                                                                                        cx.stop_propagation();
+                                                                                    },
+                                                                                ),
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            self.render_speed_transport_button(
+                                                                                "m-rew-btn",
+                                                                                false,
+                                                                                32.0,
+                                                                                16.0,
+                                                                                cx,
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            self.render_hero_play_button(
+                                                                                "m-play-btn",
+                                                                                ml.play_sz,
+                                                                                ml.play_icon_sz,
+                                                                                cx,
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            self.render_speed_transport_button(
+                                                                                "m-fwd-btn",
+                                                                                true,
+                                                                                32.0,
+                                                                                16.0,
+                                                                                cx,
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            ib(
+                                                                                "m-next-btn",
+                                                                                icons::NEXT,
+                                                                                ml.prev_next_sz,
+                                                                                false,
+                                                                            )
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    |this, _, _, cx| {
+                                                                                        this.play_playlist_delta(
+                                                                                            1, cx,
+                                                                                        );
+                                                                                        cx.stop_propagation();
+                                                                                    },
+                                                                                ),
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            ib(
+                                                                                "m-repeat-btn",
+                                                                                icons::REPEAT,
+                                                                                ml.mode_icon_sz,
+                                                                                self.music_repeat,
+                                                                            )
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    |this, _, _, cx| {
+                                                                                        this.music_repeat =
+                                                                                            !this
+                                                                                                .music_repeat;
+                                                                                        cx.stop_propagation();
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                )
+                                                                // Row 3: Unified Single-Mute-Icon Volume Bar + Right Playlist Queue Button
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(MUSIC_SEEK_GAP))
+                                                                        .child(
+                                                                            div()
+                                                                                .id("m-mute-btn")
+                                                                                .cursor_pointer()
+                                                                                .w(px(ml.time_col_w))
+                                                                                .h(px(26.0))
+                                                                                .flex_shrink_0()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_end()
+                                                                                .on_mouse_down(
+                                                                                    MouseButton::Left,
+                                                                                    cx.listener(
+                                                                                        |this,
+                                                                                         _,
+                                                                                         _,
+                                                                                         cx| {
+                                                                                            if let Some(
+                                                                                                eng,
+                                                                                            ) = this
+                                                                                                .engine()
+                                                                                            {
+                                                                                                eng.toggle_mute();
+                                                                                                this.snapshot
+                                                                                                    .is_muted = !this
+                                                                                                    .snapshot
+                                                                                                    .is_muted;
+                                                                                                cx.notify();
+                                                                                            }
+                                                                                            cx.stop_propagation();
+                                                                                        },
+                                                                                    ),
+                                                                                )
+                                                                                .child(icon(
+                                                                                    volume_icon_for(
+                                                                                        s.is_muted,
+                                                                                        s.volume,
+                                                                                    ),
+                                                                                    15.5,
+                                                                                    if s.is_muted {
+                                                                                        rgb(ACCENT_AMBER)
+                                                                                    } else {
+                                                                                        rgba(0xFFFF_FFD9)
+                                                                                    },
+                                                                                )),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .id("music-vol-slider")
+                                                                                .cursor_pointer()
+                                                                                .flex_1()
+                                                                                .h(px(20.0))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .on_mouse_down(
+                                                                                    MouseButton::Left,
+                                                                                    cx.listener(
+                                                                                        |this,
+                                                                                         ev: &MouseDownEvent,
+                                                                                         window,
+                                                                                         cx| {
+                                                                                            this.is_dragging_volume =
+                                                                                                true;
+                                                                                            let vp = window
+                                                                                                .viewport_size();
+                                                                                            this.apply_volume_from_mouse_x(
+                                                                                                f32::from(
+                                                                                                    vp.width,
+                                                                                                ),
+                                                                                                f32::from(
+                                                                                                    vp.height,
+                                                                                                ),
+                                                                                                f32::from(
+                                                                                                    ev.position
+                                                                                                        .x,
+                                                                                                ),
+                                                                                                cx,
+                                                                                            );
+                                                                                            this.wake_chrome(
+                                                                                                cx,
+                                                                                            );
+                                                                                            cx.stop_propagation();
+                                                                                        },
+                                                                                    ),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .relative()
+                                                                                        .w_full()
+                                                                                        .h(px(4.0))
+                                                                                        .rounded(px(
+                                                                                            2.0,
+                                                                                        ))
+                                                                                        .bg(rgba(
+                                                                                            0xFFFF_FF26,
+                                                                                        ))
+                                                                                        .child(
+                                                                                            div()
+                                                                                                .h_full()
+                                                                                                .w(gpui::relative(
+                                                                                                    vol_ratio,
+                                                                                                ))
+                                                                                                .rounded(
+                                                                                                    px(2.0),
+                                                                                                )
+                                                                                                .bg(rgb(
+                                                                                                    0xFFFFFF,
+                                                                                                )),
+                                                                                        ),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .id("m-queue-btn")
+                                                                                .cursor_pointer()
+                                                                                .w(px(ml.time_col_w))
+                                                                                .h(px(26.0))
+                                                                                .flex_shrink_0()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_start()
+                                                                                .on_mouse_down(
+                                                                                    MouseButton::Left,
+                                                                                    cx.listener(
+                                                                                        |this,
+                                                                                         _,
+                                                                                         _,
+                                                                                         cx| {
+                                                                                            this.drawer_tab =
+                                                                                                DrawerTab::Queue;
+                                                                                            this.toggle_drawer(
+                                                                                                cx,
+                                                                                            );
+                                                                                            cx.stop_propagation();
+                                                                                        },
+                                                                                    ),
+                                                                                )
+                                                                                .child(icon(
+                                                                                    icons::CHAPTERS,
+                                                                                    15.5,
+                                                                                    if self
+                                                                                        .drawer_open
+                                                                                    {
+                                                                                        rgb(ACCENT_AMBER)
+                                                                                    } else {
+                                                                                        rgba(0xFFFF_FFB3)
+                                                                                    },
+                                                                                )),
+                                                                        ),
+                                                                )
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                            }),
                     ),
             )
+            // Pure Album-Centric Minimal Stage: 2px whisper-thin bottom amber progress hairline
+            .when(focus_t > 0.05, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .opacity(focus_t * 0.72)
+                        .bg(rgba(0xFFFF_FF14))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(display_pct))
+                                .bg(rgb(ACCENT_AMBER)),
+                        ),
+                )
+            })
+            .when(self.drawer_open, |root| root.child(self.render_right_drawer(cx)))
     }
 
     // =========================================================================
@@ -5204,7 +5703,7 @@ impl PlayerView {
                                 )
                                 .child(self.setting_toggle_row(
                                     "sw-hq",
-                                    icons::SPARKLES,
+                                    icons::HQ_OPTICAL_ON,
                                     lang.tr(
                                         "影院 HQ 画质 (Lanczos + 去色带)",
                                         "Cinema HQ Upscaling (Lanczos + Deband)",
@@ -5219,6 +5718,7 @@ impl PlayerView {
                                             let next = eng.toggle_hq_mode();
                                             this.config.hq_mode = next;
                                             this.snapshot.hq_mode = next;
+                                            this.flash_top_badges();
                                         } else {
                                             this.config.hq_mode = !this.config.hq_mode;
                                         }
@@ -5227,6 +5727,84 @@ impl PlayerView {
                                         cx.stop_propagation();
                                     }),
                                 ))
+                                .when(self.snapshot.has_media && !self.snapshot.is_audio_only, |list| {
+                                    list.child(
+                                        div()
+                                            .id("sw-capture-frame")
+                                            .cursor_pointer()
+                                            .px(px(12.0))
+                                            .py(px(6.5))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(SURFACE_SLATE))
+                                            .hover(|st| st.bg(rgb(SURFACE_RESUME)))
+                                            .border_1()
+                                            .border_color(rgba(0xFFFF_FF0D))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if let Some(eng) = this.engine() {
+                                                        let msg = eng.screenshot(this.config.lang());
+                                                        this.active_popover = ActivePopover::None;
+                                                        this.show_osd(icons::CAPTURE, msg, cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .child(icon(
+                                                        icons::CAPTURE,
+                                                        15.0,
+                                                        rgb(ACCENT_AMBER),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(1.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                                    .child(lang.tr(
+                                                                        "截取当前原画帧",
+                                                                        "Capture Original Video Frame",
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(TEXT_MUTED))
+                                                                    .child(lang.tr(
+                                                                        "保存至 Pictures\\Saker 目录 (快捷键 S)",
+                                                                        "Saves original frame to Pictures\\Saker (Key: S)",
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(2.5))
+                                                    .rounded(px(5.0))
+                                                    .bg(rgba(0xFFB5_4722))
+                                                    .border_1()
+                                                    .border_color(rgba(0xFFB5_4766))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(ACCENT_AMBER))
+                                                    .child(lang.tr("截图", "Capture")),
+                                            ),
+                                    )
+                                })
                                 .child(self.setting_toggle_row(
                                     "sw-dr",
                                     icons::GAUGE,
@@ -6866,11 +7444,11 @@ impl Render for PlayerView {
                             }),
                         ),
                 )
-                .when(show_video_chrome, |v| {
+                .when(show_video_chrome || self.chrome_alpha > 0.01, |v| {
                     v.child(self.render_video_osc(window, cx))
                 })
                 .when(self.drawer_open, |v| v.child(self.render_right_drawer(cx)))
-                .when(show_video_chrome, |v| {
+                .when(show_video_chrome || self.chrome_alpha > 0.01, |v| {
                     v.child(self.render_video_top_bar(window, cx))
                 })
             })
