@@ -15,6 +15,10 @@ if (-not (Test-Path $libmpv)) {
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
+$fxcPath = & (Join-Path $PSScriptRoot "ensure-fxc.ps1")
+$env:GPUI_FXC_PATH = $fxcPath
+Write-Host "Using HLSL compiler GPUI_FXC_PATH = $fxcPath" -ForegroundColor Cyan
+
 Write-Host "Building optimized Saker v$Version release binary..." -ForegroundColor Cyan
 Push-Location $repoRoot
 try {
@@ -24,6 +28,19 @@ try {
 finally {
     Pop-Location
 }
+
+# Strict binary portability & manifest gate:
+# Verify GPUI shaders are 100% precompiled into DXBC bytecode (zero build-machine .hlsl paths)
+# and that saker.manifest (Win10/11 supportedOS + PerMonitorV2) is embedded.
+$builtExe = Join-Path $repoRoot "target\release\saker.exe"
+$exeAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtExe))
+if ($exeAscii.Contains("color_text_raster.hlsl") -or $exeAscii.Contains("src/platform/windows/shaders.hlsl")) {
+    throw "PORTABILITY GATE FAILED: saker.exe still references external .hlsl paths instead of precompiled DXBC!"
+}
+if (-not $exeAscii.Contains("8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a") -or -not $exeAscii.Contains("PerMonitorV2")) {
+    throw "MANIFEST GATE FAILED: saker.manifest (Win10/11 supportedOS + PerMonitorV2) is missing from saker.exe!"
+}
+Write-Host "Verified binary portability gate: precompiled DXBC shaders + Win10/11 manifest OK." -ForegroundColor Green
 
 $isccCandidates = @(
     "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe",

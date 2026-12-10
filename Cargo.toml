@@ -74,10 +74,3 @@ strip = "symbols"
 panic = "abort"
 debug-assertions = false
 overflow-checks = false
-
-# Keep ONLY gpui + gpui-macros using runtime d3dcompiler_47.dll so release builds work without fxc.exe
-[profile.release.package.gpui]
-debug-assertions = true
-
-[profile.release.package.gpui-macros]
-debug-assertions = true

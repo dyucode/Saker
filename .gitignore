@@ -2,6 +2,7 @@
 /dist
 Cargo.lock
 native/**/*.dll
+native/**/*.exe
 native/**/*.lib
 native/**/*.pdb
 native/**/*.7z

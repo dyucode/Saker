@@ -65,6 +65,7 @@ jobs:
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: Saker ${{ steps.ver.outputs.tag }} — Zero-Wakeup 4K HDR10 Cinema & Lossless Music
+          overwrite_files: true
           generate_release_notes: true
           body: |
             ## Highlights
