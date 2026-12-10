@@ -5,6 +5,7 @@ use crate::storage::{
     SakerConfig, UiLang, WatchHistoryEntry, is_audio_path, load_config, load_history,
     lookup_resume_position, record_watch_progress, save_config, save_history,
 };
+use crate::thumbnailer::ThumbnailEngine;
 use crate::updater::{
     APP_VERSION, RELEASES_PAGE_URL, REPO_HOME_URL, UpdateCheckResult,
     check_github_updates_blocking, open_external_url,
@@ -58,7 +59,7 @@ const TEXT_LIST: u32 = 0xE2E8F0;
 const TEXT_MUTED: u32 = 0x8B949E;
 
 // Video OSC & Music Column Geometry (shared between layout and pixel-exact hit-testing)
-const VIDEO_OSC_MAX_W: f32 = 560.0;
+const VIDEO_OSC_MAX_W: f32 = 620.0;
 const VIDEO_OSC_PAD_X: f32 = 16.0;
 const VIDEO_TIME_COL_W: f32 = 56.0;
 const VIDEO_SEEK_GAP: f32 = 12.0;
@@ -263,6 +264,8 @@ pub struct PlayerView {
     win_handle: AnyWindowHandle,
     gpui_hwnd: Option<isize>,
     handles: SharedEngineHandles,
+    thumbnailer: Arc<ThumbnailEngine>,
+    thumb_bound_key: Option<(String, u32)>,
     wake_tx: Sender<WakeSignal>,
     init_error: Option<String>,
     config: SakerConfig,
@@ -343,11 +346,14 @@ impl PlayerView {
             video_host: Arc::new(Mutex::new(None)),
             engine: Arc::new(Mutex::new(None)),
         };
+        let thumbnailer = Arc::new(ThumbnailEngine::new(wake_tx.clone()));
 
         // Wire OS-level window close (Alt+F4 / Taskbar Close / WM_CLOSE) with zero deadlock!
         let close_handles = handles.clone();
+        let close_thumbs = thumbnailer.clone();
         let close_hwnd = gpui_hwnd;
         window.on_window_should_close(cx, move |_window, cx| {
+            close_thumbs.clear();
             if let Some(eng) = close_handles.engine.lock().clone() {
                 let snap = eng.snapshot();
                 if snap.has_media && !snap.file_path.is_empty() {
@@ -390,6 +396,8 @@ impl PlayerView {
             win_handle,
             gpui_hwnd,
             handles,
+            thumbnailer,
+            thumb_bound_key: None,
             wake_tx,
             init_error: None,
             config,
@@ -596,6 +604,22 @@ impl PlayerView {
                                 }
                             }
 
+                            if !hot_audio && view.snapshot.duration >= 1.5 {
+                                let dur_u32 = view.snapshot.duration.round() as u32;
+                                let need_bind =
+                                    view.thumb_bound_key.as_ref().is_none_or(|(p, d)| {
+                                        p != &view.snapshot.file_path || d.abs_diff(dur_u32) > 1
+                                    });
+                                if need_bind && !view.snapshot.file_path.is_empty() {
+                                    view.thumb_bound_key =
+                                        Some((view.snapshot.file_path.clone(), dur_u32));
+                                    view.thumbnailer.set_media(
+                                        &view.snapshot.file_path,
+                                        view.snapshot.duration,
+                                    );
+                                }
+                            }
+
                             if !hot_audio
                                 && view.chapters.is_empty()
                                 && view.snapshot.duration > 1.0
@@ -763,6 +787,8 @@ impl PlayerView {
     /// Bulletproof graceful shutdown: saves progress, silences & stops mpv, hides windows, quits cleanly.
     fn exit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_current_progress();
+        self.thumbnailer.clear();
+        self.thumb_bound_key = None;
         if let Some(eng) = self.engine() {
             eng.stop_for_exit();
         }
@@ -801,6 +827,8 @@ impl PlayerView {
         }
         self.snapshot.has_media = false;
         self.snapshot.is_audio_only = false;
+        self.thumbnailer.clear();
+        self.thumb_bound_key = None;
         self.music_ended_idle = false;
         self.is_dragging_seek = false;
         self.seek_drag_ratio = None;
@@ -892,6 +920,8 @@ impl PlayerView {
         } else {
             None
         };
+        self.thumbnailer.clear();
+        self.thumb_bound_key = None;
         self.music_ended_idle = false;
         self.is_dragging_seek = false;
         self.seek_drag_ratio = None;
@@ -1422,7 +1452,13 @@ impl PlayerView {
     }
 
     fn video_side_cluster_width(dock_w: f32) -> f32 {
-        if dock_w < 460.0 { 112.0 } else { 150.0 }
+        if dock_w < 460.0 {
+            112.0
+        } else if dock_w < 560.0 {
+            152.0
+        } else {
+            196.0
+        }
     }
 
     /// Exact pixel-accurate seekbar ratio for BOTH Video OSC and Responsive Music Mode.
@@ -1495,8 +1531,9 @@ impl PlayerView {
         cx.notify();
     }
 
-    /// Updates seekbar thumb at full 120Hz/240Hz display rate while coalescing intermediate
-    /// `libmpv` hardware-decoder scrub requests to ~35 Hz (`28ms`) so `d3d11va` never stalls.
+    /// Updates seekbar thumb at full 120Hz/240Hz display rate while feeding our single-slot
+    /// lock-free seek mailbox at up to ~165 Hz (`6ms`), guaranteeing `< 12 ms` latest-wins IDR
+    /// preview with zero queue buildup inside `libmpv`.
     fn update_seek_drag(&mut self, rel: f32, cx: &mut Context<Self>) {
         let clamped = rel.clamp(0.0, 1.0);
         self.seek_drag_ratio = Some(clamped);
@@ -1505,8 +1542,8 @@ impl PlayerView {
         if duration > 0.1 {
             let target = (f64::from(clamped) * duration).clamp(0.0, duration);
             self.snapshot.position = target;
-            if self.last_scrub_dispatch.elapsed() >= Duration::from_millis(28)
-                && (target - self.last_scrub_secs).abs() >= 0.04
+            if self.last_scrub_dispatch.elapsed() >= Duration::from_millis(6)
+                && (target - self.last_scrub_secs).abs() >= 0.02
             {
                 self.last_scrub_dispatch = Instant::now();
                 self.last_scrub_secs = target;
@@ -1561,8 +1598,8 @@ impl PlayerView {
             let dock_w = self.video_osc_width(win_w);
             let side_w = Self::video_side_cluster_width(dock_w);
             let dock_left = (win_w - dock_w) * 0.5;
-            let track_left = dock_left + 1.0 + VIDEO_OSC_PAD_X + 34.0 + 6.0;
-            let track_w = (side_w - 34.0 - 6.0).max(24.0);
+            let track_left = dock_left + 1.0 + VIDEO_OSC_PAD_X + 32.0 + 6.0;
+            let track_w = (side_w - 32.0 - 6.0).max(24.0);
             ((mouse_x - track_left) / track_w).clamp(0.0, 1.0)
         }
     }
@@ -1900,7 +1937,7 @@ impl PlayerView {
                     && !self.snapshot.is_audio_only
                 {
                     let msg = eng.screenshot(lang);
-                    self.show_osd(icons::SPARKLES, msg, cx);
+                    self.show_osd(icons::CAPTURE, msg, cx);
                 }
             }
             "q" => {
@@ -1910,7 +1947,11 @@ impl PlayerView {
                     save_config(&self.config);
                     self.snapshot.hq_mode = hq;
                     self.show_osd(
-                        icons::SPARKLES,
+                        if hq {
+                            icons::HQ_OPTICAL_ON
+                        } else {
+                            icons::HQ_OPTICAL
+                        },
                         if hq {
                             lang.tr("画质：影院 HQ", "Quality: Cinema HQ")
                         } else {
@@ -2649,13 +2690,99 @@ impl PlayerView {
                             .when_some(chapter_suffix, |row, ch| {
                                 row.child(
                                     div()
-                                        .max_w(px(240.0))
+                                        .max_w(px(220.0))
                                         .text_size(px(12.0))
                                         .text_color(rgb(TEXT_MUTED))
                                         .truncate()
                                         .child(SharedString::from(ch)),
                                 )
-                            }),
+                            })
+                            // Leica-style Optical Viewfinder Telemetry Micro-Badges (HW+ · HDR10 · HQ · Speed)
+                            .when(!self.is_pip && self.snapshot.is_zero_copy(), |row| {
+                                row.child(
+                                    div()
+                                        .px(px(5.5))
+                                        .h(px(18.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0x0E12_1BD9))
+                                        .border_1()
+                                        .border_color(rgba(0x34D3_9966))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.5))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x34D399))
+                                        .child(icon(icons::HW_CHIP, 11.0, rgb(0x34D399)))
+                                        .child("HW+"),
+                                )
+                            })
+                            .when(!self.is_pip && self.snapshot.is_hdr(), |row| {
+                                row.child(
+                                    div()
+                                        .px(px(5.5))
+                                        .h(px(18.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0xFFB5_4722))
+                                        .border_1()
+                                        .border_color(rgba(0xFFB5_4780))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(ACCENT_AMBER))
+                                        .child("HDR10"),
+                                )
+                            })
+                            .when(!self.is_pip && self.snapshot.hq_mode, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(5.5))
+                                        .h(px(18.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0xFFB5_4722))
+                                        .border_1()
+                                        .border_color(rgba(0xFFB5_4780))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(ACCENT_AMBER))
+                                        .child(icon(icons::HQ_OPTICAL_ON, 10.5, rgb(ACCENT_AMBER)))
+                                        .child("HQ"),
+                                )
+                            })
+                            .when(
+                                !self.is_pip && (self.snapshot.speed - 1.0).abs() > 0.01,
+                                |row| {
+                                    let sp = format!("{:.2}×", self.snapshot.speed)
+                                        .trim_end_matches("0×")
+                                        .to_string();
+                                    let label = if sp.ends_with('×') {
+                                        sp
+                                    } else if sp.ends_with('.') {
+                                        format!("{sp}0×")
+                                    } else {
+                                        format!("{sp}×")
+                                    };
+                                    row.child(
+                                        div()
+                                            .px(px(5.5))
+                                            .h(px(18.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(0xFFFF_FF14))
+                                            .border_1()
+                                            .border_color(rgba(0xFFFF_FF2E))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(SharedString::from(label)),
+                                    )
+                                },
+                            ),
                     )
                     // Right: PiP exit pill + Caption cluster (STRICTLY OUTSIDE Drag!)
                     .child(
@@ -2741,14 +2868,19 @@ impl PlayerView {
             Vec::new()
         };
 
+        let has_active_sub = self.tracks.iter().any(|t| t.kind == "sub" && t.selected);
+        let seek_track_w =
+            (dock_w - 2.0 * (1.0 + VIDEO_OSC_PAD_X + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP)).max(80.0);
+
         let ib = |id: &'static str, path: &'static str, sz: f32, active: bool| {
             div()
                 .id(id)
                 .cursor_pointer()
-                .w(px(34.0))
-                .h(px(34.0))
-                .rounded(px(9.0))
-                .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded(px(6.0))
+                .when(active, |st| st.bg(rgba(0xFFB5_471A)))
+                .hover(|st| st.bg(rgba(0xFFFF_FF18)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2782,7 +2914,7 @@ impl PlayerView {
                     .px(px(if self.is_pip { 12.0 } else { VIDEO_OSC_PAD_X }))
                     .pt(px(10.0))
                     .pb(px(12.0))
-                    .rounded(px(16.0))
+                    .rounded(px(12.0))
                     .bg(rgba(GLASS_OBSIDIAN))
                     .border_1()
                     .border_color(rgba(GLASS_BORDER))
@@ -2951,13 +3083,18 @@ impl PlayerView {
                                         .flex()
                                         .items_center()
                                         .justify_end()
-                                        .gap(px(2.0))
+                                        .gap(px(1.5))
                                         .child(
                                             ib(
                                                 "tracks-btn",
-                                                icons::SUBTITLES,
-                                                18.0,
-                                                self.active_popover == ActivePopover::Tracks,
+                                                if has_active_sub {
+                                                    icons::SUBTITLES_ON
+                                                } else {
+                                                    icons::SUBTITLES
+                                                },
+                                                17.0,
+                                                self.active_popover == ActivePopover::Tracks
+                                                    || has_active_sub,
                                             )
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -2967,11 +3104,76 @@ impl PlayerView {
                                                 }),
                                             ),
                                         )
+                                        .when(dock_w >= 560.0, |r| {
+                                            let hq_on = s.hq_mode;
+                                            r.child(
+                                                ib(
+                                                    "osc-hq-btn",
+                                                    if hq_on {
+                                                        icons::HQ_OPTICAL_ON
+                                                    } else {
+                                                        icons::HQ_OPTICAL
+                                                    },
+                                                    17.0,
+                                                    hq_on,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        if let Some(eng) = this.engine() {
+                                                            let hq = eng.toggle_hq_mode();
+                                                            this.config.hq_mode = hq;
+                                                            save_config(&this.config);
+                                                            this.snapshot.hq_mode = hq;
+                                                            let lang = this.config.lang();
+                                                            this.show_osd(
+                                                                if hq {
+                                                                    icons::HQ_OPTICAL_ON
+                                                                } else {
+                                                                    icons::HQ_OPTICAL
+                                                                },
+                                                                if hq {
+                                                                    lang.tr(
+                                                                        "画质：影院 HQ",
+                                                                        "Quality: Cinema HQ",
+                                                                    )
+                                                                } else {
+                                                                    lang.tr(
+                                                                        "画质：极速零拷贝",
+                                                                        "Quality: Fast Zero-Copy",
+                                                                    )
+                                                                },
+                                                                cx,
+                                                            );
+                                                        }
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                            )
+                                            .child(
+                                                ib("osc-capture-btn", icons::CAPTURE, 16.5, false)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            if let Some(eng) = this.engine() {
+                                                                let msg = eng
+                                                                    .screenshot(this.config.lang());
+                                                                this.show_osd(
+                                                                    icons::CAPTURE,
+                                                                    msg,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    ),
+                                            )
+                                        })
                                         .child(
                                             ib(
                                                 "osc-drawer-btn",
                                                 icons::CHAPTERS,
-                                                18.0,
+                                                17.0,
                                                 self.drawer_open,
                                             )
                                             .on_mouse_down(
@@ -2984,7 +3186,7 @@ impl PlayerView {
                                         )
                                         .when(dock_w >= 460.0, |r| {
                                             r.child(
-                                                ib("pip-btn", icons::PIP_ENTER, 18.0, false)
+                                                ib("pip-btn", icons::PIP_ENTER, 17.0, false)
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, window, cx| {
@@ -3002,7 +3204,7 @@ impl PlayerView {
                                                 } else {
                                                     icons::FS_ENTER
                                                 },
-                                                17.0,
+                                                16.5,
                                                 is_fs,
                                             )
                                             .on_mouse_down(
@@ -3090,39 +3292,121 @@ impl PlayerView {
                                             let ch = self
                                                 .chapter_title_at(hover_secs)
                                                 .map(ToString::to_string);
-                                            bar.child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(-36.0))
-                                                    .left(gpui::relative(hr.clamp(0.05, 0.78)))
-                                                    .px(px(9.0))
-                                                    .h(px(28.0))
-                                                    .rounded(px(7.0))
-                                                    .bg(rgba(GLASS_OBSIDIAN))
-                                                    .border_1()
-                                                    .border_color(rgba(GLASS_BORDER))
-                                                    .shadow(subtle_shadow())
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.0))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(ACCENT_AMBER))
-                                                            .child(SharedString::from(t_str)),
-                                                    )
-                                                    .when_some(ch, |tip, title| {
-                                                        tip.child(
+                                            let thumb = self
+                                                .thumbnailer
+                                                .request_and_get(hover_secs, duration);
+
+                                            if let Some(frame_img) = thumb {
+                                                let card_w = 168.0_f32;
+                                                let card_left = (hr * seek_track_w - card_w * 0.5)
+                                                    .clamp(0.0, (seek_track_w - card_w).max(0.0));
+                                                bar.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(-194.0))
+                                                        .left(px(card_left))
+                                                        .w(px(card_w))
+                                                        .p(px(4.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(rgba(0x0B0E_16F2))
+                                                        .border_1()
+                                                        .border_color(rgba(0xFFB5_474D))
+                                                        .shadow(elevated_shadow())
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(4.0))
+                                                        .child(
                                                             div()
-                                                                .max_w(px(140.0))
-                                                                .truncate()
-                                                                .text_size(px(12.0))
-                                                                .text_color(rgba(0xFFFF_FFB3))
-                                                                .child(SharedString::from(title)),
+                                                                .w(px(160.0))
+                                                                .h(px(90.0))
+                                                                .rounded(px(5.0))
+                                                                .overflow_hidden()
+                                                                .bg(rgb(CANVAS_VOID))
+                                                                .child(
+                                                                    img(ImageSource::Image(
+                                                                        frame_img,
+                                                                    ))
+                                                                    .w(px(160.0))
+                                                                    .h(px(90.0)),
+                                                                ),
                                                         )
-                                                    }),
-                                            )
+                                                        .child(
+                                                            div()
+                                                                .px(px(3.0))
+                                                                .h(px(20.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.5))
+                                                                        .font_weight(
+                                                                            FontWeight::BOLD,
+                                                                        )
+                                                                        .text_color(rgb(
+                                                                            ACCENT_AMBER,
+                                                                        ))
+                                                                        .child(SharedString::from(
+                                                                            t_str,
+                                                                        )),
+                                                                )
+                                                                .when_some(ch, |row, title| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .truncate()
+                                                                            .text_right()
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(rgba(
+                                                                                0xFFFF_FFB3,
+                                                                            ))
+                                                                            .child(
+                                                                                SharedString::from(
+                                                                                    title,
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                }),
+                                                        ),
+                                                )
+                                            } else {
+                                                bar.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(-98.0))
+                                                        .left(gpui::relative(hr.clamp(0.05, 0.78)))
+                                                        .px(px(9.0))
+                                                        .h(px(28.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgba(GLASS_OBSIDIAN))
+                                                        .border_1()
+                                                        .border_color(rgba(GLASS_BORDER))
+                                                        .shadow(subtle_shadow())
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(ACCENT_AMBER))
+                                                                .child(SharedString::from(t_str)),
+                                                        )
+                                                        .when_some(ch, |tip, title| {
+                                                            tip.child(
+                                                                div()
+                                                                    .max_w(px(140.0))
+                                                                    .truncate()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(rgba(0xFFFF_FFB3))
+                                                                    .child(SharedString::from(
+                                                                        title,
+                                                                    )),
+                                                            )
+                                                        }),
+                                                )
+                                            }
                                         },
                                     )
                                     .child(

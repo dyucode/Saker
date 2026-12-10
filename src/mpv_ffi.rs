@@ -20,9 +20,26 @@ pub const MPV_EVENT_SHUTDOWN: c_int = 1;
 pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
+pub const MPV_EVENT_SEEK: c_int = 20;
+pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
 pub const MPV_END_FILE_REASON_EOF: c_int = 0;
+
+// `mpv/render.h` ABI constants for offscreen thumbnail & custom render contexts
+pub const MPV_RENDER_PARAM_INVALID: c_int = 0;
+pub const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
+pub const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
+pub const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
+pub const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
+pub const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
+pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
+
+#[repr(C)]
+pub struct MpvRenderParam {
+    pub param_type: c_int,
+    pub data: *mut c_void,
+}
 
 #[repr(C)]
 pub struct MpvEvent {
@@ -71,7 +88,14 @@ pub struct MpvLib {
         unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
     pub mpv_get_property_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
     pub mpv_observe_property: unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int,
+    pub mpv_command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
     pub mpv_command_async: unsafe extern "C" fn(*mut c_void, u64, *const *const c_char) -> c_int,
+    pub mpv_render_context_create:
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const MpvRenderParam) -> c_int,
+    pub mpv_render_context_render:
+        unsafe extern "C" fn(*mut c_void, *const MpvRenderParam) -> c_int,
+    pub mpv_render_context_update: unsafe extern "C" fn(*mut c_void) -> u64,
+    pub mpv_render_context_free: unsafe extern "C" fn(*mut c_void),
 }
 
 // SAFETY: `MpvLib` holds only immutable function pointers into a loaded DLL (`Library`)
@@ -178,9 +202,29 @@ impl MpvLib {
                 mpv_observe_property,
                 unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int
             ),
+            mpv_command: load_sym!(
+                mpv_command,
+                unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int
+            ),
             mpv_command_async: load_sym!(
                 mpv_command_async,
                 unsafe extern "C" fn(*mut c_void, u64, *const *const c_char) -> c_int
+            ),
+            mpv_render_context_create: load_sym!(
+                mpv_render_context_create,
+                unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const MpvRenderParam) -> c_int
+            ),
+            mpv_render_context_render: load_sym!(
+                mpv_render_context_render,
+                unsafe extern "C" fn(*mut c_void, *const MpvRenderParam) -> c_int
+            ),
+            mpv_render_context_update: load_sym!(
+                mpv_render_context_update,
+                unsafe extern "C" fn(*mut c_void) -> u64
+            ),
+            mpv_render_context_free: load_sym!(
+                mpv_render_context_free,
+                unsafe extern "C" fn(*mut c_void)
             ),
             _lib: lib,
         })
@@ -240,6 +284,35 @@ impl MpvLib {
         }
         // SAFETY: `ptrs` is a NUL-terminated array of valid C string pointers outliving the call.
         unsafe { (self.mpv_command_async)(handle, 0, ptrs.as_ptr()) };
+    }
+
+    /// Zero-allocation synchronous command dispatch for dedicated background worker threads.
+    /// # Safety
+    /// `handle` must be a valid, initialized `mpv_handle`.
+    pub unsafe fn command_cstr_sync(&self, handle: *mut c_void, args: &[&CStr]) -> c_int {
+        let mut ptrs = [std::ptr::null::<c_char>(); 8];
+        if args.len() >= ptrs.len() {
+            return -1;
+        }
+        for (i, a) in args.iter().enumerate() {
+            ptrs[i] = a.as_ptr();
+        }
+        // SAFETY: `ptrs` is a NUL-terminated array of valid C string pointers outliving the synchronous call.
+        unsafe { (self.mpv_command)(handle, ptrs.as_ptr()) }
+    }
+
+    /// Synchronous command dispatch for dedicated background worker threads (e.g. isolated thumbnailer).
+    /// # Safety
+    /// `handle` must be a valid, initialized `mpv_handle`.
+    pub unsafe fn command_sync(&self, handle: *mut c_void, args: &[&str]) -> c_int {
+        let c_args: Vec<CString> = args.iter().filter_map(|s| CString::new(*s).ok()).collect();
+        if c_args.len() != args.len() {
+            return -1;
+        }
+        let mut ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        // SAFETY: `ptrs` is a NUL-terminated array of valid C string pointers outliving the synchronous call.
+        unsafe { (self.mpv_command)(handle, ptrs.as_ptr()) }
     }
 
     /// # Safety

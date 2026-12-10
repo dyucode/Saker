@@ -2,10 +2,12 @@
 
 mod artwork;
 mod icons;
+mod keyframe_index;
 mod mpv_ffi;
 mod player;
 mod single_instance;
 mod storage;
+mod thumbnailer;
 mod ui;
 mod updater;
 mod video_host;

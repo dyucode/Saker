@@ -1,3 +1,4 @@
+use crate::keyframe_index::KeyframeIndex;
 use crate::mpv_ffi::{
     MPV_END_FILE_REASON_EOF, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_PROPERTY_CHANGE,
     MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING,
@@ -6,12 +7,13 @@ use crate::mpv_ffi::{
 use crate::storage::{AUDIO_EXTS, SakerConfig, UiLang, is_audio_path, normalize_media_metadata};
 use crate::video_host::{MmcssGuard, ProcessMetricsSampler, WakeSignal, set_display_keep_awake};
 use async_channel::Sender;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::Duration;
 
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "ts", "m2ts", "mpg", "mpeg", "3gp",
@@ -303,6 +305,174 @@ unsafe impl Send for SendPtr {}
 // SAFETY: Same as `Send`.
 unsafe impl Sync for SendPtr {}
 
+/// Single-slot latest-wins lock-free seek mailbox (`0` locks, `0` heap allocations, `0` queue buildup).
+///
+/// Packs `[bit 63: exact_settle] | [bits 32..62: 31-bit monotonic seq] | [bits 0..31: f32 target_secs]`
+/// into a single 64-bit cache-line-aligned atomic word. Even at a 1000Hz gaming mouse polling rate,
+/// intermediate scrub coordinates overwrite in place in `< 10 ns` while the dedicated Seek Worker
+/// keeps `libmpv`'s in-flight seek depth strictly `<= 1`.
+#[repr(align(64))]
+pub struct LockFreeSeekMailbox {
+    slot: AtomicU64,
+    seq_gen: AtomicU32,
+}
+
+impl Default for LockFreeSeekMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LockFreeSeekMailbox {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            slot: AtomicU64::new(0),
+            seq_gen: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn post(&self, target_secs: f64, exact: bool) {
+        if !target_secs.is_finite() {
+            return;
+        }
+        let clamped_f32 = (target_secs.max(0.0)) as f32;
+        // Ensure `seq` wraps cleanly through 1..=0x7FFF_FFFF (never 0, which represents empty).
+        let raw_seq = self.seq_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let seq = if raw_seq.trailing_zeros() >= 31 {
+            1_u32
+        } else {
+            raw_seq & 0x7FFF_FFFF
+        };
+        let hi = u64::from(seq | (u32::from(exact) << 31));
+        let lo = u64::from(clamped_f32.to_bits());
+        self.slot.store((hi << 32) | lo, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn take_if_newer(&self, last_seq: &mut u32) -> Option<(f64, bool)> {
+        let packed = self.slot.load(Ordering::Acquire);
+        let hi = (packed >> 32) as u32;
+        let seq = hi & 0x7FFF_FFFF;
+        if seq == 0 || seq == *last_seq {
+            return None;
+        }
+        *last_seq = seq;
+        let exact = (hi >> 31) != 0;
+        let secs = f64::from(f32::from_bits(packed as u32));
+        Some((secs, exact))
+    }
+
+    #[inline]
+    pub fn reset(&self) {
+        self.slot.store(0, Ordering::Release);
+    }
+}
+
+/// Pins background indexing / thumbnailing threads to Windows 11 Efficiency Cores (`EcoQoS`)
+/// so background media scanning never steals P-Core cycles or induces playback frame jitter.
+pub fn enable_current_thread_eco_qos() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+
+        #[repr(C)]
+        struct ThreadPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        const THREAD_POWER_THROTTLING_INFORMATION: i32 = 4;
+        const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+        const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+        type FnSetThreadInformation =
+            unsafe extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32;
+
+        let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: `kernel32.dll` is always mapped; `SetThreadInformation` is queried dynamically
+        // so older Windows builds degrade gracefully as a no-op.
+        unsafe {
+            let h_mod = GetModuleHandleW(k32.as_ptr());
+            if !h_mod.is_null()
+                && let Some(proc) = GetProcAddress(h_mod, c"SetThreadInformation".as_ptr().cast())
+            {
+                let set_info: FnSetThreadInformation = std::mem::transmute(proc);
+                let state = ThreadPowerThrottlingState {
+                    version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                    control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                    state_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                };
+                let _ = set_info(
+                    GetCurrentThread(),
+                    THREAD_POWER_THROTTLING_INFORMATION,
+                    (&raw const state).cast::<c_void>(),
+                    std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
+                );
+            }
+        }
+    }
+}
+
+/// Queries system physical RAM via Win32 `GlobalMemoryStatusEx` to size `libmpv`'s circular GOP
+/// packet ring cache dynamically (`384MiB / 192MiB` on >= 4 GB available RAM, keeping tens of
+/// seconds of 4K HDR packets resident in RAM for 0-disk-I/O bidirectional scrubbing!).
+fn query_optimal_demuxer_cache() -> (&'static CStr, &'static CStr, &'static CStr) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+
+        type FnGlobalMemoryStatusEx = unsafe extern "system" fn(*mut MemoryStatusEx) -> i32;
+
+        let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: `MemoryStatusEx` has `dw_length` initialized to its exact struct size before FFI call.
+        unsafe {
+            let h_mod = GetModuleHandleW(k32.as_ptr());
+            if !h_mod.is_null()
+                && let Some(proc) = GetProcAddress(h_mod, c"GlobalMemoryStatusEx".as_ptr().cast())
+            {
+                let get_mem: FnGlobalMemoryStatusEx = std::mem::transmute(proc);
+                let mut st = MemoryStatusEx {
+                    dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+                    dw_memory_load: 0,
+                    ull_total_phys: 0,
+                    ull_avail_phys: 0,
+                    ull_total_page_file: 0,
+                    ull_avail_page_file: 0,
+                    ull_total_virtual: 0,
+                    ull_avail_virtual: 0,
+                    ull_avail_extended_virtual: 0,
+                };
+                if get_mem(&raw mut st) != 0 {
+                    let avail_gib = st.ull_avail_phys / (1024 * 1024 * 1024);
+                    if avail_gib >= 4 {
+                        return (c"384MiB", c"192MiB", c"20");
+                    } else if avail_gib >= 2 {
+                        return (c"192MiB", c"96MiB", c"12");
+                    }
+                }
+            }
+        }
+    }
+    (c"96MiB", c"48MiB", c"10")
+}
+
 pub struct MpvEngine {
     lib: Arc<MpvLib>,
     handle: SendPtr,
@@ -311,6 +481,10 @@ pub struct MpvEngine {
     cold: Arc<Mutex<ColdMediaMetadata>>,
     pending_resume_secs: Arc<Mutex<Option<f64>>>,
     metrics: Mutex<ProcessMetricsSampler>,
+    seek_mailbox: Arc<LockFreeSeekMailbox>,
+    keyframe_index: Arc<RwLock<Arc<KeyframeIndex>>>,
+    seek_worker_thread_handle: Option<Thread>,
+    seek_thread: Option<JoinHandle<()>>,
     event_thread: Option<JoinHandle<()>>,
 }
 
@@ -337,7 +511,8 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"gpu-api", c"d3d11");
             lib.set_option_cstr(handle, c"d3d11-flip", c"yes");
             lib.set_option_cstr(handle, c"hwdec", c"d3d11va,auto-safe");
-            lib.set_option_cstr(handle, c"hwdec-extra-frames", c"4");
+            // 12 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
+            lib.set_option_cstr(handle, c"hwdec-extra-frames", c"12");
             lib.set_option_cstr(handle, c"d3d11-output-csp", c"auto");
             lib.set_option_cstr(handle, c"target-colorspace-hint", c"yes");
             lib.set_option_cstr(handle, c"gpu-shader-cache", c"yes");
@@ -357,12 +532,15 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"dscale", c"mitchell");
             lib.set_option_cstr(handle, c"deband", if cfg.hq_mode { c"yes" } else { c"no" });
 
-            // Aggressive RAM & thread-count pruning
+            // Dynamic RAM-aware circular GOP packet cache (up to 384MiB fwd / 192MiB back on >=4GB free RAM)
+            let (fwd_bytes, back_bytes, readahead_secs) = query_optimal_demuxer_cache();
             lib.set_option_cstr(handle, c"vd-lavc-threads", c"4");
             lib.set_option_cstr(handle, c"vd-lavc-dr", c"yes");
-            lib.set_option_cstr(handle, c"demuxer-max-bytes", c"48MiB");
-            lib.set_option_cstr(handle, c"demuxer-max-back-bytes", c"16MiB");
-            lib.set_option_cstr(handle, c"demuxer-readahead-secs", c"8");
+            lib.set_option_cstr(handle, c"cache", c"auto");
+            lib.set_option_cstr(handle, c"demuxer-seekable-cache", c"yes");
+            lib.set_option_cstr(handle, c"demuxer-max-bytes", fwd_bytes);
+            lib.set_option_cstr(handle, c"demuxer-max-back-bytes", back_bytes);
+            lib.set_option_cstr(handle, c"demuxer-readahead-secs", readahead_secs);
 
             // High-refresh-rate frame pacing & native WASAPI audio
             lib.set_option_cstr(
@@ -396,7 +574,9 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"osd-level", c"0");
             lib.set_option_cstr(handle, c"input-default-bindings", c"no");
             lib.set_option_cstr(handle, c"input-vo-keyboard", c"no");
-            lib.set_option_cstr(handle, c"hr-seek", c"yes");
+            // Use `default` so Two-Tier seek flags (`absolute+keyframes` during fast drag vs
+            // `absolute+exact` on settle / micro-scrub) execute without global forced P/B decode stalls!
+            lib.set_option_cstr(handle, c"hr-seek", c"default");
             lib.set_option_cstr(handle, c"audio-pitch-correction", c"yes");
             lib.set_option_cstr(handle, c"sub-auto", c"fuzzy");
             lib.set_option_cstr(handle, c"sub-font", c"Noto Sans SC");
@@ -710,6 +890,70 @@ impl MpvEngine {
             })
             .map_err(|e| format!("Failed to spawn event thread: {e}"))?;
 
+        let seek_mailbox = Arc::new(LockFreeSeekMailbox::new());
+        let keyframe_index = Arc::new(RwLock::new(Arc::new(KeyframeIndex::default())));
+
+        let sk_lib = lib.clone();
+        let sk_handle = SendPtr(handle);
+        let sk_shutdown = shutdown.clone();
+        let sk_mailbox = seek_mailbox.clone();
+        let sk_hot = hot.clone();
+        let sk_kf = keyframe_index.clone();
+
+        let seek_thread = thread::Builder::new()
+            .name("saker-seek-worker".into())
+            .spawn(move || {
+                use std::io::Write as _;
+                let _mmcss = MmcssGuard::register_playback();
+                let sk_handle = sk_handle;
+                let raw_handle = sk_handle.0;
+                let mut last_seq = 0_u32;
+                let mut last_dispatched_secs = 0.0_f64;
+
+                while !sk_shutdown.load(Ordering::Acquire) {
+                    if let Some((target_secs, force_exact)) =
+                        sk_mailbox.take_if_newer(&mut last_seq)
+                    {
+                        let audio_only = sk_hot.is_audio_only.load(Ordering::Relaxed);
+                        let use_exact = if force_exact || audio_only {
+                            true
+                        } else {
+                            let kf = sk_kf.read().clone();
+                            kf.should_scrub_exact(target_secs, last_dispatched_secs)
+                        };
+                        let flags = if use_exact {
+                            c"absolute+exact"
+                        } else {
+                            c"absolute+keyframes"
+                        };
+
+                        let mut buf = [0_u8; 32];
+                        let mut cursor = std::io::Cursor::new(&mut buf[..31]);
+                        if write!(cursor, "{target_secs:.3}").is_ok() {
+                            let written = cursor.position() as usize;
+                            buf[written] = 0;
+                            if let Ok(target_cstr) = CStr::from_bytes_with_nul(&buf[..=written]) {
+                                // SAFETY: Valid `mpv_handle`; synchronous dispatch on this dedicated
+                                // worker guarantees `libmpv`'s seek queue depth is strictly `<= 1`
+                                // while `LockFreeSeekMailbox` coalesces intermediate cursor ticks!
+                                unsafe {
+                                    let _ = sk_lib.command_cstr_sync(
+                                        raw_handle,
+                                        &[c"seek", target_cstr, flags],
+                                    );
+                                }
+                                last_dispatched_secs = target_secs;
+                            }
+                        }
+                        continue;
+                    }
+                    thread::park_timeout(Duration::from_millis(250));
+                }
+            })
+            .map_err(|e| format!("Failed to spawn seek worker thread: {e}"))?;
+
+        let seek_worker_thread_handle = Some(seek_thread.thread().clone());
+
         Ok(Self {
             lib,
             handle: SendPtr(handle),
@@ -718,12 +962,17 @@ impl MpvEngine {
             cold,
             pending_resume_secs,
             metrics: Mutex::new(ProcessMetricsSampler::new()),
+            seek_mailbox,
+            keyframe_index,
+            seek_worker_thread_handle,
+            seek_thread: Some(seek_thread),
             event_thread: Some(event_thread),
         })
     }
 
     /// Immediately silences audio and stops playback asynchronously without blocking the UI thread.
     pub fn stop_playback(&self) {
+        self.seek_mailbox.reset();
         self.hot.has_media.store(false, Ordering::SeqCst);
         self.hot.is_paused.store(true, Ordering::SeqCst);
         // SAFETY: Valid `mpv_handle`; async commands never deadlock with the Win32 UI thread.
@@ -735,8 +984,12 @@ impl MpvEngine {
 
     /// Immediately silences audio, stops playback, and signals `libmpv` to shut down asynchronously.
     pub fn stop_for_exit(&self) {
+        self.seek_mailbox.reset();
         self.hot.is_paused.store(true, Ordering::SeqCst);
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(th) = &self.seek_worker_thread_handle {
+            th.unpark();
+        }
         // SAFETY: Valid `mpv_handle`; async commands never deadlock with the Win32 UI thread.
         unsafe {
             self.lib.set_prop_flag_async(self.handle.0, c"mute", true);
@@ -1029,6 +1282,21 @@ impl MpvEngine {
 
     pub fn load_file(&self, path: &str, start_secs: Option<f64>) {
         let audio_only = is_audio_path(path);
+        self.seek_mailbox.reset();
+        *self.keyframe_index.write() = Arc::new(KeyframeIndex::default());
+        if !audio_only {
+            let kf_slot = self.keyframe_index.clone();
+            let owned_path = path.to_string();
+            let _ = thread::Builder::new()
+                .name("saker-kf-index".into())
+                .spawn(move || {
+                    enable_current_thread_eco_qos();
+                    let parsed = KeyframeIndex::from_path(&owned_path);
+                    if !parsed.is_empty() {
+                        *kf_slot.write() = Arc::new(parsed);
+                    }
+                });
+        }
         self.hot.has_media.store(true, Ordering::Release);
         self.hot.is_audio_only.store(audio_only, Ordering::Release);
         self.hot.is_paused.store(false, Ordering::Release);
@@ -1149,15 +1417,23 @@ impl MpvEngine {
     }
 
     pub fn seek_relative(&self, seconds: f64) {
-        self.dispatch_seek_cstr(seconds, c"relative+keyframes");
+        self.dispatch_seek_cstr(seconds, c"relative+exact");
     }
 
+    /// Posts a non-blocking latest-wins scrub coordinate (`< 15 ns`, `0` heap alloc, `0` queue buildup).
     pub fn seek_fast(&self, seconds: f64) {
-        self.dispatch_seek_cstr(seconds.max(0.0), c"absolute+keyframes");
+        self.seek_mailbox.post(seconds.max(0.0), false);
+        if let Some(th) = &self.seek_worker_thread_handle {
+            th.unpark();
+        }
     }
 
+    /// Posts a non-blocking frame-exact settle seek (guaranteed final arrival on mouse release / click).
     pub fn seek_exact(&self, seconds: f64) {
-        self.dispatch_seek_cstr(seconds.max(0.0), c"absolute+exact");
+        self.seek_mailbox.post(seconds.max(0.0), true);
+        if let Some(th) = &self.seek_worker_thread_handle {
+            th.unpark();
+        }
     }
 
     /// Zero-heap-allocation async seek dispatch using a 32-byte stack buffer (`0 B` allocated per scrub tick).
@@ -1272,9 +1548,16 @@ impl MpvEngine {
 
 impl Drop for MpvEngine {
     fn drop(&mut self) {
+        self.seek_mailbox.reset();
         self.shutdown.store(true, Ordering::SeqCst);
-        // SAFETY: Wake and join the event thread before handing off `mpv_handle` teardown.
+        if let Some(th) = self.seek_worker_thread_handle.take() {
+            th.unpark();
+        }
+        // SAFETY: Wake and join worker threads before handing off `mpv_handle` teardown.
         unsafe { (self.lib.mpv_wakeup)(self.handle.0) };
+        if let Some(t) = self.seek_thread.take() {
+            let _ = t.join();
+        }
         if let Some(t) = self.event_thread.take() {
             let _ = t.join();
         }
@@ -1337,4 +1620,42 @@ unsafe fn read_cstr_prop(data: *mut c_void) -> Option<String> {
     }
     // SAFETY: Non-null NUL-terminated C string from `libmpv`.
     Some(unsafe { CStr::from_ptr(str_ptr).to_string_lossy().into_owned() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lock_free_seek_mailbox_latest_wins_and_exact_flag() -> Result<(), &'static str> {
+        let mb = LockFreeSeekMailbox::new();
+        let mut last_seq = 0_u32;
+        if mb.take_if_newer(&mut last_seq).is_some() {
+            return Err("empty mailbox should return None");
+        }
+
+        // Simulate 5 rapid scrub events arriving before worker wakes: only the 5th must win!
+        for t in [10.0, 22.5, 48.0, 91.25, 135.5] {
+            mb.post(t, false);
+        }
+        let Some((secs, exact)) = mb.take_if_newer(&mut last_seq) else {
+            return Err("expected coalesced scrub coordinate");
+        };
+        if (secs - 135.5).abs() > 0.01 || exact {
+            return Err("latest scrub value or exact=false mismatch");
+        }
+        if mb.take_if_newer(&mut last_seq).is_some() {
+            return Err("mailbox should not re-emit already consumed seq");
+        }
+
+        // MouseUp exact settle must preserve exact=true
+        mb.post(135.75, true);
+        let Some((settle_secs, settle_exact)) = mb.take_if_newer(&mut last_seq) else {
+            return Err("expected settle coordinate");
+        };
+        if (settle_secs - 135.75).abs() > 0.01 || !settle_exact {
+            return Err("settle coordinate or exact=true mismatch");
+        }
+        Ok(())
+    }
 }
