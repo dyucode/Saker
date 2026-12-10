@@ -5160,40 +5160,52 @@ impl PlayerView {
                 )
         };
 
-        let (status_text, status_color) = match &upd {
-            UpdateUiState::Idle => (
-                format!(
-                    "{} v{APP_VERSION}",
-                    lang.tr("当前已安装正式版", "Installed release")
-                ),
-                rgb(TEXT_MUTED),
-            ),
-            UpdateUiState::Checking => (
-                lang.tr("正在连接 GitHub 检查更新…", "Checking GitHub Releases…")
-                    .to_string(),
-                rgb(ACCENT_AMBER),
-            ),
-            UpdateUiState::UpToDate(v) => (
-                format!(
-                    "✓ {} (v{v})",
-                    lang.tr("当前已是最新版本", "Saker is up to date")
-                ),
+        let store_pfn = crate::updater::msix_package_family_name();
+        let (status_text, status_color) = if store_pfn.is_some() {
+            (
+                lang.tr(
+                    "✓ 更新由 Microsoft Store 自动管理",
+                    "✓ Updates managed automatically by Microsoft Store",
+                )
+                .to_string(),
                 rgb(0x34D399),
-            ),
-            UpdateUiState::Available { version, .. } => (
-                format!(
-                    "★ {} v{version}",
-                    lang.tr("发现新版本：", "New version available:")
+            )
+        } else {
+            match &upd {
+                UpdateUiState::Idle => (
+                    format!(
+                        "{} v{APP_VERSION}",
+                        lang.tr("当前已安装正式版", "Installed release")
+                    ),
+                    rgb(TEXT_MUTED),
                 ),
-                rgb(ACCENT_AMBER),
-            ),
-            UpdateUiState::Offline(err) => (
-                format!(
-                    "{} ({err})",
-                    lang.tr("无法连接更新服务", "Update check unavailable")
+                UpdateUiState::Checking => (
+                    lang.tr("正在连接 GitHub 检查更新…", "Checking GitHub Releases…")
+                        .to_string(),
+                    rgb(ACCENT_AMBER),
                 ),
-                rgb(0xFCA5A5),
-            ),
+                UpdateUiState::UpToDate(v) => (
+                    format!(
+                        "✓ {} (v{v})",
+                        lang.tr("当前已是最新版本", "Saker is up to date")
+                    ),
+                    rgb(0x34D399),
+                ),
+                UpdateUiState::Available { version, .. } => (
+                    format!(
+                        "★ {} v{version}",
+                        lang.tr("发现新版本：", "New version available:")
+                    ),
+                    rgb(ACCENT_AMBER),
+                ),
+                UpdateUiState::Offline(err) => (
+                    format!(
+                        "{} ({err})",
+                        lang.tr("无法连接更新服务", "Update check unavailable")
+                    ),
+                    rgb(0xFCA5A5),
+                ),
+            }
         };
 
         div()
@@ -5270,7 +5282,11 @@ impl PlayerView {
                                             .bg(rgba(0xFFFF_FF10))
                                             .text_size(px(11.0))
                                             .text_color(rgb(TEXT_MUTED))
-                                            .child("x64 Native"),
+                                            .child(if store_pfn.is_some() {
+                                                "Microsoft Store"
+                                            } else {
+                                                "x64 Native"
+                                            }),
                                     ),
                             )
                             .child(
@@ -5341,41 +5357,63 @@ impl PlayerView {
                                 },
                             )
                             .child({
-                                let is_checking = upd == UpdateUiState::Checking;
-                                let has_avail = matches!(upd, UpdateUiState::Available { .. });
-                                div()
-                                    .id("check-updates-btn")
-                                    .cursor_pointer()
-                                    .px(px(13.0))
-                                    .h(px(30.0))
-                                    .rounded(px(7.0))
-                                    .bg(if has_avail || is_checking {
-                                        rgba(0xFFFF_FF14)
-                                    } else {
-                                        rgba(0xFFB5_47E6)
-                                    })
-                                    .hover(|s| s.opacity(0.92))
-                                    .flex()
-                                    .items_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if has_avail || is_checking {
-                                        rgb(TEXT_SECONDARY)
-                                    } else {
-                                        rgb(ACCENT_INK)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.trigger_update_check(cx);
+                                if let Some(pfn) = store_pfn {
+                                    let store_uri = format!("ms-windows-store://pdp/?PFN={pfn}");
+                                    div()
+                                        .id("open-ms-store-btn")
+                                        .cursor_pointer()
+                                        .px(px(13.0))
+                                        .h(px(30.0))
+                                        .rounded(px(7.0))
+                                        .bg(rgba(0xFFFF_FF14))
+                                        .hover(|s| s.opacity(0.92))
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            open_external_url(&store_uri);
                                             cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(if is_checking {
-                                        lang.tr("检查中…", "Checking…")
-                                    } else {
-                                        lang.tr("检查更新 (Check for Updates)", "Check for Updates")
-                                    })
+                                        })
+                                        .child(lang.tr("打开 Microsoft Store", "Open Microsoft Store"))
+                                } else {
+                                    let is_checking = upd == UpdateUiState::Checking;
+                                    let has_avail = matches!(upd, UpdateUiState::Available { .. });
+                                    div()
+                                        .id("check-updates-btn")
+                                        .cursor_pointer()
+                                        .px(px(13.0))
+                                        .h(px(30.0))
+                                        .rounded(px(7.0))
+                                        .bg(if has_avail || is_checking {
+                                            rgba(0xFFFF_FF14)
+                                        } else {
+                                            rgba(0xFFB5_47E6)
+                                        })
+                                        .hover(|s| s.opacity(0.92))
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if has_avail || is_checking {
+                                            rgb(TEXT_SECONDARY)
+                                        } else {
+                                            rgb(ACCENT_INK)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.trigger_update_check(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if is_checking {
+                                            lang.tr("检查中…", "Checking…")
+                                        } else {
+                                            lang.tr("检查更新 (Check for Updates)", "Check for Updates")
+                                        })
+                                }
                             }),
                     ),
             )

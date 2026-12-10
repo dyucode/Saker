@@ -39,6 +39,56 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
+/// Detects whether the current process is running inside a packaged Microsoft Store / MSIX
+/// container, returning its `PackageFamilyName` (e.g. `"12345dyucode.Saker_8wekyb3d8bbwe"`) when
+/// packaged and `None` when running as a standalone Win32 / Portable executable.
+///
+/// Used to comply with Microsoft Store Certification Policy (10.2.4 / 10.8): packaged Store builds
+/// delegate updates directly to Microsoft Store (`ms-windows-store://pdp/?PFN=...`) rather than
+/// prompting users to download external `.exe` installers.
+#[must_use]
+pub fn msix_package_family_name() -> Option<&'static str> {
+    static PFN_CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PFN_CACHE.get_or_init(detect_msix_pfn_inner).as_deref()
+}
+
+#[cfg(target_os = "windows")]
+fn detect_msix_pfn_inner() -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    type FnGetCurrentPackageFamilyName = unsafe extern "system" fn(*mut u32, *mut u16) -> i32;
+
+    let kernel32_name: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+    // SAFETY: `kernel32.dll` is always mapped in every Win32 process; `GetCurrentPackageFamilyName`
+    // is queried dynamically and called with a stack-allocated 128-wchar UTF-16 buffer.
+    unsafe {
+        let h_mod = GetModuleHandleW(kernel32_name.as_ptr());
+        if h_mod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(h_mod, c"GetCurrentPackageFamilyName".as_ptr().cast::<u8>())?;
+        let get_pfn: FnGetCurrentPackageFamilyName = std::mem::transmute(proc);
+        let mut buf = [0_u16; 128];
+        let mut len = buf.len() as u32;
+        let rc = get_pfn(&raw mut len, buf.as_mut_ptr());
+        if rc == 0 && len > 1 {
+            let slice_len = (len as usize - 1).min(buf.len());
+            let pfn = String::from_utf16_lossy(&buf[..slice_len])
+                .trim()
+                .to_string();
+            if !pfn.is_empty() {
+                return Some(pfn);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_msix_pfn_inner() -> Option<String> {
+    None
+}
+
 /// Opens an `https://` or `ms-settings:` URI on a dedicated background OS thread via Win32
 /// `ShellExecuteW` (zero `cmd.exe` flash, and NEVER runs `ShellExecuteW`'s internal COM/DDE
 /// modal message pump on GPUI's foreground UI thread while `AppCell` is borrowed!).
@@ -354,6 +404,10 @@ mod tests {
         }
         // Empty/whitespace URL must safely no-op without spawning a shell request
         open_external_url("   ");
+        // Unpackaged cargo test runner must cleanly report None without crashing
+        if msix_package_family_name().is_some() {
+            return Err("expected unpackaged test binary to have no MSIX PackageFamilyName");
+        }
         Ok(())
     }
 }
