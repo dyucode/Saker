@@ -63,3 +63,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/Saker-Setup-${{ steps.ver.outputs.version }}-x64.exe
+            dist/Saker-Portable-${{ steps.ver.outputs.version }}-x64.zip
+            dist/SHA256SUMS.txt

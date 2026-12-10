@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject},
+    Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject, ScreenToClient},
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
@@ -25,7 +25,6 @@ use windows_sys::Win32::{
         Threading::{GetCurrentProcess, GetProcessTimes},
     },
     UI::{
-        Input::KeyboardAndMouse::ReleaseCapture,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
@@ -33,10 +32,12 @@ use windows_sys::Win32::{
             HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, MA_NOACTIVATE,
             PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MOVE, SM_CXSCREEN,
             SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetPropW,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, SystemParametersInfoW,
-            WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_DESTROY, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE,
-            WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+            SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            ShowWindowAsync, SystemParametersInfoW, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE,
+            WM_DESTROY, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
             WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
             WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
         },
@@ -361,27 +362,122 @@ pub fn bring_hwnd_to_front(gpui_hwnd_raw: isize) {
     }
 }
 
-/// Starts a native Win32 window move loop (`SC_DRAGMOVE`) for press-and-drag on the video canvas.
-/// The command is POSTED (not sent) so the modal move loop starts only after GPUI's input handler has
-/// released its `AppCell` borrow — zero re-entrancy.
-pub fn begin_native_window_move(gpui_hwnd_raw: isize) {
+/// Moves the main GPUI window synchronously by `(step_dx, step_dy)` physical pixels while
+/// preserving its current size and Z-order band (`HWND_TOPMOST` in `PiP`, normal in Windowed mode).
+/// `gpui_sync_subclass_proc` automatically moves `video_hwnd` in 1:1 lockstep on `WM_WINDOWPOSCHANGED`.
+pub fn step_hwnd_drag_by_client_delta(gpui_hwnd_raw: isize, step_dx: i32, step_dy: i32) {
     #[cfg(target_os = "windows")]
     {
-        const SC_DRAGMOVE: usize = 0xF012;
+        if step_dx == 0 && step_dy == 0 {
+            return;
+        }
         let hwnd = gpui_hwnd_raw as HWND;
         if hwnd.is_null() {
             return;
         }
-        // SAFETY: `hwnd` is our own top-level window; `ReleaseCapture` drops GPUI's `SetCapture` so
-        // `DefWindowProcW(WM_SYSCOMMAND, SC_DRAGMOVE)` can take over the pointer for the move loop.
+        // SAFETY: `hwnd` is our own valid top-level window; `GetWindowRect` + `SetWindowPos`
+        // shifts window origin without altering size, focus, or topmost band (`SWP_NOZORDER`).
         unsafe {
-            ReleaseCapture();
-            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, SC_DRAGMOVE, 0);
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &raw mut rc) != 0 {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    rc.left + step_dx,
+                    rc.top + step_dy,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (gpui_hwnd_raw, step_dx, step_dy);
+    }
+}
+
+/// Restores a maximized window proportionally under the cursor when the user drags the video canvas,
+/// returning the new `(anchor_phys_x, anchor_phys_y)` inside the restored client rect.
+#[must_use]
+pub fn restore_maximized_for_drag(
+    gpui_hwnd_raw: isize,
+    cur_client_x: i32,
+    cur_client_y: i32,
+) -> (i32, i32) {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = gpui_hwnd_raw as HWND;
+        if hwnd.is_null() {
+            return (cur_client_x, cur_client_y);
+        }
+        // SAFETY: Valid main `hwnd`; queries client size, restores from `WS_MAXIMIZE`, and centers
+        // the restored window proportionally under the physical screen cursor point.
+        unsafe {
+            let mut max_client = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetClientRect(hwnd, &raw mut max_client);
+            let max_w = (max_client.right - max_client.left).max(1);
+            let ratio_x = (cur_client_x as f32 / max_w as f32).clamp(0.1, 0.9);
+
+            let mut screen_pt = POINT {
+                x: cur_client_x,
+                y: cur_client_y,
+            };
+            ClientToScreen(hwnd, &raw mut screen_pt);
+
+            ShowWindow(hwnd, SW_RESTORE);
+
+            let mut norm_client = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetClientRect(hwnd, &raw mut norm_client);
+            let norm_cw = (norm_client.right - norm_client.left).max(320);
+            let norm_ch = (norm_client.bottom - norm_client.top).max(200);
+            let new_ax = (norm_cw as f32 * ratio_x).round() as i32;
+            let new_ay = cur_client_y.clamp(8, (norm_ch - 16).max(8));
+
+            let mut client_zero = POINT { x: 0, y: 0 };
+            ClientToScreen(hwnd, &raw mut client_zero);
+            let mut win_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetWindowRect(hwnd, &raw mut win_rc);
+            let border_dx = client_zero.x - win_rc.left;
+            let border_dy = client_zero.y - win_rc.top;
+
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                screen_pt.x - new_ax - border_dx,
+                screen_pt.y - new_ay - border_dy,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            (new_ax, new_ay)
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = gpui_hwnd_raw;
+        (cur_client_x, cur_client_y)
     }
 }
 
@@ -807,6 +903,43 @@ unsafe extern "system" fn video_backdrop_wndproc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN
+        | WM_RBUTTONUP | WM_MOUSEWHEEL => {
+            // Relay any mouse input that reaches `video_hwnd` (e.g. during 0-alpha Fullscreen MPO)
+            // directly to `gpui_hwnd` so hover wake, click, double-click, drag, and wheel always work!
+            // SAFETY: `GWLP_USERDATA` is 0 or a valid `SharedHostState` pointer until `Drop`.
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedHostState;
+            if !ptr.is_null() {
+                // SAFETY: Non-null pointer stays alive until `NativeVideoHost::drop`.
+                let state = unsafe { &*ptr };
+                if !state.gpui_hwnd.is_null() {
+                    let mapped_lp = if msg == WM_MOUSEWHEEL {
+                        lparam
+                    } else {
+                        let cx = (lparam as i16) as i32;
+                        let cy = ((lparam >> 16) as i16) as i32;
+                        let mut pt = POINT { x: cx, y: cy };
+                        // SAFETY: Valid HWNDs owned by this process.
+                        unsafe {
+                            ClientToScreen(hwnd, &raw mut pt);
+                            ScreenToClient(state.gpui_hwnd, &raw mut pt);
+                        }
+                        (((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)) as LPARAM
+                    };
+                    if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
+                        // SAFETY: Valid `gpui_hwnd`.
+                        unsafe {
+                            let _ = SetForegroundWindow(state.gpui_hwnd);
+                        }
+                    }
+                    // SAFETY: Asynchronous `PostMessageW` avoids cross-window re-entrancy.
+                    unsafe {
+                        let _ = PostMessageW(state.gpui_hwnd, msg, wparam, mapped_lp);
+                    }
+                    return 0;
+                }
+            }
+        }
         WM_CLOSE => {
             // SAFETY: `GWLP_USERDATA` holds 0 or valid `SharedHostState` pointer until `Drop`.
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedHostState;

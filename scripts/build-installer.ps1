@@ -51,3 +51,31 @@ if ($LASTEXITCODE -ne 0) { throw "ISCC compilation failed." }
 $outExe = Join-Path $distDir "Saker-Setup-$Version-x64.exe"
 $sizeMB = [math]::Round((Get-Item $outExe).Length / 1MB, 2)
 Write-Host "SUCCESS! Installer created: $outExe ($sizeMB MB)" -ForegroundColor Green
+
+# Build Portable ZIP archive (zero-registry standalone bundle)
+$portableStage = Join-Path $distDir "Saker-Portable-$Version-x64"
+if (Test-Path $portableStage) { Remove-Item $portableStage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+
+Copy-Item (Join-Path $repoRoot "target\release\saker.exe") $portableStage
+Copy-Item $libmpv $portableStage
+Copy-Item (Join-Path $repoRoot "LICENSE") $portableStage
+Copy-Item (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md") $portableStage
+Copy-Item (Join-Path $repoRoot "README.md") $portableStage
+
+$outZip = Join-Path $distDir "Saker-Portable-$Version-x64.zip"
+if (Test-Path $outZip) { Remove-Item $outZip -Force }
+Compress-Archive -Path "$portableStage\*" -DestinationPath $outZip -CompressionLevel Optimal
+Remove-Item $portableStage -Recurse -Force
+
+$zipMB = [math]::Round((Get-Item $outZip).Length / 1MB, 2)
+Write-Host "SUCCESS! Portable archive created: $outZip ($zipMB MB)" -ForegroundColor Green
+
+# Generate SHA256SUMS.txt
+$sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+$lines = foreach ($f in @($outExe, $outZip)) {
+    $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$h  $(Split-Path -Leaf $f)"
+}
+[System.IO.File]::WriteAllLines($sumsPath, $lines, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "SUCCESS! SHA256SUMS written: $sumsPath" -ForegroundColor Green

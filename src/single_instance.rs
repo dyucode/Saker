@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 };
 
 #[cfg(target_os = "windows")]
-const PIPE_NAME: &str = "\\\\.\\pipe\\SakerSingleInstanceV1\0";
+const PIPE_NAME: &str = "\\\\.\\pipe\\SakerSingleInstanceV1_0_0_r2\0";
 
 /// Attempts to forward `arg` to an already-running Saker instance.
 /// Returns `true` if a running instance accepted the handoff (caller should exit immediately).

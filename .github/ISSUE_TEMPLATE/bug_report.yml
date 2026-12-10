@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a playback, rendering, audio, or UI issue in Saker
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior concisely.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Saker and load a 4K HEVC HDR10 MKV file...
+        2. Toggle Picture-in-Picture (`P`)...
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: Saker Version & Environment
+      description: Open Preferences (⚙) → About & Updates → click "Copy Version Info" and paste below, plus GPU & Windows build.
+      placeholder: |
+        Saker v1.0.0 (x86_64-pc-windows) · Rust 2024 · Zed GPUI 0.2.2 · libmpv gpu-next
+        OS: Windows 11 24H2 · GPU: ...
+    validations:
+      required: true

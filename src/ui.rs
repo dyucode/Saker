@@ -10,9 +10,9 @@ use crate::updater::{
     check_github_updates_blocking, open_external_url,
 };
 use crate::video_host::{
-    NativeVideoHost, WakeSignal, begin_native_window_move, bring_hwnd_to_front,
-    format_local_stats_date, hide_hwnd_and_quit, install_native_caption_drag, is_hwnd_maximized,
-    resize_hwnd_centered, toggle_maximize_hwnd,
+    NativeVideoHost, WakeSignal, bring_hwnd_to_front, format_local_stats_date, hide_hwnd_and_quit,
+    install_native_caption_drag, is_hwnd_maximized, resize_hwnd_centered,
+    restore_maximized_for_drag, step_hwnd_drag_by_client_delta, toggle_maximize_hwnd,
 };
 use async_channel::{Receiver, Sender};
 use gpui::prelude::FluentBuilder;
@@ -200,6 +200,14 @@ impl MusicLayout {
 
 const MARK_AMBER_BYTES: &[u8] = include_bytes!("../assets/brand/saker-mark-amber.png");
 
+#[derive(Clone, Copy, Debug)]
+struct CanvasDragState {
+    anchor_phys_x: i32,
+    anchor_phys_y: i32,
+    active: bool,
+    toggle_pause_on_click: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivePopover {
     None,
@@ -289,8 +297,8 @@ pub struct PlayerView {
     music_ended_idle: bool,
     last_activity: Instant,
     osd: Option<OsdMessage>,
-    /// Pending left-press on the video canvas (logical px) awaiting click-vs-window-drag decision.
-    canvas_press: Option<(f32, f32)>,
+    /// Pending or active left-button window drag initiated on the video canvas (physical client px).
+    canvas_drag: Option<CanvasDragState>,
 
     // Smooth seekbar & volume dragging state (zero snap-back, coalesced decoder scrub)
     is_dragging_seek: bool,
@@ -414,7 +422,7 @@ impl PlayerView {
             music_ended_idle: false,
             last_activity: Instant::now(),
             osd: None,
-            canvas_press: None,
+            canvas_drag: None,
             is_dragging_seek: false,
             seek_hover_ratio: None,
             seek_drag_ratio: None,
@@ -3261,10 +3269,20 @@ impl PlayerView {
             ))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     if this.active_popover == ActivePopover::ContextMenu {
                         this.active_popover = ActivePopover::None;
                         cx.notify();
+                        return;
+                    }
+                    if this.active_popover == ActivePopover::None {
+                        let scale = window.scale_factor();
+                        this.canvas_drag = Some(CanvasDragState {
+                            anchor_phys_x: (f32::from(ev.position.x) * scale).round() as i32,
+                            anchor_phys_y: (f32::from(ev.position.y) * scale).round() as i32,
+                            active: false,
+                            toggle_pause_on_click: false,
+                        });
                     }
                 }),
             )
@@ -3386,10 +3404,11 @@ impl PlayerView {
                                         ),
                                 )
                             })
-                            // Song Title + Artist · Album
-                            .child(
+                            // Song Title + Artist · Album (widened centered container prevents left-clipping on long titles!)
+                            .child({
+                                let title_box_w = (win_w - 72.0).clamp(ml.col_w, 680.0);
                                 div()
-                                    .w_full()
+                                    .w(px(title_box_w))
                                     .flex()
                                     .flex_col()
                                     .items_center()
@@ -3397,8 +3416,7 @@ impl PlayerView {
                                     .child(
                                         div()
                                             .w_full()
-                                            .flex()
-                                            .justify_center()
+                                            .text_center()
                                             .font(self.display_font.clone())
                                             .text_size(px(ml.title_sz))
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -3409,14 +3427,13 @@ impl PlayerView {
                                     .child(
                                         div()
                                             .w_full()
-                                            .flex()
-                                            .justify_center()
+                                            .text_center()
                                             .text_size(px(ml.sub_sz))
                                             .text_color(rgb(TEXT_MUTED))
                                             .truncate()
                                             .child(SharedString::from(subtitle)),
-                                    ),
-                            )
+                                    )
+                            })
                             // Seek Row (Always gently visible even in immersive idle)
                             .child(
                                 div()
@@ -6192,23 +6209,49 @@ impl Render for PlayerView {
             || self.active_popover != ActivePopover::None;
         let osd = self.osd.clone();
 
+        let pure_fullscreen_mpo = has_media
+            && !is_audio
+            && window.is_fullscreen()
+            && !show_video_chrome
+            && !self.show_stats
+            && self.osd.is_none();
+
         let move_listener = cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-            // Video canvas press-and-drag => native Win32 window move (works windowed, maximized & PiP)
-            if let Some((px0, py0)) = this.canvas_press {
-                if ev.pressed_button == Some(MouseButton::Left) {
-                    let dx = f32::from(ev.position.x) - px0;
-                    let dy = f32::from(ev.position.y) - py0;
-                    if dx * dx + dy * dy >= 16.0 {
-                        this.canvas_press = None;
-                        if !window.is_fullscreen()
+            // Direct 1:1 Win32 `SetWindowPos` dragging on the video canvas (Windowed, Maximized & PiP)
+            if let Some(mut drag) = this.canvas_drag {
+                if ev.pressed_button == Some(MouseButton::Left) && !window.is_fullscreen() {
+                    let scale = window.scale_factor();
+                    let cx_phys = (f32::from(ev.position.x) * scale).round() as i32;
+                    let cy_phys = (f32::from(ev.position.y) * scale).round() as i32;
+                    let dx = cx_phys - drag.anchor_phys_x;
+                    let dy = cy_phys - drag.anchor_phys_y;
+                    if drag.active {
+                        if (dx != 0 || dy != 0)
                             && let Some(hwnd) = this.gpui_hwnd
                         {
-                            begin_native_window_move(hwnd);
+                            step_hwnd_drag_by_client_delta(hwnd, dx, dy);
                         }
+                        this.last_activity = Instant::now();
+                        return;
+                    } else if dx * dx + dy * dy >= 25 {
+                        if let Some(hwnd) = this.gpui_hwnd {
+                            if !this.is_pip && is_hwnd_maximized(hwnd) {
+                                let (nax, nay) = restore_maximized_for_drag(hwnd, cx_phys, cy_phys);
+                                drag.anchor_phys_x = nax;
+                                drag.anchor_phys_y = nay;
+                                drag.active = true;
+                                this.canvas_drag = Some(drag);
+                            } else {
+                                drag.active = true;
+                                this.canvas_drag = Some(drag);
+                                step_hwnd_drag_by_client_delta(hwnd, dx, dy);
+                            }
+                        }
+                        this.last_activity = Instant::now();
                         return;
                     }
                 } else {
-                    this.canvas_press = None;
+                    this.canvas_drag = None;
                 }
             }
             // Guard against sticky drag if left button was released while cursor was outside the window!
@@ -6268,12 +6311,14 @@ impl Render for PlayerView {
             }
         });
         let up_listener = cx.listener(|this, _: &MouseUpEvent, _, cx| {
-            if this.canvas_press.take().is_some() {
-                // Released in place on the video canvas => plain click
-                if this.is_pip {
-                    this.wake_chrome(cx);
-                } else {
+            if let Some(drag) = this.canvas_drag.take()
+                && !drag.active
+            {
+                // Released in place without dragging => plain click
+                if drag.toggle_pause_on_click {
                     this.toggle_play_or_replay(cx);
+                } else {
+                    this.wake_chrome(cx);
                 }
             }
             if this.is_dragging_seek {
@@ -6290,7 +6335,13 @@ impl Render for PlayerView {
             .size_full()
             .relative()
             .bg(if has_media && !is_audio {
-                rgba(0x0000_0000)
+                if pure_fullscreen_mpo {
+                    rgba(0x0000_0000)
+                } else {
+                    // Non-zero alpha (2/255 in BGRA8) ensures Windows DWM DirectComposition routes
+                    // 100% of real physical mouse clicks & drags to `gpui_hwnd` in Windowed & PiP modes!
+                    rgba(0x0000_0002)
+                }
             } else {
                 rgba(0x080A_0FFF)
             })
@@ -6407,7 +6458,7 @@ impl Render for PlayerView {
                                     return;
                                 }
                                 if ev.click_count >= 2 {
-                                    this.canvas_press = None;
+                                    this.canvas_drag = None;
                                     if this.is_pip {
                                         this.toggle_pip(window, cx);
                                     } else {
@@ -6420,10 +6471,15 @@ impl Render for PlayerView {
                                     }
                                     return;
                                 }
-                                // Defer click-vs-drag decision: moving >= 4px starts a native window
-                                // move; releasing in place toggles playback (handled in capture listeners).
-                                this.canvas_press =
-                                    Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+                                let scale = window.scale_factor();
+                                this.canvas_drag = Some(CanvasDragState {
+                                    anchor_phys_x: (f32::from(ev.position.x) * scale).round()
+                                        as i32,
+                                    anchor_phys_y: (f32::from(ev.position.y) * scale).round()
+                                        as i32,
+                                    active: false,
+                                    toggle_pause_on_click: !this.is_pip,
+                                });
                                 this.wake_chrome(cx);
                             }),
                         )
