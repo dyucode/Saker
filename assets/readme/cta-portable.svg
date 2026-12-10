@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="68" viewBox="0 0 420 68" fill="none">
+  <rect x="1" y="1" width="418" height="66" rx="14" fill="#141924" stroke="#2D3648" stroke-width="1.5"/>
+  <rect x="16" y="14" width="40" height="40" rx="10" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.35"/>
+  <path d="M27 26h18v16a2 2 0 01-2 2H29a2 2 0 01-2-2V26zm0 0l2.5-4h13l2.5 4M33 33h6" stroke="#FFB547" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="68" y="31" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Download Portable Archive (.zip)</text>
+  <text x="68" y="50" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Saker-Portable-1.0.0-x64.zip · 48.5 MB · Zero Registry</text>
+</svg>

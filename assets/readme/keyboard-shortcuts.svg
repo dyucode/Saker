@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="356" viewBox="0 0 1080 356" fill="none">
+  <rect x="1" y="1" width="1078" height="354" rx="16" fill="#0B0F17" stroke="#283042" stroke-width="1.5"/>
+  <rect x="18" y="16" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="32" y="40" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Play / Pause</text>
+  <rect x="396" y="22" width="128" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="460" y="39" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">Space / Click</text>
+  <rect x="546" y="16" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="560" y="40" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Fullscreen / Exit</text>
+  <rect x="834" y="22" width="218" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="943" y="39" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">F / Enter / Double-Click</text>
+  <rect x="18" y="62" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="32" y="86" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Move Window or PiP</text>
+  <rect x="363" y="68" width="161" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="443" y="85" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">Drag Video Canvas</text>
+  <rect x="546" y="62" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="560" y="86" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Picture-in-Picture (Always on Top)</text>
+  <rect x="996" y="68" width="56" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="1024" y="85" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">P</text>
+  <rect x="18" y="108" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="32" y="132" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Seek ±10 s (±30 s with Shift)</text>
+  <rect x="461" y="114" width="63" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="492" y="131" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">← / →</text>
+  <rect x="546" y="108" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="560" y="132" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Volume ±5 % / Mute</text>
+  <rect x="891" y="114" width="161" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="971" y="131" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">↑ / ↓ / Wheel / M</text>
+  <rect x="18" y="154" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="32" y="178" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Stats for Nerds Live Telemetry</text>
+  <rect x="468" y="160" width="56" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="496" y="177" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">I</text>
+  <rect x="546" y="154" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="560" y="178" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">WASAPI Exclusive Bit-Perfect Audio</text>
+  <rect x="996" y="160" width="56" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="1024" y="177" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">E</text>
+  <rect x="18" y="200" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="32" y="224" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Cinema HQ (EWA Lanczos + Deband)</text>
+  <rect x="468" y="206" width="56" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="496" y="223" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">Q</text>
+  <rect x="546" y="200" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="560" y="224" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Display-Resample High-Hz Sync</text>
+  <rect x="996" y="206" width="56" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="1024" y="223" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">R</text>
+  <rect x="18" y="246" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="32" y="270" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Frame Step Backward / Forward</text>
+  <rect x="461" y="252" width="63" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="492" y="269" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">, / .</text>
+  <rect x="546" y="246" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="560" y="270" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Playback Speed / Reset 1.0×</text>
+  <rect x="891" y="252" width="161" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="971" y="269" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">[ / ] / Backspace</text>
+  <rect x="18" y="292" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="32" y="316" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Cycle Audio / Subtitle Track</text>
+  <rect x="461" y="298" width="63" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="492" y="315" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">A / V</text>
+  <rect x="546" y="292" width="516" height="38" rx="9" fill="#141923" stroke="#252D3D"/>
+  <text x="560" y="316" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Open File / Open URL / Preferences</text>
+  <rect x="875" y="298" width="177" height="26" rx="6" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+  <text x="963" y="315" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700">O / Ctrl+U / Ctrl+,</text>
+</svg>

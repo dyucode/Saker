@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="256" viewBox="0 0 1080 256" fill="none">
+  <rect x="1" y="1" width="1078" height="254" rx="16" fill="#0B0F17" stroke="#283042" stroke-width="1.5"/>
+
+  <!-- Plane A -->
+  <text x="28" y="38" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="13.5" font-weight="700">PLANE A · ZERO-COPY MEDIA SWAPCHAIN (0% UI THREAD INVOLVEMENT)</text>
+  <g transform="translate(28, 54)">
+    <rect x="0" y="0" width="166" height="52" rx="10" fill="#151B26" stroke="#FFB547" stroke-opacity="0.45"/>
+    <text x="83" y="23" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">NVMe / Stream</text>
+    <text x="83" y="40" text-anchor="middle" fill="#94A3B8" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11">Local / SMB / HTTP</text>
+
+    <path d="M172 26h22m0 0l-5-5m5 5l-5 5" stroke="#FFB547" stroke-width="1.8" stroke-linecap="round"/>
+
+    <rect x="202" y="0" width="176" height="52" rx="10" fill="#151B26" stroke="#FFB547" stroke-opacity="0.45"/>
+    <text x="290" y="23" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">D3D11VA Decode</text>
+    <text x="290" y="40" text-anchor="middle" fill="#94A3B8" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11">Hardware 10-bit HEVC/AV1</text>
+
+    <path d="M384 26h22m0 0l-5-5m5 5l-5 5" stroke="#FFB547" stroke-width="1.8" stroke-linecap="round"/>
+
+    <rect x="414" y="0" width="240" height="52" rx="10" fill="#151B26" stroke="#FFB547" stroke-opacity="0.45"/>
+    <text x="534" y="23" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">libplacebo (vo=gpu-next)</text>
+    <text x="534" y="40" text-anchor="middle" fill="#94A3B8" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11">EWA Lanczos · Deband · Shader Cache</text>
+
+    <path d="M660 26h22m0 0l-5-5m5 5l-5 5" stroke="#FFB547" stroke-width="1.8" stroke-linecap="round"/>
+
+    <rect x="690" y="0" width="334" height="52" rx="10" fill="#FFB547" fill-opacity="0.12" stroke="#FFB547"/>
+    <text x="857" y="23" text-anchor="middle" fill="#FFB547" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">D3D11 Flip SwapChain + WASAPI Exclusive</text>
+    <text x="857" y="40" text-anchor="middle" fill="#E2E8F0" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11">bt.2020 / pq HDR10 Passthrough · Bit-Perfect Audio</text>
+  </g>
+
+  <line x1="28" y1="130" x2="1052" y2="130" stroke="#1E2636" stroke-width="1.5" stroke-dasharray="5 5"/>
+
+  <!-- Plane B -->
+  <text x="28" y="160" fill="#38BDF8" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="13.5" font-weight="700">PLANE B · EVENT-DRIVEN DIRECTCOMPOSITION GLASS HUD (ZED GPUI 0.2.2)</text>
+  <g transform="translate(28, 176)">
+    <rect x="0" y="0" width="212" height="52" rx="10" fill="#151B26" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="106" y="23" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">MMCSS "Playback" Thread</text>
+    <text x="106" y="40" text-anchor="middle" fill="#94A3B8" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11">Real-Time mpv Event Bridge</text>
+
+    <path d="M218 26h22m0 0l-5-5m5 5l-5 5" stroke="#38BDF8" stroke-width="1.8" stroke-linecap="round"/>
+
+    <rect x="248" y="0" width="196" height="52" rx="10" fill="#151B26" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="346" y="23" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Lock-Free Atomic State</text>
+    <text x="346" y="40" text-anchor="middle" fill="#94A3B8" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11">Zero Mutex Contention</text>
+
+    <path d="M450 26h22m0 0l-5-5m5 5l-5 5" stroke="#38BDF8" stroke-width="1.8" stroke-linecap="round"/>
+
+    <rect x="480" y="0" width="204" height="52" rx="10" fill="#151B26" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="582" y="23" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Async Channel Wakeup</text>
+    <text x="582" y="40" text-anchor="middle" fill="#94A3B8" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11">Zero Polling Timers</text>
+
+    <path d="M690 26h22m0 0l-5-5m5 5l-5 5" stroke="#34D399" stroke-width="1.8" stroke-linecap="round"/>
+
+    <rect x="720" y="0" width="304" height="52" rx="10" fill="#34D399" fill-opacity="0.12" stroke="#34D399"/>
+    <text x="872" y="23" text-anchor="middle" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">GPUI Transparent D3D11 HUD</text>
+    <text x="872" y="40" text-anchor="middle" fill="#E2E8F0" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11">Display-Hz Active · 0.0% CPU (0 Hz) Hidden</text>
+  </g>
+</svg>

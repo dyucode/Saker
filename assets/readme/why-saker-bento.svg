@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="224" viewBox="0 0 1080 224" fill="none">
+  <defs>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#151B26"/>
+      <stop offset="100%" stop-color="#0D1118"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card 1 -->
+  <g transform="translate(0, 0)">
+    <rect x="1" y="1" width="346" height="222" rx="16" fill="url(#cardBg)" stroke="#283042" stroke-width="1.5"/>
+    <rect x="22" y="22" width="136" height="26" rx="13" fill="#34D399" fill-opacity="0.14" stroke="#34D399" stroke-opacity="0.45"/>
+    <text x="90" y="39" text-anchor="middle" fill="#34D399" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11.5" font-weight="700">0 WAKEUPS / SEC</text>
+    <text x="22" y="76" fill="#FFB547" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" font-weight="700">1. True Zero-Wakeup Playback</text>
+    <text x="22" y="106" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">Once the floating glass HUD fades after 2.5 s,</text>
+    <text x="22" y="128" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">Saker stops all UI timers and parks on an async</text>
+    <text x="22" y="150" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">channel at <tspan fill="#34D399" font-weight="700">0.0% UI CPU</tspan> while libmpv presents</text>
+    <text x="22" y="172" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">hardware-decoded D3D11VA frames directly.</text>
+    <text x="22" y="200" fill="#64748B" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11.5">d3d11va · d3d11-flip=yes · Fullscreen MPO</text>
+  </g>
+
+  <!-- Card 2 -->
+  <g transform="translate(366, 0)">
+    <rect x="1" y="1" width="348" height="222" rx="16" fill="url(#cardBg)" stroke="#283042" stroke-width="1.5"/>
+    <rect x="22" y="22" width="146" height="26" rx="13" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+    <text x="95" y="39" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11.5" font-weight="700">&lt; 45 MS COLD START</text>
+    <text x="22" y="76" fill="#FFB547" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" font-weight="700">2. Cinema &amp; Hi-Fi Dual Stage</text>
+    <text x="22" y="106" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">Opens instantly via lazy engine init. Video files</text>
+    <text x="22" y="128" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">launch into a borderless <tspan fill="#F8FAFC" font-weight="600">4K HDR10</tspan> cinema stage;</text>
+    <text x="22" y="150" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">audio files morph into a darkroom cover stage</text>
+    <text x="22" y="172" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">with <tspan fill="#F8FAFC" font-weight="600">WASAPI Exclusive</tspan> bit-perfect output.</text>
+    <text x="22" y="200" fill="#64748B" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11.5">bt.2020/pq HDR10 · &lt;0.5ms cover parser</text>
+  </g>
+
+  <!-- Card 3 -->
+  <g transform="translate(734, 0)">
+    <rect x="1" y="1" width="345" height="222" rx="16" fill="url(#cardBg)" stroke="#283042" stroke-width="1.5"/>
+    <rect x="22" y="22" width="142" height="26" rx="13" fill="#38BDF8" fill-opacity="0.14" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="93" y="39" text-anchor="middle" fill="#38BDF8" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11.5" font-weight="700">6.3 MB NATIVE EXE</text>
+    <text x="22" y="76" fill="#FFB547" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" font-weight="700">3. Safety-Critical Rust Gate</text>
+    <text x="22" y="106" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">Compiled to a single <tspan fill="#34D399" font-weight="700">6.3 MB</tspan> Fat-LTO native</text>
+    <text x="22" y="128" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">binary with zero ads, zero telemetry, and zero</text>
+    <text x="22" y="150" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">web runtime bloat—guarded by a MISRA-grade</text>
+    <text x="22" y="172" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">lint gate (<tspan fill="#F8FAFC" font-weight="600">unwrap / expect / panic</tspan> denied).</text>
+    <text x="22" y="200" fill="#64748B" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="11.5">Rust 2024 · Zed GPUI 0.2.2 · clippy strict</text>
+  </g>
+</svg>

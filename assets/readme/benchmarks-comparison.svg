@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="400" viewBox="0 0 1080 400" fill="none">
+  <rect x="1" y="1" width="1078" height="398" rx="16" fill="#0D1118" stroke="#283042" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1076" height="52" rx="15" fill="#151B27"/>
+  <rect x="218" y="2" width="244" height="396" fill="#FFB547" fill-opacity="0.045"/>
+  <line x1="218" y1="2" x2="218" y2="398" stroke="#FFB547" stroke-opacity="0.25"/>
+  <line x1="462" y1="2" x2="462" y2="398" stroke="#FFB547" stroke-opacity="0.25"/>
+  <line x1="2" y1="52" x2="1078" y2="52" stroke="#283042" stroke-width="1.5"/>
+  <text x="24" y="33" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Dimension</text>
+  <text x="232" y="33" fill="#FFB547" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">⚡ Saker 1.0</text>
+  <text x="476" y="33" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">IINA</text>
+  <text x="626" y="33" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Screenbox</text>
+  <text x="782" y="33" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">mpv.net</text>
+  <text x="926" y="33" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">VLC / PotPlayer</text>
+  <text x="24" y="78" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Platform</text>
+  <text x="232" y="78" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Windows 10 / 11 (x64)</text>
+  <text x="476" y="78" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">macOS only</text>
+  <text x="626" y="78" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Windows 10 / 11</text>
+  <text x="782" y="78" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Windows 10 / 11</text>
+  <text x="926" y="78" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Cross-platform / Win32</text>
+  <line x1="16" y1="94" x2="1064" y2="94" stroke="#1E2534" stroke-width="1"/>
+  <text x="24" y="120" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">UI Architecture</text>
+  <text x="232" y="120" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Rust 2024 + Zed GPUI (D3D11)</text>
+  <text x="476" y="120" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Swift + AppKit</text>
+  <text x="626" y="120" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">C# + WinUI 3 (XAML)</text>
+  <text x="782" y="120" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">C# + WinForms / WPF</text>
+  <text x="926" y="120" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">C / C++ Win32 / Qt</text>
+  <line x1="16" y1="136" x2="1064" y2="136" stroke="#1E2534" stroke-width="1"/>
+  <text x="24" y="162" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Media Engine</text>
+  <text x="232" y="162" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">libmpv (vo=gpu-next)</text>
+  <text x="476" y="162" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">libmpv</text>
+  <text x="626" y="162" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">LibVLCSharp (libvlc)</text>
+  <text x="782" y="162" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">libmpv</text>
+  <text x="926" y="162" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">libvlc / DirectShow</text>
+  <line x1="16" y1="178" x2="1064" y2="178" stroke="#1E2534" stroke-width="1"/>
+  <text x="24" y="204" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Idle UI CPU (HUD Hidden)</text>
+  <text x="232" y="204" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">0.0% (0 wakeups/sec)</text>
+  <text x="476" y="204" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Low (CoreAnimation)</text>
+  <text x="626" y="204" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Low–Mod (XAML)</text>
+  <text x="782" y="204" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Low</text>
+  <text x="926" y="204" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">0.3% – 1.2% (polling)</text>
+  <line x1="16" y1="220" x2="1064" y2="220" stroke="#1E2534" stroke-width="1"/>
+  <text x="24" y="246" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Welcome Cold Start</text>
+  <text x="232" y="246" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">&lt; 45 ms (lazy engine init)</text>
+  <text x="476" y="246" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">~120 ms</text>
+  <text x="626" y="246" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">~650 ms (WinAppSDK)</text>
+  <text x="782" y="246" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">~260 ms (.NET)</text>
+  <text x="926" y="246" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">180 – 450 ms</text>
+  <line x1="16" y1="262" x2="1064" y2="262" stroke="#1E2534" stroke-width="1"/>
+  <text x="24" y="288" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">4K HDR10 &amp; Audio Path</text>
+  <text x="232" y="288" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">D3D11 Flip + WASAPI Exclusive</text>
+  <text x="476" y="288" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Metal EDR + CoreAudio</text>
+  <text x="626" y="288" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">D3D11 + WASAPI Shared</text>
+  <text x="782" y="288" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">gpu-next + WASAPI</text>
+  <text x="926" y="288" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Manual renderer setup</text>
+  <line x1="16" y1="304" x2="1064" y2="304" stroke="#1E2534" stroke-width="1"/>
+  <text x="24" y="330" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Dedicated Music Stage</text>
+  <text x="232" y="330" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Yes (darkroom cover + Hi-Res)</text>
+  <text x="476" y="330" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Music Mini-Window</text>
+  <text x="626" y="330" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Yes (Fluent queue)</text>
+  <text x="782" y="330" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Video window / OSC</text>
+  <text x="926" y="330" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Skinned / playlist</text>
+  <line x1="16" y1="346" x2="1064" y2="346" stroke="#1E2534" stroke-width="1"/>
+  <text x="24" y="372" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Core App Footprint</text>
+  <text x="232" y="372" fill="#34D399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">6.3 MB (.exe, zero runtime)</text>
+  <text x="476" y="372" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">~65 MB .app</text>
+  <text x="626" y="372" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">~85 MB MSIX</text>
+  <text x="782" y="372" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">~15 MB + .NET</text>
+  <text x="926" y="372" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">45 – 130 MB install</text>
+</svg>
