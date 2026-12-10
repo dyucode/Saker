@@ -22,6 +22,10 @@ Write-Host "Using HLSL compiler GPUI_FXC_PATH = $fxcPath" -ForegroundColor Cyan
 Write-Host "Building optimized Saker v$Version release binary..." -ForegroundColor Cyan
 Push-Location $repoRoot
 try {
+    if (-not $env:RUSTFLAGS) {
+        $env:RUSTFLAGS = "-Ctarget-cpu=x86-64-v3"
+    }
+    Write-Host "Active RUSTFLAGS = $($env:RUSTFLAGS)" -ForegroundColor Cyan
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
 }

@@ -5,6 +5,7 @@ mod icons;
 mod keyframe_index;
 mod mpv_ffi;
 mod player;
+mod ring_buffer;
 mod single_instance;
 mod storage;
 mod thumbnailer;
@@ -61,7 +62,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(460.0), px(270.0))),
-                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_background: WindowBackgroundAppearance::Opaque,
                     titlebar: Some(TitlebarOptions {
                         title: Some("Saker".into()),
                         appears_transparent: true,

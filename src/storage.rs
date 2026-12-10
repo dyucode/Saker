@@ -470,6 +470,17 @@ pub fn save_history(entries: &[WatchHistoryEntry]) {
     }
 }
 
+/// Flushes watch history to disk on a low-priority `EcoQoS` E-Core thread so periodic progress
+/// persistence never performs synchronous disk I/O on the GPUI 165Hz UI thread.
+pub fn save_history_async_eco(entries: Vec<WatchHistoryEntry>) {
+    let _ = std::thread::Builder::new()
+        .name("saker-eco-history".into())
+        .spawn(move || {
+            crate::video_host::set_current_thread_qos(crate::video_host::ThreadQoS::Eco);
+            save_history(&entries);
+        });
+}
+
 /// Inserts or promotes a media item to the front of recent history with its latest playback position.
 pub fn record_watch_progress(
     entries: &mut Vec<WatchHistoryEntry>,

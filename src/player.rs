@@ -5,8 +5,12 @@ use crate::mpv_ffi::{
     MpvEventEndFile, MpvEventProperty, MpvLib,
 };
 use crate::storage::{AUDIO_EXTS, SakerConfig, UiLang, is_audio_path, normalize_media_metadata};
-use crate::video_host::{MmcssGuard, ProcessMetricsSampler, WakeSignal, set_display_keep_awake};
+use crate::video_host::{
+    MmcssGuard, ProcessMetricsSampler, ThreadQoS, WakeSignal, set_current_thread_qos,
+    set_display_keep_awake,
+};
 use async_channel::Sender;
+use gpui::SharedString;
 use parking_lot::{Mutex, RwLock};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::Path;
@@ -126,18 +130,18 @@ impl HotPlaybackState {
 
 #[derive(Clone, Debug, Default)]
 struct ColdMediaMetadata {
-    title: String,
-    artist: String,
-    album: String,
-    file_path: String,
-    current_vo: String,
-    hwdec_current: String,
-    audio_codec: String,
-    audio_format: String,
-    pixel_format: String,
-    color_primaries: String,
-    color_gamma: String,
-    last_error: String,
+    title: SharedString,
+    artist: SharedString,
+    album: SharedString,
+    file_path: SharedString,
+    current_vo: SharedString,
+    hwdec_current: SharedString,
+    audio_codec: SharedString,
+    audio_format: SharedString,
+    pixel_format: SharedString,
+    color_primaries: SharedString,
+    color_gamma: SharedString,
+    last_error: SharedString,
 }
 
 #[derive(Clone, Debug)]
@@ -155,19 +159,19 @@ pub struct PlaybackSnapshot {
     pub video_height: u32,
     pub audio_samplerate: u32,
     pub current_chapter: i64,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub file_path: String,
-    pub current_vo: String,
-    pub hwdec_current: String,
-    pub video_codec: String,
-    pub audio_codec: String,
-    pub audio_format: String,
-    pub pixel_format: String,
-    pub color_primaries: String,
-    pub color_gamma: String,
-    pub last_error: String,
+    pub title: SharedString,
+    pub artist: SharedString,
+    pub album: SharedString,
+    pub file_path: SharedString,
+    pub current_vo: SharedString,
+    pub hwdec_current: SharedString,
+    pub video_codec: SharedString,
+    pub audio_codec: SharedString,
+    pub audio_format: SharedString,
+    pub pixel_format: SharedString,
+    pub color_primaries: SharedString,
+    pub color_gamma: SharedString,
+    pub last_error: SharedString,
     pub fps: f64,
     pub display_fps: f64,
     pub dropped_frames: i64,
@@ -176,7 +180,7 @@ pub struct PlaybackSnapshot {
     pub audio_bitrate_kbps: f64,
     pub total_bitrate_kbps: f64,
     pub audio_channels: u32,
-    pub current_ao: String,
+    pub current_ao: SharedString,
     pub read_speed_kbs: f64,
     pub cache_ahead_secs: f64,
     pub av_sync: f64,
@@ -203,19 +207,19 @@ impl Default for PlaybackSnapshot {
             video_height: 0,
             audio_samplerate: 0,
             current_chapter: -1,
-            title: String::new(),
-            artist: String::new(),
-            album: String::new(),
-            file_path: String::new(),
-            current_vo: "gpu-next".into(),
-            hwdec_current: String::new(),
-            video_codec: String::new(),
-            audio_codec: String::new(),
-            audio_format: String::new(),
-            pixel_format: String::new(),
-            color_primaries: String::new(),
-            color_gamma: String::new(),
-            last_error: String::new(),
+            title: SharedString::default(),
+            artist: SharedString::default(),
+            album: SharedString::default(),
+            file_path: SharedString::default(),
+            current_vo: SharedString::new_static("gpu-next"),
+            hwdec_current: SharedString::default(),
+            video_codec: SharedString::default(),
+            audio_codec: SharedString::default(),
+            audio_format: SharedString::default(),
+            pixel_format: SharedString::default(),
+            color_primaries: SharedString::default(),
+            color_gamma: SharedString::default(),
+            last_error: SharedString::default(),
             fps: 0.0,
             display_fps: 0.0,
             dropped_frames: 0,
@@ -224,7 +228,7 @@ impl Default for PlaybackSnapshot {
             audio_bitrate_kbps: 0.0,
             total_bitrate_kbps: 0.0,
             audio_channels: 0,
-            current_ao: "wasapi".into(),
+            current_ao: SharedString::new_static("wasapi"),
             read_speed_kbs: 0.0,
             cache_ahead_secs: 0.0,
             av_sync: 0.0,
@@ -238,17 +242,21 @@ impl Default for PlaybackSnapshot {
 }
 
 impl PlaybackSnapshot {
+    #[inline]
     #[must_use]
     pub fn is_hdr(&self) -> bool {
-        let g = self.color_gamma.to_ascii_lowercase();
-        let p = self.color_primaries.to_ascii_lowercase();
-        g.contains("pq") || g.contains("hlg") || p.contains("2020")
+        let g = self.color_gamma.as_ref();
+        let p = self.color_primaries.as_ref();
+        contains_ascii_nocase(g, b"pq")
+            || contains_ascii_nocase(g, b"hlg")
+            || contains_ascii_nocase(p, b"2020")
     }
 
+    #[inline]
     #[must_use]
     pub fn is_zero_copy(&self) -> bool {
-        let h = self.hwdec_current.to_ascii_lowercase();
-        !h.is_empty() && !h.contains("copy") && h != "no"
+        let h = self.hwdec_current.as_ref();
+        !h.is_empty() && !h.eq_ignore_ascii_case("no") && !contains_ascii_nocase(h, b"copy")
     }
 
     /// Formats a clean audio spec line matching Saker Music Mode (e.g., `FLAC · 24-bit / 96 kHz · WASAPI`).
@@ -256,7 +264,7 @@ impl PlaybackSnapshot {
     pub fn audio_spec_line(&self, lang: UiLang) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(3);
         let codec = if self.audio_codec.is_empty() {
-            Path::new(&self.file_path)
+            Path::new(self.file_path.as_ref())
                 .extension()
                 .and_then(|e| e.to_str())
                 .map_or_else(|| "AUDIO".into(), str::to_ascii_uppercase)
@@ -265,7 +273,7 @@ impl PlaybackSnapshot {
         };
         parts.push(codec);
 
-        let depth = match self.audio_format.as_str() {
+        let depth = match self.audio_format.as_ref() {
             "s16" | "s16p" => Some("16-bit"),
             "s24" | "s24p" => Some("24-bit"),
             "s32" | "s32p" => Some("32-bit"),
@@ -370,51 +378,23 @@ impl LockFreeSeekMailbox {
     }
 }
 
+/// Zero-allocation case-insensitive ASCII substring check (`0` `to_ascii_lowercase()` heap allocations!).
+#[inline]
+fn contains_ascii_nocase(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
 /// Pins background indexing / thumbnailing threads to Windows 11 Efficiency Cores (`EcoQoS`)
 /// so background media scanning never steals P-Core cycles or induces playback frame jitter.
+#[inline]
 pub fn enable_current_thread_eco_qos() {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-        use windows_sys::Win32::System::Threading::GetCurrentThread;
-
-        #[repr(C)]
-        struct ThreadPowerThrottlingState {
-            version: u32,
-            control_mask: u32,
-            state_mask: u32,
-        }
-
-        const THREAD_POWER_THROTTLING_INFORMATION: i32 = 4;
-        const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
-        const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
-
-        type FnSetThreadInformation =
-            unsafe extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32;
-
-        let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
-        // SAFETY: `kernel32.dll` is always mapped; `SetThreadInformation` is queried dynamically
-        // so older Windows builds degrade gracefully as a no-op.
-        unsafe {
-            let h_mod = GetModuleHandleW(k32.as_ptr());
-            if !h_mod.is_null()
-                && let Some(proc) = GetProcAddress(h_mod, c"SetThreadInformation".as_ptr().cast())
-            {
-                let set_info: FnSetThreadInformation = std::mem::transmute(proc);
-                let state = ThreadPowerThrottlingState {
-                    version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-                    control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-                    state_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-                };
-                let _ = set_info(
-                    GetCurrentThread(),
-                    THREAD_POWER_THROTTLING_INFORMATION,
-                    (&raw const state).cast::<c_void>(),
-                    std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
-                );
-            }
-        }
-    }
+    set_current_thread_qos(ThreadQoS::Eco);
 }
 
 /// Queries system physical RAM via Win32 `GlobalMemoryStatusEx` to size `libmpv`'s circular GOP
@@ -645,7 +625,7 @@ impl MpvEngine {
         let shutdown = Arc::new(AtomicBool::new(false));
         let hot = Arc::new(HotPlaybackState::new(cfg));
         let cold = Arc::new(Mutex::new(ColdMediaMetadata {
-            current_vo: "gpu-next".into(),
+            current_vo: SharedString::new_static("gpu-next"),
             ..Default::default()
         }));
         let pending_resume_secs = Arc::new(Mutex::new(None));
@@ -660,7 +640,7 @@ impl MpvEngine {
         let event_thread = thread::Builder::new()
             .name("saker-mpv-events".into())
             .spawn(move || {
-                let _mmcss = MmcssGuard::register_playback();
+                let _mmcss = MmcssGuard::register_pro_audio();
                 let ev_handle = ev_handle;
                 let raw_handle = ev_handle.0;
 
@@ -725,11 +705,11 @@ impl MpvEngine {
                                 let clean_album = normalize_media_metadata(&album);
                                 let clean_date = normalize_media_metadata(&date);
                                 let mut c = ev_cold.lock();
-                                c.artist = clean_artist;
+                                c.artist = SharedString::from(clean_artist);
                                 c.album = if !clean_album.is_empty() && !clean_date.is_empty() {
-                                    format!("{clean_album} · {clean_date}")
+                                    SharedString::from(format!("{clean_album} · {clean_date}"))
                                 } else {
-                                    clean_album
+                                    SharedString::from(clean_album)
                                 };
                             }
                             ev_hot.cold_gen.fetch_add(1, Ordering::Release);
@@ -744,7 +724,7 @@ impl MpvEngine {
                                     // SAFETY: Valid `MpvLib` error translation.
                                     let err_msg = unsafe { ev_lib.error_string(end.error) };
                                     ev_hot.has_media.store(false, Ordering::Release);
-                                    ev_cold.lock().last_error = err_msg;
+                                    ev_cold.lock().last_error = SharedString::from(err_msg);
                                     ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                 } else if end.reason == MPV_END_FILE_REASON_EOF {
                                     ev_hot.eof_count.fetch_add(1, Ordering::Release);
@@ -827,56 +807,57 @@ impl MpvEngine {
                                 (OBS_TITLE, MPV_FORMAT_STRING) => {
                                     // SAFETY: `MPV_FORMAT_STRING` carries `*const *const c_char`.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
-                                        ev_cold.lock().title = normalize_media_metadata(&v);
+                                        ev_cold.lock().title =
+                                            SharedString::from(normalize_media_metadata(&v));
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
                                 }
                                 (OBS_HWDEC, MPV_FORMAT_STRING) => {
                                     // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
-                                        ev_cold.lock().hwdec_current = v;
+                                        ev_cold.lock().hwdec_current = SharedString::from(v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
                                 }
                                 (OBS_VO, MPV_FORMAT_STRING) => {
                                     // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
-                                        ev_cold.lock().current_vo = v;
+                                        ev_cold.lock().current_vo = SharedString::from(v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
                                 }
                                 (OBS_PRIMARIES, MPV_FORMAT_STRING) => {
                                     // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
-                                        ev_cold.lock().color_primaries = v;
+                                        ev_cold.lock().color_primaries = SharedString::from(v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
                                 }
                                 (OBS_GAMMA, MPV_FORMAT_STRING) => {
                                     // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
-                                        ev_cold.lock().color_gamma = v;
+                                        ev_cold.lock().color_gamma = SharedString::from(v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
                                 }
                                 (OBS_PIXFMT, MPV_FORMAT_STRING) => {
                                     // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
-                                        ev_cold.lock().pixel_format = v;
+                                        ev_cold.lock().pixel_format = SharedString::from(v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
                                 }
                                 (OBS_AUDIO_CODEC, MPV_FORMAT_STRING) => {
                                     // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
-                                        ev_cold.lock().audio_codec = v;
+                                        ev_cold.lock().audio_codec = SharedString::from(v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
                                 }
                                 (OBS_AUDIO_FMT, MPV_FORMAT_STRING) => {
                                     // SAFETY: Same as above.
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
-                                        ev_cold.lock().audio_format = v;
+                                        ev_cold.lock().audio_format = SharedString::from(v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
                                 }
@@ -904,7 +885,7 @@ impl MpvEngine {
             .name("saker-seek-worker".into())
             .spawn(move || {
                 use std::io::Write as _;
-                let _mmcss = MmcssGuard::register_playback();
+                let _mmcss = MmcssGuard::register_pro_audio();
                 let sk_handle = sk_handle;
                 let raw_handle = sk_handle.0;
                 let mut last_seq = 0_u32;
@@ -1089,15 +1070,15 @@ impl MpvEngine {
                 .lib
                 .get_prop_string_cstr(h, c"video-format")
                 .or_else(|| self.lib.get_prop_string_cstr(h, c"video-codec"))
-                .unwrap_or_default();
+                .map_or_else(SharedString::default, SharedString::from);
             snap.audio_codec = self
                 .lib
                 .get_prop_string_cstr(h, c"audio-codec-name")
-                .unwrap_or_default();
+                .map_or_else(SharedString::default, SharedString::from);
             snap.current_ao = self
                 .lib
                 .get_prop_string_cstr(h, c"current-ao")
-                .unwrap_or_else(|| "wasapi".into());
+                .map_or_else(|| SharedString::new_static("wasapi"), SharedString::from);
             snap.audio_channels = self
                 .lib
                 .get_prop_i64_cstr(h, c"audio-params/channel-count")
@@ -1311,13 +1292,14 @@ impl MpvEngine {
         *self.pending_resume_secs.lock() = start_secs.filter(|&p| p >= 5.0);
         {
             let mut c = self.cold.lock();
-            c.file_path = path.to_string();
-            c.title = Path::new(path)
-                .file_stem()
-                .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
-            c.artist.clear();
-            c.album.clear();
-            c.last_error.clear();
+            c.file_path = SharedString::from(path.to_string());
+            c.title = Path::new(path).file_stem().map_or_else(
+                || SharedString::from(path.to_string()),
+                |n| SharedString::from(n.to_string_lossy().into_owned()),
+            );
+            c.artist = SharedString::default();
+            c.album = SharedString::default();
+            c.last_error = SharedString::default();
         }
         self.hot.cold_gen.fetch_add(1, Ordering::Release);
         let is_http = path.starts_with("http://") || path.starts_with("https://");

@@ -1,14 +1,16 @@
-//! Isolated `EcoQoS` background thumbnail preview engine (`256×144` `16:9` offscreen render context).
+//! Isolated `EcoQoS` zero-decode direct-BGRA thumbnail engine + lock-free SPSC VRAM reclamation.
 //!
-//! Architectural guarantees:
-//! 1. **Zero Main-Playback Interference**: Uses its own private, audio-disabled, subtitle-disabled
-//!    `mpv_handle` + `mpv_render_context` (`MPV_RENDER_API_TYPE_SW`), pinned to Windows 11 Efficiency
-//!    Cores (`EcoQoS`) so hovering/scrubbing never contends with the main `vo=gpu-next` D3D11VA pipeline.
-//! 2. **Latest-Wins Preemptive Hover + Bounded 180-Slot LRU Cache**: Hovering the timeline posts an
-//!    atomic timestamp (`0` locks on UI render path) and decodes `[center, ±1, ±2]` buckets first,
-//!    falling back gracefully to the closest cached neighbor while the exact frame decodes in `~15 ms`.
-//! 3. **Zero Idle Wakeups**: Once the hovered neighborhood (and a light 28-frame sparse overview) is
-//!    cached, the worker thread parks completely (`0.0%` CPU, `0` wakeups/sec).
+//! Sprint 3 Architectural Guarantees:
+//! - **Zero Main-Playback Interference**: Private, audio-disabled, subtitle-disabled `mpv_handle`
+//!   and `mpv_render_context` (`MPV_RENDER_API_TYPE_SW`), pinned to Windows 11 Efficiency Cores
+//!   (`ThreadQoS::Eco`) so hovering/scrubbing never steals P-Core cycles from `vo=gpu-next`.
+//! - **Zero-Decode Direct-BGRA -> D3D11 Upload (`Arc<RenderImage>`)**: `libmpv` rasterizes `"bgr0"`
+//!   directly into the final `Vec<u8>` owned by `gpui::RenderImage` (native `DXGI_FORMAT_B8G8R8A8_UNORM`
+//!   layout). Eliminates BMP serialization, UI-thread byte hashing, UI-thread image decoding, and
+//!   RGBA<->BGRA channel swizzling (`4` full-frame copies reduced to `0` intermediate copies!).
+//! - **Bounded D3D11 Atlas VRAM via Lock-Free `SpscRing`**: Evicted LRU `Arc<RenderImage>` handles
+//!   flow from the `EcoQoS` producer thread through a cache-line-aligned `SpscRing` to the UI
+//!   consumer frame loop (`window.drop_image`), keeping GPU texture memory strictly bounded.
 
 use crate::mpv_ffi::{
     MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_SHUTDOWN,
@@ -17,11 +19,14 @@ use crate::mpv_ffi::{
     MpvRenderParam,
 };
 use crate::player::enable_current_thread_eco_qos;
+use crate::ring_buffer::SpscRing;
 use crate::storage::is_audio_path;
 use crate::video_host::WakeSignal;
 use async_channel::Sender;
-use gpui::{Image, ImageFormat};
+use gpui::RenderImage;
+use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
 use std::sync::Arc;
@@ -38,7 +43,7 @@ const NO_HOVER_BITS: u64 = u64::MAX;
 struct LruThumbCache {
     file_gen: u64,
     step_secs: f64,
-    entries: VecDeque<(u32, Arc<Image>)>,
+    entries: VecDeque<(u32, Arc<RenderImage>)>,
 }
 
 impl LruThumbCache {
@@ -50,40 +55,60 @@ impl LruThumbCache {
         }
     }
 
-    fn reset(&mut self, file_gen: u64, duration_secs: f64) {
+    /// Resets the cache on the worker thread and forwards every evicted `RenderImage` into the
+    /// lock-free SPSC VRAM reclamation ring.
+    fn reset_into_vram_ring(
+        &mut self,
+        file_gen: u64,
+        duration_secs: f64,
+        vram_reclaim: &SpscRing<Arc<RenderImage>, 512>,
+    ) {
         self.file_gen = file_gen;
         self.step_secs = compute_bucket_step(duration_secs);
-        self.entries.clear();
+        while let Some((_, old_img)) = self.entries.pop_front() {
+            let _ = vram_reclaim.try_push(old_img);
+        }
     }
 
     fn has_exact(&self, file_gen: u64, bucket: u32) -> bool {
         self.file_gen == file_gen && self.entries.iter().any(|(b, _)| *b == bucket)
     }
 
-    fn insert(&mut self, file_gen: u64, bucket: u32, img: Arc<Image>) {
+    fn insert(
+        &mut self,
+        file_gen: u64,
+        bucket: u32,
+        img: Arc<RenderImage>,
+        vram_reclaim: &SpscRing<Arc<RenderImage>, 512>,
+    ) {
         if self.file_gen != file_gen {
+            let _ = vram_reclaim.try_push(img);
             return;
         }
         if let Some(pos) = self.entries.iter().position(|(b, _)| *b == bucket) {
-            let _ = self.entries.remove(pos);
-        } else if self.entries.len() >= MAX_CACHED_THUMBS {
-            let _ = self.entries.pop_front();
+            if let Some((_, replaced)) = self.entries.remove(pos) {
+                let _ = vram_reclaim.try_push(replaced);
+            }
+        } else if self.entries.len() >= MAX_CACHED_THUMBS
+            && let Some((_, evicted)) = self.entries.pop_front()
+        {
+            let _ = vram_reclaim.try_push(evicted);
         }
         self.entries.push_back((bucket, img));
     }
 
     /// Returns an exact bucket hit, or the nearest cached neighbor within `max_bucket_dist` buckets
-    /// so scrubbing displays an immediate nearby frame while the exact bucket finishes decoding!
+    /// so scrubbing displays an immediate nearby frame while the exact bucket finishes decoding.
     fn lookup_nearest(
         &self,
         file_gen: u64,
         target_bucket: u32,
         max_bucket_dist: u32,
-    ) -> Option<(Arc<Image>, bool)> {
+    ) -> Option<(Arc<RenderImage>, bool)> {
         if self.file_gen != file_gen || self.entries.is_empty() {
             return None;
         }
-        let mut best: Option<(u32, &Arc<Image>)> = None;
+        let mut best: Option<(u32, &Arc<RenderImage>)> = None;
         for (b, img) in self.entries.iter().rev() {
             let dist = b.abs_diff(target_bucket);
             if dist == 0 {
@@ -117,18 +142,24 @@ pub fn secs_to_bucket(secs: f64, step_secs: f64) -> u32 {
     (secs / step_secs).round() as u32
 }
 
-struct MediaJob {
-    file_gen: u64,
-    path: String,
-    duration_secs: f64,
+enum WorkerCommand {
+    Load {
+        file_gen: u64,
+        path: String,
+        duration_secs: f64,
+    },
+    Clear {
+        file_gen: u64,
+    },
 }
 
 pub struct ThumbnailEngine {
     shutdown: Arc<AtomicBool>,
     active_gen: Arc<AtomicU64>,
     hover_secs_bits: Arc<AtomicU64>,
-    pending_job: Arc<Mutex<Option<MediaJob>>>,
+    pending_cmd: Arc<Mutex<Option<WorkerCommand>>>,
     cache: Arc<Mutex<LruThumbCache>>,
+    vram_reclaim: Arc<SpscRing<Arc<RenderImage>, 512>>,
     worker_thread: Option<Thread>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -139,20 +170,30 @@ impl ThumbnailEngine {
         let shutdown = Arc::new(AtomicBool::new(false));
         let active_gen = Arc::new(AtomicU64::new(0));
         let hover_secs_bits = Arc::new(AtomicU64::new(NO_HOVER_BITS));
-        let pending_job: Arc<Mutex<Option<MediaJob>>> = Arc::new(Mutex::new(None));
+        let pending_cmd: Arc<Mutex<Option<WorkerCommand>>> = Arc::new(Mutex::new(None));
         let cache = Arc::new(Mutex::new(LruThumbCache::new()));
+        let vram_reclaim = Arc::new(SpscRing::new());
 
         let w_shutdown = shutdown.clone();
         let w_gen = active_gen.clone();
         let w_hover = hover_secs_bits.clone();
-        let w_job = pending_job.clone();
+        let w_cmd = pending_cmd.clone();
         let w_cache = cache.clone();
+        let w_vram = vram_reclaim.clone();
 
         let join_handle = thread::Builder::new()
             .name("saker-thumb-ecoqos".into())
             .spawn(move || {
                 enable_current_thread_eco_qos();
-                thumbnail_worker_loop(&w_shutdown, &w_gen, &w_hover, &w_job, &w_cache, &wake_tx);
+                thumbnail_worker_loop(
+                    &w_shutdown,
+                    &w_gen,
+                    &w_hover,
+                    &w_cmd,
+                    &w_cache,
+                    &w_vram,
+                    &wake_tx,
+                );
             })
             .ok();
 
@@ -162,8 +203,9 @@ impl ThumbnailEngine {
             shutdown,
             active_gen,
             hover_secs_bits,
-            pending_job,
+            pending_cmd,
             cache,
+            vram_reclaim,
             worker_thread,
             join_handle,
         }
@@ -182,32 +224,39 @@ impl ThumbnailEngine {
         let next_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.hover_secs_bits.store(NO_HOVER_BITS, Ordering::Release);
 
-        if eligible {
-            self.cache.lock().reset(next_gen, duration_secs);
-            *self.pending_job.lock() = Some(MediaJob {
+        *self.pending_cmd.lock() = Some(if eligible {
+            WorkerCommand::Load {
                 file_gen: next_gen,
                 path: path.to_string(),
                 duration_secs,
-            });
-            if let Some(th) = &self.worker_thread {
-                th.unpark();
             }
         } else {
-            self.cache.lock().reset(next_gen, 1.0);
-            *self.pending_job.lock() = None;
+            WorkerCommand::Clear { file_gen: next_gen }
+        });
+
+        if let Some(th) = &self.worker_thread {
+            th.unpark();
         }
     }
 
     pub fn clear(&self) {
         let next_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.hover_secs_bits.store(NO_HOVER_BITS, Ordering::Release);
-        self.cache.lock().reset(next_gen, 1.0);
-        *self.pending_job.lock() = None;
+        *self.pending_cmd.lock() = Some(WorkerCommand::Clear { file_gen: next_gen });
+        if let Some(th) = &self.worker_thread {
+            th.unpark();
+        }
+    }
+
+    /// Single-consumer drain for evicted D3D11 atlas textures (`0` locks, `< 8 ns` when empty).
+    #[inline]
+    pub fn pop_evicted_texture(&self) -> Option<Arc<RenderImage>> {
+        self.vram_reclaim.try_pop()
     }
 
     /// Non-blocking UI lookup + preemptive hover request (`0` blocking I/O on GPUI render thread).
     #[must_use]
-    pub fn request_and_get(&self, hover_secs: f64, duration_secs: f64) -> Option<Arc<Image>> {
+    pub fn request_and_get(&self, hover_secs: f64, duration_secs: f64) -> Option<Arc<RenderImage>> {
         if !hover_secs.is_finite() || duration_secs <= 1.5 {
             return None;
         }
@@ -219,14 +268,13 @@ impl ThumbnailEngine {
 
         let (step, hit) = {
             let c = self.cache.lock();
-            if c.file_gen != cur_gen {
-                return None;
+            if c.file_gen == cur_gen {
+                let step = c.step_secs;
+                let bucket = secs_to_bucket(clamped, step);
+                (step, c.lookup_nearest(cur_gen, bucket, 4))
+            } else {
+                (compute_bucket_step(duration_secs), None)
             }
-            let step = c.step_secs;
-            let bucket = secs_to_bucket(clamped, step);
-            // Allow up to 4 buckets fallback so a nearby pre-warmed frame shows immediately while
-            // the exact hovered bucket finishes decoding!
-            (step, c.lookup_nearest(cur_gen, bucket, 4))
         };
 
         let need_decode = !matches!(&hit, Some((_, true)));
@@ -262,49 +310,38 @@ impl Drop for ThumbnailEngine {
     }
 }
 
-/// Encodes a top-down `THUMB_W × THUMB_H` 32-bit `BGRX` buffer into an uncompressed 54-byte-header
-/// Windows `BI_RGB` BMP (`ImageFormat::Bmp`), zero external image encoder crates required!
+/// Converts an owned `width × height` 32-bit `BGRX` pixel buffer in-place into a zero-decode
+/// `gpui::RenderImage` (`DXGI_FORMAT_B8G8R8A8_UNORM`), performing **0 buffer copies** and
+/// stamping opaque alpha 2 pixels (64 bits) per iteration.
 #[must_use]
-pub fn encode_bgrx_to_bmp(width: usize, height: usize, bgrx: &[u8]) -> Option<Vec<u8>> {
-    let pixel_bytes = width.checked_mul(height)?.checked_mul(4)?;
-    if bgrx.len() < pixel_bytes || width == 0 || height == 0 {
+pub fn bgrx_vec_into_render_image(
+    width: u32,
+    height: u32,
+    mut bgrx: Vec<u8>,
+) -> Option<Arc<RenderImage>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || bgrx.len() != expected {
         return None;
     }
-    let file_size = (54 + pixel_bytes) as u32;
-    let mut out = Vec::with_capacity(54 + pixel_bytes);
-
-    // 14-byte BITMAPFILEHEADER
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&file_size.to_le_bytes());
-    out.extend_from_slice(&0_u32.to_le_bytes()); // reserved
-    out.extend_from_slice(&54_u32.to_le_bytes()); // pixel array offset
-
-    // 40-byte BITMAPINFOHEADER (`biHeight` negative = top-down scanline order!)
-    out.extend_from_slice(&40_u32.to_le_bytes());
-    out.extend_from_slice(&(width as i32).to_le_bytes());
-    out.extend_from_slice(&(-(height as i32)).to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes()); // planes
-    out.extend_from_slice(&32_u16.to_le_bytes()); // 32 bpp
-    out.extend_from_slice(&0_u32.to_le_bytes()); // BI_RGB
-    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    out.extend_from_slice(&2835_i32.to_le_bytes());
-    out.extend_from_slice(&2835_i32.to_le_bytes());
-    out.extend_from_slice(&0_u32.to_le_bytes());
-    out.extend_from_slice(&0_u32.to_le_bytes());
-
-    out.extend_from_slice(&bgrx[..pixel_bytes]);
-    // Guarantee opaque alpha channel on every pixel
-    for px in out[54..].as_chunks_mut::<4>().0 {
-        px[3] = 0xFF;
+    let (pairs, rem) = bgrx.as_chunks_mut::<8>();
+    for pair in pairs {
+        pair[3] = 0xFF;
+        pair[7] = 0xFF;
     }
-    Some(out)
+    if rem.len() == 4 {
+        rem[3] = 0xFF;
+    }
+    let buf = RgbaImage::from_raw(width, height, bgrx)?;
+    let frames: SmallVec<[Frame; 1]> = SmallVec::from_elem(Frame::new(buf), 1);
+    Some(Arc::new(RenderImage::new(frames)))
 }
 
 struct IsolatedThumbContext {
     lib: Arc<MpvLib>,
     handle: *mut c_void,
     render_ctx: *mut c_void,
-    pixel_buf: Vec<u8>,
 }
 
 impl IsolatedThumbContext {
@@ -375,7 +412,6 @@ impl IsolatedThumbContext {
             lib,
             handle,
             render_ctx,
-            pixel_buf: vec![0_u8; THUMB_W * THUMB_H * 4],
         })
     }
 
@@ -426,12 +462,21 @@ impl IsolatedThumbContext {
         expected_gen: u64,
         active_gen: &AtomicU64,
         shutdown: &AtomicBool,
-    ) -> Option<Arc<Image>> {
-        let t_str = format!("{target_secs:.2}");
-        // SAFETY: Synchronous seek on isolated `mpv_handle`.
+    ) -> Option<Arc<RenderImage>> {
+        use std::io::Write as _;
+        let mut t_buf = [0_u8; 24];
+        let mut cur = std::io::Cursor::new(&mut t_buf[..23]);
+        if write!(cur, "{target_secs:.2}").is_err() {
+            return None;
+        }
+        let n = cur.position() as usize;
+        t_buf[n] = 0;
+        let target_cstr = std::ffi::CStr::from_bytes_with_nul(&t_buf[..=n]).ok()?;
+
+        // SAFETY: Zero-heap-alloc synchronous seek on isolated `mpv_handle`.
         let rc = unsafe {
             self.lib
-                .command_sync(self.handle, &["seek", &t_str, "absolute+keyframes"])
+                .command_cstr_sync(self.handle, &[c"seek", target_cstr, c"absolute+keyframes"])
         };
         if rc < 0 {
             return None;
@@ -462,7 +507,8 @@ impl IsolatedThumbContext {
             return None;
         }
 
-        // Drain render context state flags and rasterize `256x144` BGR0 frame
+        // Allocate the single final BGRA buffer directly owned by `RenderImage` (0 copies!)
+        let mut pixel_buf = vec![0_u8; THUMB_W * THUMB_H * 4];
         let mut size: [c_int; 2] = [THUMB_W as c_int, THUMB_H as c_int];
         let mut stride: usize = THUMB_W * 4;
         let sw_params = [
@@ -480,7 +526,7 @@ impl IsolatedThumbContext {
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_SW_POINTER,
-                data: self.pixel_buf.as_mut_ptr().cast::<c_void>(),
+                data: pixel_buf.as_mut_ptr().cast::<c_void>(),
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_INVALID,
@@ -497,8 +543,7 @@ impl IsolatedThumbContext {
             return None;
         }
 
-        let bmp = encode_bgrx_to_bmp(THUMB_W, THUMB_H, &self.pixel_buf)?;
-        Some(Arc::new(Image::from_bytes(ImageFormat::Bmp, bmp)))
+        bgrx_vec_into_render_image(THUMB_W as u32, THUMB_H as u32, pixel_buf)
     }
 }
 
@@ -522,8 +567,9 @@ fn thumbnail_worker_loop(
     shutdown: &AtomicBool,
     active_gen: &AtomicU64,
     hover_secs_bits: &AtomicU64,
-    pending_job: &Mutex<Option<MediaJob>>,
+    pending_cmd: &Mutex<Option<WorkerCommand>>,
     cache: &Mutex<LruThumbCache>,
+    vram_reclaim: &SpscRing<Arc<RenderImage>, 512>,
     wake_tx: &Sender<WakeSignal>,
 ) {
     let mut ctx_opt: Option<IsolatedThumbContext> = None;
@@ -535,26 +581,44 @@ fn thumbnail_worker_loop(
     let mut warmup_idx: u32 = 0;
 
     while !shutdown.load(Ordering::Acquire) {
-        // 1. Check if a new local video file was loaded
-        let next_job = pending_job.lock().take();
-        if let Some(job) = next_job {
-            if ctx_opt.is_none() {
-                ctx_opt = IsolatedThumbContext::create();
+        // 1. Check if a new local video file or clear command was posted
+        let next_cmd = pending_cmd.lock().take();
+        if let Some(cmd) = next_cmd {
+            match cmd {
+                WorkerCommand::Load {
+                    file_gen,
+                    path,
+                    duration_secs,
+                } => {
+                    cache
+                        .lock()
+                        .reset_into_vram_ring(file_gen, duration_secs, vram_reclaim);
+                    if ctx_opt.is_none() {
+                        ctx_opt = IsolatedThumbContext::create();
+                    }
+                    current_gen = file_gen;
+                    current_duration = duration_secs;
+                    current_step = compute_bucket_step(current_duration);
+                    max_bucket = secs_to_bucket(current_duration, current_step);
+                    warmup_idx = 0;
+                    media_ready = if let Some(ctx) = ctx_opt.as_mut() {
+                        ctx.load_video(&path, current_gen, active_gen, shutdown)
+                    } else {
+                        false
+                    };
+                }
+                WorkerCommand::Clear { file_gen } => {
+                    cache
+                        .lock()
+                        .reset_into_vram_ring(file_gen, 1.0, vram_reclaim);
+                    current_gen = file_gen;
+                    media_ready = false;
+                }
             }
-            current_gen = job.file_gen;
-            current_duration = job.duration_secs;
-            current_step = compute_bucket_step(current_duration);
-            max_bucket = secs_to_bucket(current_duration, current_step);
-            warmup_idx = 0;
-            media_ready = if let Some(ctx) = ctx_opt.as_mut() {
-                ctx.load_video(&job.path, current_gen, active_gen, shutdown)
-            } else {
-                false
-            };
             continue;
         }
 
-        // If active_gen moved forward without a job (e.g. switched to Welcome or Music Mode), park idle!
+        // If active_gen moved forward without a command yet, park briefly
         if !media_ready || active_gen.load(Ordering::Acquire) != current_gen {
             media_ready = false;
             thread::park_timeout(Duration::from_millis(500));
@@ -570,7 +634,6 @@ fn thumbnail_worker_loop(
             let mut decoded_any = false;
 
             for off in offsets {
-                // If user moved cursor to a different bucket, preempt immediately!
                 let latest_bits = hover_secs_bits.load(Ordering::Acquire);
                 if latest_bits != h_bits && off != 0 {
                     break;
@@ -586,7 +649,7 @@ fn thumbnail_worker_loop(
                 if let Some(ctx) = ctx_opt.as_mut() {
                     let target_t = (f64::from(b) * current_step).clamp(0.0, current_duration);
                     if let Some(img) = ctx.capture_at(target_t, current_gen, active_gen, shutdown) {
-                        cache.lock().insert(current_gen, b, img);
+                        cache.lock().insert(current_gen, b, img, vram_reclaim);
                         decoded_any = true;
                         if off == 0 {
                             let _ = wake_tx.try_send(WakeSignal::StateChanged);
@@ -598,7 +661,6 @@ fn thumbnail_worker_loop(
             if decoded_any {
                 continue;
             }
-            // Neighborhood around hover cursor is 100% cached -> clear request bit
             let _ = hover_secs_bits.compare_exchange(
                 h_bits,
                 NO_HOVER_BITS,
@@ -617,7 +679,7 @@ fn thumbnail_worker_loop(
             {
                 let target_t = (f64::from(b) * current_step).clamp(0.0, current_duration);
                 if let Some(img) = ctx.capture_at(target_t, current_gen, active_gen, shutdown) {
-                    cache.lock().insert(current_gen, b, img);
+                    cache.lock().insert(current_gen, b, img, vram_reclaim);
                 }
             }
             continue;
@@ -633,35 +695,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_top_down_32bit_bmp_encoder_and_lru_neighbor_fallback() -> Result<(), &'static str> {
-        let pixels = vec![0x42_u8; 8 * 4 * 4];
-        let bmp = encode_bgrx_to_bmp(8, 4, &pixels).ok_or("BMP encode returned None")?;
-        if bmp.len() != 54 + 8 * 4 * 4 || &bmp[..2] != b"BM" {
-            return Err("invalid BMP file size or signature");
-        }
-        let bi_height = i32::from_le_bytes([bmp[22], bmp[23], bmp[24], bmp[25]]);
-        if bi_height != -4 || bmp[57] != 0xFF {
-            return Err("expected negative top-down biHeight=-4 and opaque alpha=0xFF");
+    fn test_zero_decode_bgra_render_image_and_spsc_vram_reclaim() -> Result<(), &'static str> {
+        let mut pixels = vec![0_u8; 8 * 4 * 4];
+        pixels[0] = 0x11; // B
+        pixels[1] = 0x22; // G
+        pixels[2] = 0x33; // R
+        pixels[3] = 0x00; // X -> must become 0xFF
+        let img = bgrx_vec_into_render_image(8, 4, pixels).ok_or("RenderImage build failed")?;
+        let raw = img.as_bytes(0).ok_or("missing frame 0 bytes")?;
+        if raw.len() != 8 * 4 * 4 || raw[0] != 0x11 || raw[2] != 0x33 || raw[3] != 0xFF {
+            return Err("BGRA channel order or opaque alpha stamp mismatch");
         }
 
+        let vram_ring = SpscRing::<Arc<RenderImage>, 512>::new();
         let mut cache = LruThumbCache::new();
-        cache.reset(7, 320.0);
-        let img = Arc::new(Image::from_bytes(ImageFormat::Bmp, bmp));
-        cache.insert(7, 10, img);
+        cache.reset_into_vram_ring(7, 320.0, &vram_ring);
+        cache.insert(7, 10, img.clone(), &vram_ring);
 
-        // Exact bucket 10 hit -> exact = true
         let Some((_, exact)) = cache.lookup_nearest(7, 10, 4) else {
             return Err("expected exact bucket hit");
         };
         if !exact {
             return Err("expected exact=true on bucket 10");
         }
-        // Nearby bucket 12 within distance 4 -> fallback hit with exact = false
         let Some((_, near_exact)) = cache.lookup_nearest(7, 12, 4) else {
             return Err("expected nearby fallback hit at distance 2");
         };
         if near_exact {
             return Err("expected exact=false on neighbor fallback");
+        }
+
+        // Resetting cache must enqueue evicted `Arc<RenderImage>` into lock-free VRAM reclamation ring
+        cache.reset_into_vram_ring(8, 100.0, &vram_ring);
+        if vram_ring.try_pop().is_none() {
+            return Err("expected evicted RenderImage in SPSC VRAM reclamation ring");
         }
         Ok(())
     }

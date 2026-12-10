@@ -1,9 +1,11 @@
 use crate::artwork::extract_embedded_artwork;
 use crate::icons::{self, icon};
 use crate::player::{ChapterItem, MediaTrack, MpvEngine, PlaybackSnapshot, scan_sibling_media};
+use crate::ring_buffer::{TelemetryRing, format_timestamp_shared, format_timestamp_stack};
 use crate::storage::{
     SakerConfig, UiLang, WatchHistoryEntry, is_audio_path, load_config, load_history,
     lookup_resume_position, record_watch_progress, save_config, save_history,
+    save_history_async_eco,
 };
 use crate::thumbnailer::ThumbnailEngine;
 use crate::updater::{
@@ -27,7 +29,6 @@ use gpui::{
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -265,7 +266,7 @@ pub struct PlayerView {
     gpui_hwnd: Option<isize>,
     handles: SharedEngineHandles,
     thumbnailer: Arc<ThumbnailEngine>,
-    thumb_bound_key: Option<(String, u32)>,
+    thumb_bound_key: Option<(SharedString, u32)>,
     wake_tx: Sender<WakeSignal>,
     init_error: Option<String>,
     config: SakerConfig,
@@ -312,13 +313,13 @@ pub struct PlayerView {
     seek_settle_target: Option<(f64, Instant)>,
     is_dragging_volume: bool,
 
-    // Draggable Stats for Nerds state + live graph history + right-click context menu anchor
+    // Draggable Stats for Nerds state + lock-free cache-padded telemetry rings + right-click anchor
     stats_pos: (f32, f32),
     is_dragging_stats: bool,
     stats_drag_anchor: (f32, f32),
-    bitrate_history: VecDeque<f64>,
-    read_history: VecDeque<f64>,
-    buffer_history: VecDeque<f64>,
+    bitrate_history: TelemetryRing<64>,
+    read_history: TelemetryRing<64>,
+    buffer_history: TelemetryRing<64>,
     context_menu_pos: (f32, f32),
 }
 
@@ -441,9 +442,9 @@ impl PlayerView {
             stats_pos: (14.0, 44.0),
             is_dragging_stats: false,
             stats_drag_anchor: (0.0, 0.0),
-            bitrate_history: VecDeque::with_capacity(GRAPH_SAMPLES),
-            read_history: VecDeque::with_capacity(GRAPH_SAMPLES),
-            buffer_history: VecDeque::with_capacity(GRAPH_SAMPLES),
+            bitrate_history: TelemetryRing::new(),
+            read_history: TelemetryRing::new(),
+            buffer_history: TelemetryRing::new(),
             context_menu_pos: (0.0, 0.0),
         };
 
@@ -584,15 +585,11 @@ impl PlayerView {
                             if poll_stats {
                                 eng.refresh_detailed_stats(&mut view.snapshot);
                                 view.apply_seek_settle_guard();
-                                push_sample(
-                                    &mut view.bitrate_history,
-                                    view.snapshot.total_bitrate_kbps,
-                                );
-                                push_sample(&mut view.read_history, view.snapshot.read_speed_kbs);
-                                push_sample(
-                                    &mut view.buffer_history,
-                                    view.snapshot.cache_ahead_secs,
-                                );
+                                view.bitrate_history
+                                    .push(view.snapshot.total_bitrate_kbps as f32);
+                                view.read_history.push(view.snapshot.read_speed_kbs as f32);
+                                view.buffer_history
+                                    .push(view.snapshot.cache_ahead_secs as f32);
                                 changed = true;
                             } else {
                                 let prev_pos = view.snapshot.position;
@@ -633,7 +630,7 @@ impl PlayerView {
                                 && tick_count.is_multiple_of(40)
                                 && view.snapshot.position > 5.0
                             {
-                                view.save_current_progress();
+                                view.save_current_progress_eco();
                             }
                         }
                     }
@@ -817,6 +814,39 @@ impl PlayerView {
         }
     }
 
+    /// Updates in-memory watch history and flushes `history.json` on an `EcoQoS` E-Core thread
+    /// (`0` synchronous disk syscalls on the GPUI 165Hz UI thread during playback).
+    fn save_current_progress_eco(&mut self) {
+        if self.snapshot.has_media && !self.snapshot.file_path.is_empty() {
+            let path = self.snapshot.file_path.as_ref();
+            let title = self.snapshot.title.as_ref();
+            let pos = self.snapshot.position;
+            let dur = self.snapshot.duration;
+            self.history.retain(|e| !e.path.eq_ignore_ascii_case(path));
+            self.history.insert(
+                0,
+                WatchHistoryEntry {
+                    path: path.to_string(),
+                    title: if title.is_empty() {
+                        path.to_string()
+                    } else {
+                        title.to_string()
+                    },
+                    position_secs: if dur > 10.0 && pos > dur - 10.0 {
+                        0.0
+                    } else {
+                        pos.max(0.0)
+                    },
+                    duration_secs: dur.max(0.0),
+                },
+            );
+            if self.history.len() > 16 {
+                self.history.truncate(16);
+            }
+            save_history_async_eco(self.history.clone());
+        }
+    }
+
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.save_current_progress();
         if let Some(eng) = self.engine() {
@@ -927,9 +957,9 @@ impl PlayerView {
         self.seek_drag_ratio = None;
         self.seek_hover_ratio = None;
         self.seek_settle_target = None;
-        self.bitrate_history.clear();
-        self.read_history.clear();
-        self.buffer_history.clear();
+        self.bitrate_history.reset();
+        self.read_history.reset();
+        self.buffer_history.reset();
 
         eng.load_file(trimmed, resume);
 
@@ -1427,17 +1457,24 @@ impl PlayerView {
             if let Some(eng) = self.engine() {
                 eng.refresh_detailed_stats(&mut self.snapshot);
             }
-            if self.bitrate_history.is_empty() && self.snapshot.total_bitrate_kbps > 0.0 {
+            let mut scratch = [0.0_f32; 64];
+            if self.bitrate_history.copy_chronological(&mut scratch) == 0
+                && self.snapshot.total_bitrate_kbps > 0.0
+            {
                 for _ in 0..8 {
-                    push_sample(&mut self.bitrate_history, self.snapshot.total_bitrate_kbps);
+                    self.bitrate_history
+                        .push(self.snapshot.total_bitrate_kbps as f32);
                 }
             }
-            if self.buffer_history.is_empty() && self.snapshot.cache_ahead_secs > 0.0 {
+            if self.buffer_history.copy_chronological(&mut scratch) == 0
+                && self.snapshot.cache_ahead_secs > 0.0
+            {
                 for _ in 0..8 {
-                    push_sample(&mut self.buffer_history, self.snapshot.cache_ahead_secs);
+                    self.buffer_history
+                        .push(self.snapshot.cache_ahead_secs as f32);
                 }
             }
-            push_sample(&mut self.read_history, self.snapshot.read_speed_kbs);
+            self.read_history.push(self.snapshot.read_speed_kbs as f32);
             let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
         }
         cx.notify();
@@ -2613,7 +2650,7 @@ impl PlayerView {
     fn render_video_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.snapshot;
         let title = if s.title.is_empty() {
-            "Saker".to_string()
+            SharedString::new_static("Saker")
         } else {
             s.title.clone()
         };
@@ -2685,7 +2722,7 @@ impl PlayerView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgba(0xFFFF_FFE6))
                                     .truncate()
-                                    .child(SharedString::from(title)),
+                                    .child(title),
                             )
                             .when_some(chapter_suffix, |row, ch| {
                                 row.child(
@@ -2845,8 +2882,8 @@ impl PlayerView {
         } else {
             s.position
         };
-        let cur_str = format_time(display_secs);
-        let rem_str = format!("-{}", format_time((duration - display_secs).max(0.0)));
+        let cur_str = format_timestamp_shared(display_secs, false, false);
+        let rem_str = format_timestamp_shared((duration - display_secs).max(0.0), true, false);
         let vol_ratio = if s.is_muted {
             0.0_f32
         } else {
@@ -3237,7 +3274,7 @@ impl PlayerView {
                                         .flex()
                                         .justify_end()
                                         .text_color(rgba(0xFFFF_FFE6))
-                                        .child(SharedString::from(cur_str)),
+                                        .child(cur_str),
                                 )
                             })
                             .child(
@@ -3323,7 +3360,7 @@ impl PlayerView {
                                                                 .overflow_hidden()
                                                                 .bg(rgb(CANVAS_VOID))
                                                                 .child(
-                                                                    img(ImageSource::Image(
+                                                                    img(ImageSource::Render(
                                                                         frame_img,
                                                                     ))
                                                                     .w(px(160.0))
@@ -3454,7 +3491,7 @@ impl PlayerView {
                                         .w(px(VIDEO_TIME_COL_W))
                                         .flex_shrink_0()
                                         .text_color(rgb(TEXT_MUTED))
-                                        .child(SharedString::from(rem_str)),
+                                        .child(rem_str),
                                 )
                             }),
                     ),
@@ -3489,8 +3526,8 @@ impl PlayerView {
         } else {
             s.position
         };
-        let cur_str = format_time_mmss(display_secs);
-        let rem_str = format!("-{}", format_time_mmss((duration - display_secs).max(0.0)));
+        let cur_str = format_timestamp_shared(display_secs, false, true);
+        let rem_str = format_timestamp_shared((duration - display_secs).max(0.0), true, true);
         let vol_ratio = if s.is_muted {
             0.0_f32
         } else {
@@ -3498,16 +3535,16 @@ impl PlayerView {
         };
 
         let title = if s.title.is_empty() {
-            "Saker".to_string()
+            SharedString::new_static("Saker")
         } else {
             s.title.clone()
         };
         let lang = self.config.lang();
-        let subtitle = match (s.artist.is_empty(), s.album.is_empty()) {
-            (false, false) => format!("{} · {}", s.artist, s.album),
+        let subtitle: SharedString = match (s.artist.is_empty(), s.album.is_empty()) {
+            (false, false) => SharedString::from(format!("{} · {}", s.artist, s.album)),
             (false, true) => s.artist.clone(),
             (true, false) => s.album.clone(),
-            (true, true) => lang.tr("本地音频", "Local Audio").into(),
+            (true, true) => SharedString::new_static(lang.tr("本地音频", "Local Audio")),
         };
         let spec_line = s.audio_spec_line(lang);
         let art_sz = if s.is_paused {
@@ -3706,7 +3743,7 @@ impl PlayerView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(TEXT_PRIMARY))
                                             .truncate()
-                                            .child(SharedString::from(title)),
+                                            .child(title),
                                     )
                                     .child(
                                         div()
@@ -3715,7 +3752,7 @@ impl PlayerView {
                                             .text_size(px(ml.sub_sz))
                                             .text_color(rgb(TEXT_MUTED))
                                             .truncate()
-                                            .child(SharedString::from(subtitle)),
+                                            .child(subtitle),
                                     )
                             })
                             // Seek Row (Always gently visible even in immersive idle)
@@ -3734,7 +3771,7 @@ impl PlayerView {
                                             .flex_shrink_0()
                                             .flex()
                                             .justify_end()
-                                            .child(SharedString::from(cur_str)),
+                                            .child(cur_str),
                                     )
                                     .child(
                                         div()
@@ -3812,10 +3849,7 @@ impl PlayerView {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .w(px(ml.time_col_w))
-                                            .flex_shrink_0()
-                                            .child(SharedString::from(rem_str)),
+                                        div().w(px(ml.time_col_w)).flex_shrink_0().child(rem_str),
                                     ),
                             )
                             // Transport Row + Aligned Volume Row + Cohesive Spec Line (fixed slot height = zero jump on auto-hide!)
@@ -6112,17 +6146,20 @@ impl PlayerView {
         let vp_h = f32::from(vp.height).round() as i32;
         let scale = window.scale_factor();
 
-        let file_name = Path::new(&s.file_path)
+        let file_name = Path::new(s.file_path.as_ref())
             .file_name()
-            .map_or_else(|| s.title.clone(), |n| n.to_string_lossy().into_owned());
+            .map_or_else(|| s.title.to_string(), |n| n.to_string_lossy().into_owned());
         let pipeline = if s.is_audio_only {
             format!("vid=no · {}", s.current_ao)
         } else if s.is_zero_copy() {
-            format!("{} · {} (Zero-Copy)", s.current_vo, s.hwdec_current)
-        } else if !s.hwdec_current.is_empty() && s.hwdec_current != "no" {
-            format!("{} · {}", s.current_vo, s.hwdec_current)
+            format!(
+                "dcomp-1hwnd · {} · {} (Zero-Copy)",
+                s.current_vo, s.hwdec_current
+            )
+        } else if !s.hwdec_current.is_empty() && s.hwdec_current.as_ref() != "no" {
+            format!("dcomp-1hwnd · {} · {}", s.current_vo, s.hwdec_current)
         } else {
-            format!("{} · sw-decode", s.current_vo)
+            format!("dcomp-1hwnd · {} · sw-decode", s.current_vo)
         };
         let media_id_line = format!("{file_name} / {pipeline}");
 
@@ -6196,17 +6233,17 @@ impl PlayerView {
                 "none (vid=no)".to_string()
             } else if s.video_codec.is_empty() {
                 "—".to_string()
-            } else if !s.hwdec_current.is_empty() && s.hwdec_current != "no" {
+            } else if !s.hwdec_current.is_empty() && s.hwdec_current.as_ref() != "no" {
                 format!("{} ({})", s.video_codec, s.hwdec_current)
             } else {
-                s.video_codec.clone()
+                s.video_codec.to_string()
             };
             let ac = if s.audio_codec.is_empty() {
                 "none".to_string()
             } else if s.audio_channels > 0 {
                 format!("{} ({}ch)", s.audio_codec, s.audio_channels)
             } else {
-                s.audio_codec.clone()
+                s.audio_codec.to_string()
             };
             format!("{vc} / {ac}")
         };
@@ -6272,22 +6309,26 @@ impl PlayerView {
         };
 
         // Contiguous 0-gap YouTube-style two-tone area strip (`Stream Bitrate` & `Buffer Health`)
+        // Zero heap allocations: reads lock-free `TelemetryRing<64>` straight onto stack `[f32; GRAPH_SAMPLES]`!
         let area_strip_row = |label: &'static str,
-                              samples: &VecDeque<f64>,
-                              ceil_floor: f64,
+                              ring: &TelemetryRing<64>,
+                              ceil_floor: f32,
                               base_hex: u32,
                               crest_hex: u32,
                               text: String| {
-            let peak = samples.iter().copied().fold(ceil_floor, f64::max) * 1.15;
-            let pad = GRAPH_SAMPLES.saturating_sub(samples.len());
-            let mut ratios: Vec<f32> = Vec::with_capacity(GRAPH_SAMPLES);
-            let seed_ratio = samples
-                .front()
+            let mut raw = [0.0_f32; 64];
+            let count = ring.copy_chronological(&mut raw);
+            let window_start = count.saturating_sub(GRAPH_SAMPLES);
+            let slice = &raw[window_start..count];
+            let peak = slice.iter().copied().fold(ceil_floor, f32::max) * 1.15;
+            let pad = GRAPH_SAMPLES.saturating_sub(slice.len());
+            let seed_ratio = slice
+                .first()
                 .copied()
-                .map_or(0.0, |v| ((v / peak).clamp(0.0, 1.0)) as f32);
-            ratios.resize(pad, seed_ratio);
-            for &v in samples {
-                ratios.push(((v / peak).clamp(0.0, 1.0)) as f32);
+                .map_or(0.0, |v| (v / peak).clamp(0.0, 1.0));
+            let mut ratios = [seed_ratio; GRAPH_SAMPLES];
+            for (i, &v) in slice.iter().enumerate() {
+                ratios[pad + i] = (v / peak).clamp(0.0, 1.0);
             }
 
             div()
@@ -6345,19 +6386,22 @@ impl PlayerView {
                 )
         };
 
-        // Contiguous 0-gap dark activity pulse strip (`Network / Disk Activity`)
-        let activity_strip_row = |label: &'static str, samples: &VecDeque<f64>, text: String| {
-            let peak = samples.iter().copied().fold(64.0_f64, f64::max);
-            let pad = GRAPH_SAMPLES.saturating_sub(samples.len());
-            let mut heights: Vec<f32> = Vec::with_capacity(GRAPH_SAMPLES);
-            heights.resize(pad, 0.0);
-            for &v in samples {
+        // Contiguous 0-gap dark activity pulse strip (`Network / Disk Activity`) — 100% stack-allocated!
+        let activity_strip_row = |label: &'static str, ring: &TelemetryRing<64>, text: String| {
+            let mut raw = [0.0_f32; 64];
+            let count = ring.copy_chronological(&mut raw);
+            let window_start = count.saturating_sub(GRAPH_SAMPLES);
+            let slice = &raw[window_start..count];
+            let peak = slice.iter().copied().fold(64.0_f32, f32::max);
+            let pad = GRAPH_SAMPLES.saturating_sub(slice.len());
+            let mut heights = [0.0_f32; GRAPH_SAMPLES];
+            for (i, &v) in slice.iter().enumerate() {
                 let h = if v <= 0.2 {
                     0.0
                 } else {
-                    (((v / peak).clamp(0.0, 1.0).sqrt() as f32) * STRIP_H).clamp(3.0, STRIP_H)
+                    ((v / peak).clamp(0.0, 1.0).sqrt() * STRIP_H).clamp(3.0, STRIP_H)
                 };
-                heights.push(h);
+                heights[pad + i] = h;
             }
 
             div()
@@ -6523,6 +6567,11 @@ impl Focusable for PlayerView {
 
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Drain lock-free SPSC VRAM reclamation ring so evicted DirectXAtlas tiles free immediately!
+        while let Some(evicted_tex) = self.thumbnailer.pop_evicted_texture() {
+            let _ = window.drop_image(evicted_tex);
+        }
+
         let has_media = self.snapshot.has_media;
         let is_audio = self.snapshot.is_audio_only;
         let show_video_chrome = self.show_chrome
@@ -7025,18 +7074,6 @@ fn volume_icon_for(muted: bool, volume: f64) -> &'static str {
     }
 }
 
-fn push_sample(q: &mut VecDeque<f64>, val: f64) {
-    let clean = if val.is_finite() && val >= 0.0 {
-        val
-    } else {
-        0.0
-    };
-    if q.len() >= GRAPH_SAMPLES {
-        let _ = q.pop_front();
-    }
-    q.push_back(clean);
-}
-
 fn extract_win32_hwnd(window: &Window) -> Result<isize, String> {
     let handle = HasWindowHandle::window_handle(window)
         .map_err(|e| format!("Failed to read raw window handle: {e}"))?;
@@ -7079,33 +7116,9 @@ fn settle_seek_position(
 }
 
 fn format_time(secs: f64) -> String {
-    if !secs.is_finite() || secs < 0.0 {
-        return "0:00".into();
-    }
-    let total = secs.floor() as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
-
-fn format_time_mmss(secs: f64) -> String {
-    if !secs.is_finite() || secs < 0.0 {
-        return "00:00".into();
-    }
-    let total = secs.floor() as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
+    format_timestamp_stack(secs, false, false)
+        .as_str()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -7120,8 +7133,10 @@ mod tests {
         if format_time(3661.0) != "1:01:01" {
             return Err("format_time hour mismatch");
         }
-        if format_time_mmss(5.0) != "00:05" || format_time_mmss(295.0) != "04:55" {
-            return Err("format_time_mmss mismatch");
+        if format_timestamp_stack(5.0, false, true).as_str() != "00:05"
+            || format_timestamp_stack(295.0, false, true).as_str() != "04:55"
+        {
+            return Err("format_timestamp_stack padded mismatch");
         }
         Ok(())
     }
