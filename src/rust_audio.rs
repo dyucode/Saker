@@ -39,13 +39,26 @@ use symphonia::core::units::{Time, TimeBase};
 
 pub(crate) const AUDIO_RING_CAP: usize = 32_768;
 
-/// Stereo audio frame tagged with a monotonic seek `epoch` so the WASAPI consumer skips stale
-/// pre-seek frames in `< 5 µs` and lands on Frame 0 of the new seek target with ZERO race condition!
-#[derive(Clone, Copy, Default)]
+/// Stereo audio frame tagged with a monotonic seek `epoch` AND optional exact container `pts_secs`
+/// (`< 0.0` when untagged) so the WASAPI consumer skips stale pre-seek frames in `< 5 µs` and
+/// anchors `MasterAudioClock` directly to the true hardware acoustic PTS with ZERO cumulative drift!
+#[derive(Clone, Copy)]
 pub(crate) struct TaggedAudioFrame {
+    pub pts_secs: f64,
     pub epoch: u32,
     pub l: f32,
     pub r: f32,
+}
+
+impl Default for TaggedAudioFrame {
+    fn default() -> Self {
+        Self {
+            pts_secs: -1.0,
+            epoch: 0,
+            l: 0.0,
+            r: 0.0,
+        }
+    }
 }
 
 /// Lock-free sub-millisecond Master Audio Clock shared between the `MMCSS Pro Audio` WASAPI thread
@@ -642,6 +655,7 @@ pub(crate) fn push_planar_audio_buffer<S>(
         let s1 = &ch1[offset..offset + chunk_len];
         for i in 0..chunk_len {
             stack_batch[i] = TaggedAudioFrame {
+                pts_secs: -1.0,
                 epoch: cur_epoch,
                 l: s0[i].into_sample(),
                 r: s1[i].into_sample(),
@@ -1459,6 +1473,19 @@ impl WsolaStretcher {
         self.primed = false;
     }
 
+    /// Returns unplayed lookahead device frames buffered inside WSOLA so `MasterAudioClock`
+    /// compensates exact time-stretcher pipeline latency during `!= 1.0x` playback.
+    #[inline]
+    fn lookahead_device_frames(&self) -> f64 {
+        if !self.primed {
+            return 0.0;
+        }
+        (self
+            .in_buf
+            .len()
+            .saturating_sub(WSOLA_SEARCH + self.out_pos)) as f64
+    }
+
     fn next_stretched_frame<F>(&mut self, speed: f64, mut pull_frame: F) -> Option<[f32; 2]>
     where
         F: FnMut() -> Option<[f32; 2]>,
@@ -1681,6 +1708,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
     let mut was_stretching = false;
     let mut fade_in_rem: u32 = 0;
     let mut epoch_source_secs: f64 = 0.0;
+    let mut last_popped_pts_secs: f64 = -1.0;
     let mut last_null_tick = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1690,6 +1718,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             resampler.reset();
             wsola.reset();
             epoch_source_secs = 0.0;
+            last_popped_pts_secs = -1.0;
             // 2.5ms zero-click micro-fade-in while keeping WASAPI running continuously
             // (NEVER Stop/Reset/Start -> zero Bluetooth A2DP re-sync stutter!).
             fade_in_rem = 128;
@@ -1764,10 +1793,14 @@ pub(crate) fn wasapi_render_loop_shared<F>(
         }
 
         // Skips any stale pre-seek frames in < 5 µs, stopping at Frame 0 of the active epoch!
+        let latest_pts_cell = std::cell::Cell::new(last_popped_pts_secs);
         let pop_source_frame = |out: &mut [f32; 2]| -> bool {
             let target_ep = active_epoch.load(Ordering::Acquire);
             while let Some(f) = pcm_ring.try_pop() {
                 if f.epoch == target_ep {
+                    if f.pts_secs >= 0.0 {
+                        latest_pts_cell.set(f.pts_secs);
+                    }
                     out[0] = f.l;
                     out[1] = f.r;
                     return true;
@@ -1806,6 +1839,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             };
 
             let mut played_source_frames = 0.0_f64;
+            let mut written_dev_frames = 0_u32;
             let mut hit_underrun = false;
             let source_advance_per_out = speed * (f64::from(want_rate) / f64::from(dev_rate));
 
@@ -1854,8 +1888,10 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                         }
                     }
                     played_source_frames += source_advance_per_out;
+                    written_dev_frames += 1;
                 }
             }
+            last_popped_pts_secs = latest_pts_cell.get();
 
             // SAFETY: Releases the exact `avail` frames requested from `GetBuffer`.
             let _ = unsafe { sess.render.ReleaseBuffer(avail, 0) };
@@ -1868,8 +1904,17 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 epoch_source_secs += delta_s;
                 if let Some(clk) = master_clock {
                     let hw_delay_s =
-                        (f64::from(pad + avail) / f64::from(dev_rate)).mul_add(speed, 0.0);
-                    let heard = (clk.epoch_base_secs() + epoch_source_secs - hw_delay_s).max(0.0);
+                        (f64::from(pad + written_dev_frames) / f64::from(dev_rate)) * speed;
+                    let wsola_delay_s = if use_wsola {
+                        (wsola.lookahead_device_frames() / f64::from(dev_rate)) * speed
+                    } else {
+                        0.0
+                    };
+                    let heard = if last_popped_pts_secs >= 0.0 {
+                        (last_popped_pts_secs - hw_delay_s - wsola_delay_s).max(0.0)
+                    } else {
+                        (clk.epoch_base_secs() + epoch_source_secs - hw_delay_s).max(0.0)
+                    };
                     clk.publish_heard_pts(heard);
                 }
                 if drives_position_and_eof {
@@ -1880,7 +1925,12 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                         .store(next_pos.to_bits(), Ordering::Relaxed);
                 }
             } else if paused && let Some(clk) = master_clock {
-                clk.publish_heard_pts(clk.epoch_base_secs() + epoch_source_secs);
+                let paused_pts = if last_popped_pts_secs >= 0.0 {
+                    last_popped_pts_secs
+                } else {
+                    clk.epoch_base_secs() + epoch_source_secs
+                };
+                clk.publish_heard_pts(paused_pts);
             }
 
             if drives_position_and_eof
@@ -1917,10 +1967,16 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 }
             }
             if drained > 0 {
+                last_popped_pts_secs = latest_pts_cell.get();
                 let delta_s = drained as f64 / f64::from(want_rate);
                 epoch_source_secs += delta_s;
                 if let Some(clk) = master_clock {
-                    clk.publish_heard_pts(clk.epoch_base_secs() + epoch_source_secs);
+                    let null_heard = if last_popped_pts_secs >= 0.0 {
+                        last_popped_pts_secs
+                    } else {
+                        clk.epoch_base_secs() + epoch_source_secs
+                    };
+                    clk.publish_heard_pts(null_heard);
                 }
                 if drives_position_and_eof {
                     let next_pos = hot.position() + delta_s;

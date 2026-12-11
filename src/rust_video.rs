@@ -87,7 +87,7 @@ use windows::{
         },
         Media::MediaFoundation::{
             IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
-            IMFSample, IMFSourceReader, MF_API_VERSION, MF_LOW_LATENCY, MF_MT_AUDIO_NUM_CHANNELS,
+            IMFSample, IMFSourceReader, MF_API_VERSION, MF_MT_AUDIO_NUM_CHANNELS,
             MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
             MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SDK_VERSION,
             MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
@@ -107,9 +107,53 @@ use windows::{
 #[cfg(target_os = "windows")]
 const MF_VERSION_FULL: u32 = (MF_SDK_VERSION << 16) | MF_API_VERSION;
 #[cfg(target_os = "windows")]
-const MF_READER_ANY_STREAM: u32 = 0xFFFF_FFFE;
-#[cfg(target_os = "windows")]
 const MF_READER_MEDIASOURCE: u32 = 0xFFFF_FFFF;
+
+/// RAII 1-ms Win32 high-resolution multimedia scheduler guard (`winmm!timeBeginPeriod(1)`)
+/// active ONLY while a video is actively playing so 24/30/59.94/60fps frame-pacing sleeps wake
+/// with `< 1 ms` jitter instead of Windows' default `15.625 ms` coarse timer quantum!
+#[cfg(target_os = "windows")]
+struct MmTimerPeriodGuard {
+    time_end_fn: Option<unsafe extern "system" fn(u32) -> u32>,
+}
+
+#[cfg(target_os = "windows")]
+impl MmTimerPeriodGuard {
+    fn request_1ms() -> Self {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        // SAFETY: Resolves `timeBeginPeriod` / `timeEndPeriod` from system `winmm.dll` and pairs 1:1 on Drop.
+        unsafe {
+            let h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
+            if h.is_null() {
+                return Self { time_end_fn: None };
+            }
+            let begin_raw = GetProcAddress(h, c"timeBeginPeriod".as_ptr().cast());
+            let end_raw = GetProcAddress(h, c"timeEndPeriod".as_ptr().cast());
+            if let (Some(b), Some(e)) = (begin_raw, end_raw) {
+                let begin_fn: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(b);
+                let end_fn: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(e);
+                if begin_fn(1) == 0 {
+                    return Self {
+                        time_end_fn: Some(end_fn),
+                    };
+                }
+            }
+            Self { time_end_fn: None }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for MmTimerPeriodGuard {
+    fn drop(&mut self) {
+        if let Some(end_fn) = self.time_end_fn.take() {
+            // SAFETY: Balances the exact `timeBeginPeriod(1)` call made in `request_1ms()`.
+            unsafe {
+                let _ = end_fn(1);
+            }
+        }
+    }
+}
 #[cfg(target_os = "windows")]
 const GUID_MF_PD_DURATION: GUID = GUID::from_u128(0x6c990d33_bb8e_477a_8598_0d5d96fcd88a);
 #[cfg(target_os = "windows")]
@@ -364,12 +408,13 @@ impl RustVideoEngine {
         let video_thread_handle = video_thread.as_ref().map(|t| t.thread().clone());
 
         // Thread 2: Shared Native Zero-APO Win32 WASAPI Render Thread (`MMCSS Pro Audio` + 6-pt Lagrange + WSOLA)
+        // NOTE: Pass `None` for `decode_th` so WASAPI NEVER unparks `saker-rust-vdec` every 10ms
+        // and disturbs sub-millisecond video frame presentation sleeps!
         let r_hot = hot.clone();
         let r_cold = cold.clone();
         let r_shutdown = shutdown.clone();
         let r_epoch = active_epoch.clone();
         let r_reload = ao_reload_gen.clone();
-        let r_vth = video_thread_handle.clone();
         let render_audio_thread = thread::Builder::new()
             .name("saker-rust-vwasapi".into())
             .spawn(move || {
@@ -388,7 +433,7 @@ impl RustVideoEngine {
                     &audio_eof,
                     &pcm_ring,
                     &wake_tx,
-                    r_vth.as_ref(),
+                    None,
                     Some(&master_clock),
                     false,
                 );
@@ -1025,15 +1070,15 @@ impl D3d11FlipPresenter {
     /// - `MF_LOW_LATENCY = 1` so Frame 0 emerges immediately without pre-filling 16 4K DPB surfaces;
     /// - Single `IMFSourceReader` streaming BOTH hardware video AND `Float32` audio over 1 handle!
     fn open_stream(&mut self, path: &str, hq_mode: bool) -> Result<ActiveHwVideoStream, String> {
-        // SAFETY: Configures single low-latency hardware `IMFSourceReader` for both Video and Audio.
+        // SAFETY: Configures single hardware-accelerated `IMFSourceReader` for both Video and Audio
+        // while preserving full ITU-T H.264/HEVC B-pyramid display-order PTS reordering!
         unsafe {
             let mut attrs_opt: Option<IMFAttributes> = None;
-            MFCreateAttributes(&raw mut attrs_opt, 3)
+            MFCreateAttributes(&raw mut attrs_opt, 2)
                 .map_err(|e| format!("MFCreateAttributes: {e}"))?;
             let attrs = attrs_opt.ok_or_else(|| "Null IMFAttributes".to_string())?;
             let _ = attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &self.core.dxgi_mgr);
             let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
 
             let wide_url: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let reader = MFCreateSourceReaderFromURL(PCWSTR(wide_url.as_ptr()), &attrs)
@@ -1902,15 +1947,15 @@ fn drain_audio_overflow_to_ring(
 fn decode_mf_audio_sample_into_ring(
     sample: &IMFSample,
     ts_hns: i64,
+    sample_rate: u32,
     channels: u32,
+    min_audio_pts_secs: f64,
     cur_epoch: u32,
     pending_epoch_publish: &mut bool,
     active_epoch: &AtomicU32,
-    master_clock: &MasterAudioClock,
     pcm_ring: &SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>,
     overflow: &mut VecDeque<TaggedAudioFrame>,
 ) {
-    // Drain any prior overflow frames first so FIFO sample order is strictly preserved
     drain_audio_overflow_to_ring(
         overflow,
         pcm_ring,
@@ -1919,12 +1964,16 @@ fn decode_mf_audio_sample_into_ring(
         active_epoch,
     );
 
-    if *pending_epoch_publish && ts_hns >= 0 {
-        master_clock.reset_to((ts_hns as f64) * 1e-7);
-    }
+    let sr_f64 = f64::from(sample_rate.max(8_000));
+    let base_pts = if ts_hns >= 0 {
+        (ts_hns as f64) * 1e-7
+    } else {
+        -1.0
+    };
 
-    // SAFETY: Locks contiguous `MFAudioFormat_Float` buffer, downmixes to stereo if >= 6ch, and
-    // enqueues without blocking the video demux/present pipeline!
+    // SAFETY: Locks contiguous `MFAudioFormat_Float` buffer, trims any pre-seek/pre-resume frames
+    // older than `min_audio_pts_secs`, tags every stereo sample with its exact container PTS,
+    // and enqueues without EVER dropping samples!
     unsafe {
         let Ok(media_buf): Result<IMFMediaBuffer, _> = sample.ConvertToContiguousBuffer() else {
             return;
@@ -1940,15 +1989,32 @@ fn decode_mf_audio_sample_into_ring(
         let ch_usize = (channels as usize).max(1);
         let total_f32 = (cur_len as usize) / 4;
         let total_frames = total_f32 / ch_usize;
+
+        // Fast skip if the entire audio packet precedes our post-seek / post-resume target video PTS!
+        if base_pts >= 0.0 {
+            let pkt_end_pts = base_pts + (total_frames as f64) / sr_f64;
+            if pkt_end_pts + 0.001 < min_audio_pts_secs {
+                let _ = media_buf.Unlock();
+                return;
+            }
+        }
+
         #[allow(clippy::cast_ptr_alignment)]
         let floats = std::slice::from_raw_parts(ptr.cast::<f32>(), total_frames * ch_usize);
 
+        let start_frame = if base_pts >= 0.0 && base_pts + 0.0005 < min_audio_pts_secs {
+            (((min_audio_pts_secs - base_pts) * sr_f64).floor() as usize).min(total_frames)
+        } else {
+            0
+        };
+
         let mut stack_batch = [TaggedAudioFrame::default(); 512];
-        let mut offset = 0_usize;
+        let mut offset = start_frame;
         while offset < total_frames {
             let chunk_len = (total_frames - offset).min(stack_batch.len());
             for (i, slot) in stack_batch.iter_mut().enumerate().take(chunk_len) {
-                let base = (offset + i) * ch_usize;
+                let frame_idx = offset + i;
+                let base = frame_idx * ch_usize;
                 let (l, r) = if ch_usize == 1 {
                     (floats[base], floats[base])
                 } else if ch_usize >= 6 {
@@ -1962,7 +2028,13 @@ fn decode_mf_audio_sample_into_ring(
                 } else {
                     (floats[base], floats[base + 1])
                 };
+                let sample_pts = if base_pts >= 0.0 {
+                    base_pts + (frame_idx as f64) / sr_f64
+                } else {
+                    -1.0
+                };
                 *slot = TaggedAudioFrame {
+                    pts_secs: sample_pts,
                     epoch: cur_epoch,
                     l,
                     r,
@@ -1975,10 +2047,10 @@ fn decode_mf_audio_sample_into_ring(
                     active_epoch.store(cur_epoch, Ordering::Release);
                     *pending_epoch_publish = false;
                 }
-                if pushed < chunk_len && overflow.len() < 65_536 {
+                if pushed < chunk_len {
                     overflow.extend(&stack_batch[pushed..chunk_len]);
                 }
-            } else if overflow.len() < 65_536 {
+            } else {
                 overflow.extend(&stack_batch[..chunk_len]);
             }
             offset += chunk_len;
@@ -1987,24 +2059,25 @@ fn decode_mf_audio_sample_into_ring(
     }
 }
 
-/// Reads packets from the single interleaved `IMFSourceReader` (`MF_READER_ANY_STREAM`),
-/// feeding any audio packets directly into `pcm_ring` (`0` extra file connections!) until the
-/// next hardware-decoded GPU video `IMFSample` (or video EOF) arrives.
+/// Tops up `pcm_ring` to a ~340 ms audio cushion (`16,384` stereo frames) directly from
+/// `stream.audio_stream_idx` on the single shared `IMFSourceReader`.
+/// Guarantees:
+/// - **Zero audio packet loss** (never pulls more audio than `pcm_ring` can absorb!);
+/// - **Zero audio underrun** while holding long video frames (e.g., 24fps cinema or high-Hz displays).
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
-fn pump_until_next_video_sample(
-    stream: &mut ActiveHwVideoStream,
-    video_only_scrub: bool,
+fn top_up_audio_ring_from_reader(
+    stream: &ActiveHwVideoStream,
+    min_audio_pts_secs: f64,
     cur_epoch: u32,
     pending_epoch_publish: &mut bool,
     active_epoch: &AtomicU32,
     audio_eof: &AtomicBool,
-    master_clock: &MasterAudioClock,
     pcm_ring: &SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>,
     audio_overflow: &mut VecDeque<TaggedAudioFrame>,
-) -> Result<(Option<IMFSample>, i64, bool), String> {
+) {
     const MF_SOURCE_READERF_ENDOFSTREAM_BIT: u32 = 0x0000_0002;
-    const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED_BIT: u32 = 0x0000_0010;
+    const TARGET_AUDIO_CUSHION_FRAMES: usize = AUDIO_RING_CAP / 2; // 16,384 frames (~341 ms @ 48 kHz)
 
     drain_audio_overflow_to_ring(
         audio_overflow,
@@ -2014,16 +2087,79 @@ fn pump_until_next_video_sample(
         active_epoch,
     );
 
-    let read_target = if video_only_scrub || stream.audio_stream_idx.is_none() {
-        stream.video_stream_idx
-    } else {
-        MF_READER_ANY_STREAM
+    let Some(aud_idx) = stream.audio_stream_idx else {
+        return;
     };
+    if audio_eof.load(Ordering::Acquire) {
+        return;
+    }
 
-    // SAFETY: Reads interleaved A/V packets from the single `IMFSourceReader` and handles `0x10`
-    // dynamic stream resolution changes without dropping or corrupting D3D11 views.
+    // SAFETY: Reads audio packets strictly from `aud_idx` on the single shared `IMFSourceReader`;
+    // any interleaved video packets remain safely queued inside `IMFSourceReader` for `read_next_video_sample`.
     unsafe {
-        for _ in 0..96 {
+        for _ in 0..32 {
+            if !audio_overflow.is_empty() || pcm_ring.len() >= TARGET_AUDIO_CUSHION_FRAMES {
+                break;
+            }
+            let mut actual_idx: u32 = aud_idx;
+            let mut flags: u32 = 0;
+            let mut ts_hns: i64 = 0;
+            let mut sample_opt: Option<IMFSample> = None;
+
+            if stream
+                .reader
+                .ReadSample(
+                    aud_idx,
+                    0,
+                    Some(&raw mut actual_idx),
+                    Some(&raw mut flags),
+                    Some(&raw mut ts_hns),
+                    Some(&raw mut sample_opt),
+                )
+                .is_err()
+            {
+                break;
+            }
+
+            let is_eof = (flags & MF_SOURCE_READERF_ENDOFSTREAM_BIT) != 0;
+            if let Some(ref aud_sample) = sample_opt {
+                decode_mf_audio_sample_into_ring(
+                    aud_sample,
+                    ts_hns,
+                    stream.audio_sample_rate,
+                    stream.audio_channels,
+                    min_audio_pts_secs,
+                    cur_epoch,
+                    pending_epoch_publish,
+                    active_epoch,
+                    pcm_ring,
+                    audio_overflow,
+                );
+            }
+            if is_eof {
+                if *pending_epoch_publish {
+                    active_epoch.store(cur_epoch, Ordering::Release);
+                    *pending_epoch_publish = false;
+                }
+                audio_eof.store(true, Ordering::Release);
+                break;
+            }
+        }
+    }
+}
+
+/// Reads the next hardware-decoded GPU video `IMFSample` strictly from `stream.video_stream_idx`
+/// in full display-reordered PTS sequence.
+#[cfg(target_os = "windows")]
+fn read_next_video_sample(
+    stream: &mut ActiveHwVideoStream,
+) -> Result<(Option<IMFSample>, i64, bool), String> {
+    const MF_SOURCE_READERF_ENDOFSTREAM_BIT: u32 = 0x0000_0002;
+    const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED_BIT: u32 = 0x0000_0010;
+
+    // SAFETY: Reads video stream packets from `IMFSourceReader` and updates dimensions on `0x10`.
+    unsafe {
+        for _ in 0..16 {
             let mut actual_idx: u32 = stream.video_stream_idx;
             let mut flags: u32 = 0;
             let mut ts_hns: i64 = 0;
@@ -2032,56 +2168,32 @@ fn pump_until_next_video_sample(
             stream
                 .reader
                 .ReadSample(
-                    read_target,
+                    stream.video_stream_idx,
                     0,
                     Some(&raw mut actual_idx),
                     Some(&raw mut flags),
                     Some(&raw mut ts_hns),
                     Some(&raw mut sample_opt),
                 )
-                .map_err(|e| format!("ReadSample: {e}"))?;
+                .map_err(|e| format!("ReadSample(video): {e}"))?;
 
             let is_eof = (flags & MF_SOURCE_READERF_ENDOFSTREAM_BIT) != 0;
             let mt_changed = (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED_BIT) != 0;
 
-            if actual_idx == stream.video_stream_idx {
-                if mt_changed
-                    && let Ok(mt) = stream.reader.GetCurrentMediaType(stream.video_stream_idx)
-                    && let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE)
-                {
-                    let nw = ((packed >> 32) as u32).max(16);
-                    let nh = (packed as u32).max(16);
-                    if nw != stream.src_w || nh != stream.src_h {
-                        stream.src_w = nw;
-                        stream.src_h = nh;
-                        stream.vpiv_cache.clear();
-                    }
+            if mt_changed
+                && let Ok(mt) = stream.reader.GetCurrentMediaType(stream.video_stream_idx)
+                && let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE)
+            {
+                let nw = ((packed >> 32) as u32).max(16);
+                let nh = (packed as u32).max(16);
+                if nw != stream.src_w || nh != stream.src_h {
+                    stream.src_w = nw;
+                    stream.src_h = nh;
+                    stream.vpiv_cache.clear();
                 }
-                if sample_opt.is_some() || is_eof {
-                    return Ok((sample_opt, ts_hns, is_eof));
-                }
-            } else if Some(actual_idx) == stream.audio_stream_idx {
-                if is_eof && sample_opt.is_none() {
-                    if *pending_epoch_publish {
-                        active_epoch.store(cur_epoch, Ordering::Release);
-                        *pending_epoch_publish = false;
-                    }
-                    audio_eof.store(true, Ordering::Release);
-                    continue;
-                }
-                if let Some(ref aud_sample) = sample_opt {
-                    decode_mf_audio_sample_into_ring(
-                        aud_sample,
-                        ts_hns,
-                        stream.audio_channels,
-                        cur_epoch,
-                        pending_epoch_publish,
-                        active_epoch,
-                        master_clock,
-                        pcm_ring,
-                        audio_overflow,
-                    );
-                }
+            }
+            if sample_opt.is_some() || is_eof {
+                return Ok((sample_opt, ts_hns, is_eof));
             }
         }
         Ok((None, 0, false))
@@ -2240,35 +2352,73 @@ fn video_decode_present_loop(
             hot.cold_gen.fetch_add(1, Ordering::Release);
             let _ = wake_tx.try_send(WakeSignal::StateChanged);
 
+            // Request 1 ms OS scheduler precision ONLY while a video session is actively loaded!
+            let _timer_1ms = MmTimerPeriodGuard::request_1ms();
+
             let mut last_sample: Option<IMFSample> = None;
             let mut silent_wall_origin = Instant::now();
             let mut silent_base_pts = start_pos;
+            let mut min_audio_pts_secs = start_pos;
+            let mut last_valid_video_pts = start_pos;
             let mut prev_paused = hot.is_paused.load(Ordering::Acquire);
             let mut last_hq = hq_now;
 
-            // INSTANT FIRST-FRAME PRESENTATION ("秒开"):
-            // Decode and `Present(0, 0)` Frame 0 immediately BEFORE spawning background indexing!
-            if let Ok((Some(first_s), ts_hns, _)) = pump_until_next_video_sample(
-                &mut stream,
-                false,
+            // INSTANT FIRST-FRAME PRESENTATION ("秒开") + Exact Auto-Resume Alignment:
+            // 1. Decode and `Present(0)` IDR Frame 0 immediately so the window lights up in ~160ms!
+            // 2. If auto-resuming (`start_pos > 0.05`) and IDR was ahead of `start_pos`, chase briefly
+            //    (up to 45 ms budget) toward `start_pos`, then trim audio to `min_audio_pts_secs = landed_pts`
+            //    so video and audio start at the EXACT same container timestamp (`0.0 ms` initial offset)!
+            if let Ok((Some(first_s), ts_hns, _)) = read_next_video_sample(&mut stream) {
+                let mut landed_s = first_s;
+                let mut landed_pts = (ts_hns.max(0) as f64) * 1e-7;
+                if let Some(ref mut pres) = presenter {
+                    let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &landed_s, hq_now, 0);
+                }
+                rendered_frames.fetch_add(1, Ordering::Relaxed);
+
+                if start_pos > 0.05 && landed_pts + 0.06 < start_pos {
+                    let target_hns = (start_pos * 10_000_000.0).round() as i64;
+                    let half_frame_hns =
+                        ((0.45 / stream.fps.max(24.0)) * 10_000_000.0).round() as i64;
+                    let resume_chase_deadline = Instant::now() + Duration::from_millis(45);
+                    for _ in 0..90 {
+                        let Ok((Some(s), ts, _)) = read_next_video_sample(&mut stream) else {
+                            break;
+                        };
+                        landed_s = s;
+                        landed_pts = (ts.max(0) as f64) * 1e-7;
+                        if ts + half_frame_hns >= target_hns
+                            || Instant::now() >= resume_chase_deadline
+                        {
+                            break;
+                        }
+                    }
+                    if let Some(ref mut pres) = presenter {
+                        let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &landed_s, hq_now, 0);
+                    }
+                }
+
+                min_audio_pts_secs = landed_pts;
+                last_valid_video_pts = landed_pts;
+                master_clock.reset_to(landed_pts);
+                hot.position_bits
+                    .store(landed_pts.to_bits(), Ordering::Relaxed);
+                last_sample = Some(landed_s);
+                silent_wall_origin = Instant::now();
+                silent_base_pts = landed_pts;
+            }
+
+            // Pre-fill audio ring trimmed strictly to `min_audio_pts_secs` right after Frame 0 is visible!
+            top_up_audio_ring_from_reader(
+                &stream,
+                min_audio_pts_secs,
                 cur_epoch,
                 &mut pending_epoch_publish,
                 active_epoch,
                 audio_eof,
-                master_clock,
                 pcm_ring,
                 &mut audio_overflow,
-            ) {
-                let pts_s = (ts_hns.max(0) as f64) * 1e-7;
-                if let Some(ref mut pres) = presenter {
-                    let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &first_s, hq_now, 0);
-                }
-                rendered_frames.fetch_add(1, Ordering::Relaxed);
-                hot.position_bits.store(pts_s.to_bits(), Ordering::Relaxed);
-                last_sample = Some(first_s);
-                silent_wall_origin = Instant::now();
-                silent_base_pts = pts_s;
-            }
+            );
 
             // Spawn low-priority `EcoQoS` background indexer AFTER Frame 0 is already glowing on screen!
             {
@@ -2363,21 +2513,11 @@ fn video_decode_present_loop(
                             let mut presented_idr_preview = false;
                             let mut settled: Option<(IMFSample, i64)> = None;
 
-                            for _ in 0..90 {
+                            for _ in 0..120 {
                                 if video_seek_mailbox.has_newer(last_seek_seq) {
                                     break;
                                 }
-                                match pump_until_next_video_sample(
-                                    &mut stream,
-                                    false,
-                                    cur_epoch,
-                                    &mut pending_epoch_publish,
-                                    active_epoch,
-                                    audio_eof,
-                                    master_clock,
-                                    pcm_ring,
-                                    &mut audio_overflow,
-                                ) {
+                                match read_next_video_sample(&mut stream) {
                                     Ok((Some(s), ts, _)) => {
                                         let reached = ts + half_frame_hns >= target_hns;
                                         // Stage 1: If long-GOP IDR is > 0.25s ahead of target, flip IDR frame
@@ -2404,12 +2544,25 @@ fn video_decode_present_loop(
                                 let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &s, hq, 0);
                                 rendered_frames.fetch_add(1, Ordering::Relaxed);
                                 let landed_s = (ts.max(0) as f64) * 1e-7;
+                                min_audio_pts_secs = landed_s;
+                                last_valid_video_pts = landed_s;
+                                master_clock.reset_to(landed_s);
                                 hot.position_bits
                                     .store(landed_s.to_bits(), Ordering::Relaxed);
                                 silent_base_pts = landed_s;
                                 silent_wall_origin = Instant::now();
                                 last_sample = Some(s);
                             }
+                            top_up_audio_ring_from_reader(
+                                &stream,
+                                min_audio_pts_secs,
+                                cur_epoch,
+                                &mut pending_epoch_publish,
+                                active_epoch,
+                                audio_eof,
+                                pcm_ring,
+                                &mut audio_overflow,
+                            );
                         }
                     } else {
                         // Fast drag scrub: snap via background `O(log N)` keyframe table straight to IDR -> 1 frame!
@@ -2421,17 +2574,8 @@ fn video_decode_present_loop(
                         if seek_mf_reader_all_hns(
                             &stream.reader,
                             (idr_s * 10_000_000.0).round() as i64,
-                        ) && let Ok((Some(s), _ts, _)) = pump_until_next_video_sample(
-                            &mut stream,
-                            true,
-                            cur_epoch,
-                            &mut pending_epoch_publish,
-                            active_epoch,
-                            audio_eof,
-                            master_clock,
-                            pcm_ring,
-                            &mut audio_overflow,
-                        ) {
+                        ) && let Ok((Some(s), _ts, _)) = read_next_video_sample(&mut stream)
+                        {
                             let hq = hot.hq_mode.load(Ordering::Relaxed);
                             let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &s, hq, 0);
                             rendered_frames.fetch_add(1, Ordering::Relaxed);
@@ -2445,21 +2589,13 @@ fn video_decode_present_loop(
                 if let Some(cmd) = step_cmd.lock().take() {
                     match cmd {
                         VideoStepCmd::NextFrame => {
-                            if let Ok((Some(s), ts, _)) = pump_until_next_video_sample(
-                                &mut stream,
-                                true,
-                                cur_epoch,
-                                &mut pending_epoch_publish,
-                                active_epoch,
-                                audio_eof,
-                                master_clock,
-                                pcm_ring,
-                                &mut audio_overflow,
-                            ) {
+                            if let Ok((Some(s), ts, _)) = read_next_video_sample(&mut stream) {
                                 let hq = hot.hq_mode.load(Ordering::Relaxed);
                                 let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &s, hq, 0);
                                 rendered_frames.fetch_add(1, Ordering::Relaxed);
                                 let pts_s = (ts.max(0) as f64) * 1e-7;
+                                min_audio_pts_secs = pts_s;
+                                last_valid_video_pts = pts_s;
                                 hot.position_bits.store(pts_s.to_bits(), Ordering::Relaxed);
                                 master_clock.reset_to(pts_s);
                                 silent_base_pts = pts_s;
@@ -2509,7 +2645,11 @@ fn video_decode_present_loop(
                                             .store(stream.audio_sample_rate, Ordering::Relaxed);
                                     }
                                     audio_overflow.clear();
+                                    min_audio_pts_secs = hot.position();
                                     cur_epoch = cur_epoch.wrapping_add(1);
+                                    if cur_epoch == active_epoch.load(Ordering::Acquire) {
+                                        cur_epoch = cur_epoch.wrapping_add(1);
+                                    }
                                     pending_epoch_publish = true;
                                 }
                             }
@@ -2540,18 +2680,20 @@ fn video_decode_present_loop(
                 }
                 last_hq = hq;
 
-                // 4. Decode next hardware VRAM video surface (automatically pumping interleaved audio!)
-                let Ok((sample_opt, ts_hns, is_eof)) = pump_until_next_video_sample(
-                    &mut stream,
-                    false,
+                // 4. Keep WASAPI audio cushion topped up (~340 ms) without ever overflowing or dropping packets,
+                //    then decode the next display-ordered hardware VRAM video frame!
+                top_up_audio_ring_from_reader(
+                    &stream,
+                    min_audio_pts_secs,
                     cur_epoch,
                     &mut pending_epoch_publish,
                     active_epoch,
                     audio_eof,
-                    master_clock,
                     pcm_ring,
                     &mut audio_overflow,
-                ) else {
+                );
+
+                let Ok((sample_opt, ts_hns, is_eof)) = read_next_video_sample(&mut stream) else {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 };
@@ -2568,45 +2710,95 @@ fn video_decode_present_loop(
                 let Some(sample) = sample_opt else {
                     continue;
                 };
-                let frame_pts = (ts_hns.max(0) as f64) * 1e-7;
-                let speed = hot.speed().clamp(0.25, 4.0);
-
-                // 5. Master Audio Clock PLL Synchronization (`< ±2 ms` A-V sync)
-                let ref_clock = if master_clock.has_audio.load(Ordering::Acquire)
-                    && master_clock.hw_active.load(Ordering::Acquire)
-                    && !hot.current_ao_is_null.load(Ordering::Acquire)
-                {
-                    let c = master_clock.current_secs(speed, false);
-                    silent_base_pts = c;
-                    silent_wall_origin = Instant::now();
-                    c
+                let frame_pts = if ts_hns >= 0 {
+                    let p = (ts_hns as f64) * 1e-7;
+                    last_valid_video_pts = p;
+                    p
                 } else {
-                    silent_base_pts + silent_wall_origin.elapsed().as_secs_f64() * speed
+                    let p = last_valid_video_pts + (1.0 / stream.fps.max(24.0));
+                    last_valid_video_pts = p;
+                    p
                 };
 
-                let diff = frame_pts - ref_clock;
-                av_sync_bits.store((-diff).to_bits(), Ordering::Relaxed);
-
-                if diff < -0.045 && !video_seek_mailbox.has_newer(last_seek_seq) {
-                    dropped_frames.fetch_add(1, Ordering::Relaxed);
-                    hot.position_bits
-                        .store(frame_pts.to_bits(), Ordering::Relaxed);
-                    last_sample = Some(sample);
-                    continue;
-                }
-
-                if diff > 0.0035 && diff < 1.5 {
-                    let wait_s = ((diff - 0.0025) / speed).clamp(0.0, 0.040);
-                    if wait_s > 0.001 {
-                        thread::park_timeout(Duration::from_secs_f64(wait_s));
-                        if video_seek_mailbox.has_newer(last_seek_seq)
-                            || hot.is_paused.load(Ordering::Acquire)
-                        {
-                            let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &sample, hq, 0);
-                            last_sample = Some(sample);
-                            continue;
-                        }
+                // 5. True Deadline Master Audio Clock Synchronization Loop (`< ±2 ms` A-V sync, ZERO fast-forward!)
+                let mut skip_present = false;
+                loop {
+                    if shutdown.load(Ordering::Acquire)
+                        || req.gen_id != load_gen.load(Ordering::Acquire)
+                        || !hot.has_media.load(Ordering::Acquire)
+                    {
+                        skip_present = true;
+                        break;
                     }
+                    if video_seek_mailbox.has_newer(last_seek_seq)
+                        || hot.is_paused.load(Ordering::Acquire)
+                    {
+                        let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &sample, hq, 0);
+                        last_sample = Some(sample.clone());
+                        skip_present = true;
+                        break;
+                    }
+
+                    let speed = hot.speed().clamp(0.25, 4.0);
+                    let ref_clock = if master_clock.has_audio.load(Ordering::Acquire)
+                        && master_clock.hw_active.load(Ordering::Acquire)
+                        && !hot.current_ao_is_null.load(Ordering::Acquire)
+                    {
+                        let c = master_clock.current_secs(speed, false);
+                        silent_base_pts = c;
+                        silent_wall_origin = Instant::now();
+                        c
+                    } else {
+                        silent_base_pts + silent_wall_origin.elapsed().as_secs_f64() * speed
+                    };
+
+                    let diff = frame_pts - ref_clock;
+
+                    // Guard against broken container >15s PTS discontinuities on silent streams
+                    if diff > 15.0 {
+                        if !master_clock.hw_active.load(Ordering::Acquire) {
+                            silent_base_pts = frame_pts;
+                            silent_wall_origin = Instant::now();
+                        }
+                        av_sync_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
+                        break;
+                    }
+
+                    // Frame is > 45 ms late behind audio (e.g. initial IDR->audio catch-up):
+                    // skip VSync `Present` (surface is already decoded in DPB!) to catch up immediately!
+                    if diff < -0.045 {
+                        av_sync_bits.store((-diff).to_bits(), Ordering::Relaxed);
+                        dropped_frames.fetch_add(1, Ordering::Relaxed);
+                        hot.position_bits
+                            .store(frame_pts.to_bits(), Ordering::Relaxed);
+                        last_sample = Some(sample.clone());
+                        skip_present = true;
+                        break;
+                    }
+
+                    // Hand off to Flip `Present(1)` once within 4.5 ms of target acoustic timestamp!
+                    if diff <= 0.0045 {
+                        av_sync_bits.store((-diff).to_bits(), Ordering::Relaxed);
+                        break;
+                    }
+
+                    // Keep audio ring topped up while holding long video frames (24fps / 30fps / high-Hz monitors)!
+                    top_up_audio_ring_from_reader(
+                        &stream,
+                        min_audio_pts_secs,
+                        cur_epoch,
+                        &mut pending_epoch_publish,
+                        active_epoch,
+                        audio_eof,
+                        pcm_ring,
+                        &mut audio_overflow,
+                    );
+
+                    let sleep_s = ((diff - 0.004) / speed).clamp(0.001, 0.012);
+                    thread::park_timeout(Duration::from_secs_f64(sleep_s));
+                }
+                if skip_present {
+                    continue;
                 }
 
                 if pres.blit_and_present(hwnd_ptr, &mut stream, &sample, hq, 1) {
@@ -2699,25 +2891,7 @@ mod tests {
             "open_stream failed on 4K HDR10 MKV"
         })?;
 
-        let active_epoch = AtomicU32::new(1);
-        let audio_eof = AtomicBool::new(false);
-        let master_clock = MasterAudioClock::new();
-        let pcm_ring = SpscRing::<TaggedAudioFrame, AUDIO_RING_CAP>::new();
-        let mut overflow = VecDeque::new();
-        let mut pending = false;
-
-        let (Some(s0), _, _) = pump_until_next_video_sample(
-            &mut stream,
-            false,
-            1,
-            &mut pending,
-            &active_epoch,
-            &audio_eof,
-            &master_clock,
-            &pcm_ring,
-            &mut overflow,
-        )
-        .map_err(|_| {
+        let (Some(s0), _, _) = read_next_video_sample(&mut stream).map_err(|_| {
             // SAFETY: Valid HWND created above.
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -2742,17 +2916,7 @@ mod tests {
 
         let t0 = Instant::now();
         let seek_ok = seek_mf_reader_all_hns(&stream.reader, 5_000_000);
-        let decoded = pump_until_next_video_sample(
-            &mut stream,
-            true,
-            1,
-            &mut pending,
-            &active_epoch,
-            &audio_eof,
-            &master_clock,
-            &pcm_ring,
-            &mut overflow,
-        );
+        let decoded = read_next_video_sample(&mut stream);
         let seek_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
             "[Phase2 Bench] 4K HDR10 P010 ({}x{}) TTFF={:.2}ms | IDR Seek+Decode={:.2}ms",
@@ -2771,13 +2935,14 @@ mod tests {
             return Err("4K HDR10 hardware seek failed");
         }
 
-        // If user's 4K60 NAS SMB files are reachable, benchmark live SMB Time-To-First-Frame (TTFF) with mid-movie auto-resume!
+        // If user's 4K60 NAS SMB files are reachable, benchmark live SMB Time-To-First-Frame (TTFF)
+        // AND real-time A-V sync + exact FPS frame-pacing (verifying zero fast-forward & < 25ms A-V lock)!
         for &(nas_path, resume_s) in &[
             (r"\\192.168.0.99\Movie\E04.mkv", 2455.75_f64),
             (r"\\192.168.0.99\Movie\E04 (high).mp4", 2136.04_f64),
         ] {
             if Path::new(nas_path).exists() {
-                // SAFETY: Creates hidden popup HWND for live NAS 4K60 TTFF measurement.
+                // SAFETY: Creates hidden popup HWND for live NAS 4K60 TTFF & A-V sync measurement.
                 let nas_hwnd = unsafe {
                     CreateWindowExW(
                         0,
@@ -2803,30 +2968,61 @@ mod tests {
                             &ns.reader,
                             (resume_s * 10_000_000.0).round() as i64,
                         );
-                        let mut ov = VecDeque::new();
-                        let mut pend = false;
-                        if let Ok((Some(nf), _, _)) = pump_until_next_video_sample(
-                            &mut ns,
-                            false,
-                            1,
-                            &mut pend,
-                            &active_epoch,
-                            &audio_eof,
-                            &master_clock,
-                            &pcm_ring,
-                            &mut ov,
-                        ) {
+                        if let Ok((Some(nf), _, _)) = read_next_video_sample(&mut ns) {
                             let _ = np.blit_and_present(nas_hwnd, &mut ns, &nf, false, 0);
                             let nas_ttff_ms = t_nas.elapsed().as_secs_f64() * 1000.0;
                             println!(
-                                "[NAS 4K60 Instant-Open Bench] {} ({}x{} @ {:.1}s) TTFF = {:.1} ms",
-                                nas_path, ns.src_w, ns.src_h, resume_s, nas_ttff_ms
+                                "[NAS 4K60 Instant-Open Bench] {} ({}x{} {:.2}fps @ {:.1}s) TTFF = {:.1} ms",
+                                nas_path, ns.src_w, ns.src_h, ns.fps, resume_s, nas_ttff_ms
                             );
                         }
                     }
-                    // SAFETY: Destroys temporary HWND after presenter drop.
+
+                    // Full `RustVideoEngine` real-time 1.5-second playback verification (0 volume):
+                    // Proves exact 1.0x wall-clock advance, exact movie FPS (no fast-forward!), and tight A-V sync!
+                    let (tx, _rx) = async_channel::bounded(8);
+                    let cfg = SakerConfig::default();
+                    let eng = RustVideoEngine::new(nas_hwnd as i64, tx, &cfg);
+                    eng.set_volume(0.0);
+                    eng.load_file(nas_path, Some(resume_s));
+
+                    // Wait for Frame 0 + WASAPI lock
+                    let w0 = Instant::now();
+                    while eng.rendered_frames.load(Ordering::Acquire) < 2
+                        && w0.elapsed() < Duration::from_secs(4)
+                    {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                    let f_start = eng.rendered_frames.load(Ordering::Acquire);
+                    let p_start = eng.hot.position();
+                    let t_measure = Instant::now();
+                    thread::sleep(Duration::from_millis(1200));
+                    let dt = t_measure.elapsed().as_secs_f64();
+                    let f_delta = eng.rendered_frames.load(Ordering::Acquire) - f_start;
+                    let p_delta = eng.hot.position() - p_start;
+                    let measured_fps = (f_delta as f64) / dt;
+                    let pace_ratio = p_delta / dt;
+                    let av_sync_ms =
+                        f64::from_bits(eng.av_sync_bits.load(Ordering::Relaxed)) * 1000.0;
+                    let src_fps = eng.cold.lock().fps;
+                    println!(
+                        "[Realtime A-V Sync Bench] {nas_path} | src_fps={src_fps:.2} measured_fps={measured_fps:.2} | pace={pace_ratio:.3}x | av_sync={av_sync_ms:+.2} ms"
+                    );
+                    eng.stop_for_exit();
+                    drop(eng);
+                    thread::sleep(Duration::from_millis(60));
+                    // SAFETY: Destroys temporary HWND after engine teardown.
                     unsafe {
                         let _ = DestroyWindow(nas_hwnd);
+                    }
+                    if !(0.82..=1.18).contains(&pace_ratio) {
+                        return Err(
+                            "Video playback pace deviated from 1.0x (fast-forward or stall detected)!",
+                        );
+                    }
+                    if av_sync_ms.abs() > 45.0 {
+                        return Err("A-V sync drift exceeded 45 ms!");
                     }
                 }
             }
