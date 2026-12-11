@@ -54,6 +54,45 @@ pub struct ReadOnlyMmap {
     inner: Arc<MmapInner>,
 }
 
+/// Returns `true` strictly when `path` resides on a local fixed disk (`DRIVE_FIXED`, e.g., internal `NVMe` SSD).
+/// Returns `false` for SMB/NAS UNC shares (`\\server\share`), mapped network drives (`Z:\`), and removable
+/// USB drives (`DRIVE_REMOVABLE`) so Saker never triggers 4KB network page-fault stalls or fatal Win32
+/// `EXCEPTION_IN_PAGE_ERROR` (`0xC0000006`) crashes if Wi-Fi drops or a USB stick is unplugged mid-playback!
+#[must_use]
+pub fn is_local_fixed_drive(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy();
+    let s = raw.as_ref();
+    if s.is_empty() || s.contains("://") {
+        return false;
+    }
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+    if stripped.starts_with(r"\\")
+        || stripped.starts_with("//")
+        || stripped
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("UNC\\"))
+    {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const DRIVE_FIXED_TYPE: u32 = 3;
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let root: [u16; 4] = [u16::from(bytes[0]), u16::from(b':'), u16::from(b'\\'), 0];
+            // SAFETY: `root` is a valid NUL-terminated 4-UTF16 buffer `"X:\\\0"`.
+            let dt =
+                unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+            return dt == DRIVE_FIXED_TYPE;
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
 impl ReadOnlyMmap {
     /// Maps `path` into virtual address space as an immutable read-only slice and prefetches the
     /// leading `min(len, 2 MiB)` header/frames via `PrefetchVirtualMemory`.
@@ -93,6 +132,13 @@ impl ReadOnlyMmap {
 
         const GENERIC_READ_RIGHTS: u32 = 0x8000_0000;
         const INITIAL_PREFETCH_CAP: usize = 2 * 1024 * 1024; // 2 MiB header + cover + first GOP/audio packets
+
+        if !is_local_fixed_drive(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mmap disabled on network/removable drive",
+            ));
+        }
 
         let wide: Vec<u16> = path
             .as_os_str()
@@ -316,6 +362,14 @@ mod tests {
         }
         drop(cursor);
         let _ = std::fs::remove_file(&tmp);
+
+        // Verify SMB UNC shares and remote URLs are rejected by `is_local_fixed_drive` (prevents 0xC0000006 SEH crashes!)
+        if is_local_fixed_drive(Path::new(r"\\192.168.0.99\Movie\E04.mkv")) {
+            return Err("UNC SMB path must NOT be treated as a local fixed drive");
+        }
+        if is_local_fixed_drive(Path::new(r"\\?\UNC\192.168.0.99\Movie\E04.mkv")) {
+            return Err("Extended UNC SMB path must NOT be treated as a local fixed drive");
+        }
         Ok(())
     }
 }

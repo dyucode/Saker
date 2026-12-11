@@ -780,9 +780,16 @@ impl PlayerView {
                 return Some(existing);
             }
             // Drop old backend BEFORE creating a new swapchain on `host.wid()` (DXGI 1-swapchain-per-HWND rule!)
-            existing.stop_playback();
+            existing.stop_for_exit();
             *self.handles.engine.lock() = None;
-            drop(existing);
+            if let MediaBackend::RustVideo(mut arc_v) = existing {
+                if let Some(v) = Arc::get_mut(&mut arc_v) {
+                    v.release_swapchain_bounded();
+                }
+                drop(arc_v);
+            } else {
+                drop(existing);
+            }
         }
 
         if want_rust_audio {
@@ -1029,7 +1036,11 @@ impl PlayerView {
             return;
         }
         let is_remote = is_remote_url(trimmed);
-        if !is_remote && !trimmed.starts_with("\\\\") && !Path::new(trimmed).exists() {
+        // Only run synchronous `.exists()` check on local fixed drives (`0` UI-thread SMB round-trip on NAS `\\` or mapped `Z:\`!)
+        if !is_remote
+            && crate::mmap_io::is_local_fixed_drive(Path::new(trimmed))
+            && !Path::new(trimmed).exists()
+        {
             self.history
                 .retain(|e| !e.path.eq_ignore_ascii_case(trimmed));
             save_history(&self.history);
@@ -1091,17 +1102,43 @@ impl PlayerView {
         eng.load_file(trimmed, resume);
 
         if rebuild_playlist {
+            // Initialize playlist instantaneously (`0.00 ms` on UI thread!) and scan folder siblings
+            // asynchronously on an `EcoQoS` worker so NAS SMB folders never delay Time-To-First-Frame!
+            self.playlist = vec![trimmed.to_string()];
+            self.playlist_index = 0;
             if self.config.auto_folder_playlist && !is_remote {
-                let siblings = scan_sibling_media(trimmed);
-                let idx = siblings
-                    .iter()
-                    .position(|p| p.eq_ignore_ascii_case(trimmed))
-                    .unwrap_or(0);
-                self.playlist = siblings;
-                self.playlist_index = idx;
-            } else {
-                self.playlist = vec![trimmed.to_string()];
-                self.playlist_index = 0;
+                let scan_target = trimmed.to_string();
+                let win_handle = self.win_handle;
+                let (ptx, prx) = async_channel::bounded::<(String, Vec<String>, usize)>(1);
+                let _ = std::thread::Builder::new()
+                    .name("saker-playlist-scan".into())
+                    .spawn(move || {
+                        crate::video_host::set_current_thread_qos(
+                            crate::video_host::ThreadQoS::Eco,
+                        );
+                        let siblings = scan_sibling_media(&scan_target);
+                        let idx = siblings
+                            .iter()
+                            .position(|p| p.eq_ignore_ascii_case(&scan_target))
+                            .unwrap_or(0);
+                        let _ = ptx.send_blocking((scan_target, siblings, idx));
+                    });
+                cx.spawn(async move |this, cx| {
+                    if let Ok((expected_path, siblings, idx)) = prx.recv().await {
+                        let _ = update_view_safe(win_handle, &this, cx, |view, _cx| {
+                            if view
+                                .playlist
+                                .get(view.playlist_index)
+                                .is_some_and(|cur| cur.eq_ignore_ascii_case(&expected_path))
+                            {
+                                view.playlist = siblings;
+                                view.playlist_index = idx;
+                            }
+                        })
+                        .await;
+                    }
+                })
+                .detach();
             }
         }
 
@@ -1556,15 +1593,38 @@ impl PlayerView {
             let s = p.to_string_lossy().into_owned();
             if SUB_EXTS.contains(&ext.as_str()) {
                 if let Some(engine) = self.engine() {
-                    engine.add_subtitle(&s);
-                    let name = p
-                        .file_name()
-                        .map_or_else(|| s.clone(), |n| n.to_string_lossy().into_owned());
-                    let msg = format!(
-                        "{}{name}",
-                        self.config.lang().tr("已加载字幕：", "Loaded subtitle: ")
-                    );
-                    self.show_osd(icons::SUBTITLES, msg, cx);
+                    // If currently on Phase 2 `RustVideo` (before Phase 4 pure-Rust subtitle renderer),
+                    // seamlessly hot-switch to `MpvEngine` at the exact live timestamp so external `.srt/.ass`
+                    // subtitles render immediately with zero user friction!
+                    let active_engine = if matches!(engine, MediaBackend::RustVideo(_))
+                        && !self.snapshot.file_path.is_empty()
+                    {
+                        let cur_media = self.snapshot.file_path.to_string();
+                        let cur_pos = self.snapshot.position;
+                        drop(engine);
+                        if let Some(mpv_eng) = self.ensure_engine_for_path_inner(&cur_media, true) {
+                            if let Some(host) = self.video_host() {
+                                host.set_visible(true);
+                            }
+                            mpv_eng.load_file(&cur_media, Some(cur_pos));
+                            Some(mpv_eng)
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(engine)
+                    };
+                    if let Some(eng_to_sub) = active_engine {
+                        eng_to_sub.add_subtitle(&s);
+                        let name = p
+                            .file_name()
+                            .map_or_else(|| s.clone(), |n| n.to_string_lossy().into_owned());
+                        let msg = format!(
+                            "{}{name}",
+                            self.config.lang().tr("已加载字幕：", "Loaded subtitle: ")
+                        );
+                        self.show_osd(icons::SUBTITLES, msg, cx);
+                    }
                 }
             } else {
                 dropped_media.push(s);

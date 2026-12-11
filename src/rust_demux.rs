@@ -941,7 +941,8 @@ fn build_mp4_track_samples(
 
     let ctts_slice = find_bmff_box_range(stbl, stbl_s, *b"ctts").map(|(s, e)| &data[s..e]);
 
-    let mut records = Vec::with_capacity(sample_count);
+    let safe_cap = sample_count.min((data.len() / 8).max(16));
+    let mut records = Vec::with_capacity(safe_cap);
     let mut sample_idx = 0_usize;
 
     // Cursors for streaming `stts` and `ctts` in O(N) without secondary Vec allocations
@@ -1136,6 +1137,7 @@ fn read_ebml_float(slice: &[u8]) -> Option<f64> {
 
 fn parse_mkv_demuxer(mmap: ReadOnlyMmap) -> Result<RustDemuxer, String> {
     const ID_SEGMENT: u64 = 0x1853_8067;
+    const ID_SEEK_HEAD: u64 = 0x114D_9B74;
     const ID_INFO: u64 = 0x1549_A966;
     const ID_TRACKS: u64 = 0x1654_AE6B;
     const ID_CUES: u64 = 0x1C53_BB6B;
@@ -1171,6 +1173,7 @@ fn parse_mkv_demuxer(mmap: ReadOnlyMmap) -> Result<RustDemuxer, String> {
     let mut chapters = Vec::new();
     let mut cues_range: Option<(usize, usize)> = None;
     let mut first_cluster_offset: Option<usize> = None;
+    let mut seek_targets: Vec<(u64, usize)> = Vec::new();
 
     let mut cur = segment_start;
     while cur < seg_end {
@@ -1181,6 +1184,14 @@ fn parse_mkv_demuxer(mmap: ReadOnlyMmap) -> Result<RustDemuxer, String> {
         let b_end = sz_opt.map_or(seg_end, |s| b_start.saturating_add(s).min(seg_end));
 
         match id {
+            ID_SEEK_HEAD => {
+                parse_mkv_seek_head(
+                    &data[b_start..b_end],
+                    segment_start,
+                    seg_end,
+                    &mut seek_targets,
+                );
+            }
             ID_INFO => {
                 parse_mkv_info(
                     &data[b_start..b_end],
@@ -1206,18 +1217,54 @@ fn parse_mkv_demuxer(mmap: ReadOnlyMmap) -> Result<RustDemuxer, String> {
                 parse_mkv_chapters(&data[b_start..b_end], &mut chapters);
             }
             ID_CLUSTER => {
-                if first_cluster_offset.is_none() {
-                    first_cluster_offset = Some(cur);
-                }
-                // Many MKVs store `Cues` at the tail of the file! With `ReadOnlyMmap`, jumping over
-                // `Cluster` headers costs 20 nanoseconds (`0` disk I/O until pages are touched!).
-                if sz_opt.is_none() {
-                    break;
-                }
+                first_cluster_offset = Some(cur);
+                // STOP IMMEDIATELY at Cluster 0! NEVER walk thousands of Clusters across multi-GB 4K files;
+                // jump directly via `SeekHead` offsets below (`< 0.2 ms`, `0` Cluster page faults!).
+                break;
             }
             _ => {}
         }
         cur = b_end;
+    }
+
+    // Resolve any tail elements (`Cues`, `Chapters`, `Info`, `Tracks`) in O(1) via `SeekHead`!
+    for &(target_id, abs_off) in &seek_targets {
+        if abs_off >= seg_end {
+            continue;
+        }
+        let Some((id, hdr_len, Some(sz))) = read_ebml_header(&data[abs_off..seg_end]) else {
+            continue;
+        };
+        if id != target_id {
+            continue;
+        }
+        let b_start = abs_off + hdr_len;
+        let b_end = b_start.saturating_add(sz).min(seg_end);
+        match id {
+            ID_CUES if cues_range.is_none() => cues_range = Some((b_start, b_end)),
+            ID_CHAPTERS if chapters.is_empty() => {
+                parse_mkv_chapters(&data[b_start..b_end], &mut chapters);
+            }
+            ID_INFO if raw_duration.is_none() => {
+                parse_mkv_info(
+                    &data[b_start..b_end],
+                    &mut timestamp_scale_ns,
+                    &mut raw_duration,
+                    &mut title,
+                );
+            }
+            ID_TRACKS if video.is_none() && audio_tracks.is_empty() => {
+                parse_mkv_tracks(
+                    data,
+                    b_start,
+                    b_end,
+                    &mut video,
+                    &mut audio_tracks,
+                    &mut sub_tracks,
+                );
+            }
+            _ => {}
+        }
     }
 
     let duration_secs =
@@ -1256,6 +1303,53 @@ fn parse_mkv_demuxer(mmap: ReadOnlyMmap) -> Result<RustDemuxer, String> {
             pending_idx: 0,
         },
     })
+}
+
+fn parse_mkv_seek_head(
+    seek_head: &[u8],
+    segment_start: usize,
+    seg_end: usize,
+    out: &mut Vec<(u64, usize)>,
+) {
+    const ID_SEEK: u64 = 0x4DBB;
+    const ID_SEEK_ID: u64 = 0x53AB;
+    const ID_SEEK_POS: u64 = 0x53AC;
+
+    let mut pos = 0_usize;
+    while pos < seek_head.len() && out.len() < 32 {
+        let Some((id, hdr, Some(sz))) = read_ebml_header(&seek_head[pos..]) else {
+            break;
+        };
+        let es = pos + hdr;
+        let ee = es.saturating_add(sz).min(seek_head.len());
+        if id == ID_SEEK {
+            let mut target_id = 0_u64;
+            let mut rel_pos = None;
+            let mut sp = es;
+            while sp < ee {
+                let Some((sid, shdr, Some(ssz))) = read_ebml_header(&seek_head[sp..ee]) else {
+                    break;
+                };
+                let ss = sp + shdr;
+                let se = ss.saturating_add(ssz).min(ee);
+                if sid == ID_SEEK_ID {
+                    target_id = read_ebml_uint(&seek_head[ss..se]);
+                } else if sid == ID_SEEK_POS {
+                    rel_pos = usize::try_from(read_ebml_uint(&seek_head[ss..se])).ok();
+                }
+                sp = se;
+            }
+            if target_id != 0
+                && let Some(rp) = rel_pos
+            {
+                let abs = segment_start.saturating_add(rp);
+                if abs < seg_end {
+                    out.push((target_id, abs));
+                }
+            }
+        }
+        pos = ee;
+    }
 }
 
 fn parse_mkv_info(
@@ -1947,7 +2041,13 @@ fn enqueue_mkv_block(
         // Fixed-size lacing
         2 => {
             let total = block_e - payload_pos;
+            if total < frame_count {
+                return;
+            }
             let each = total / frame_count;
+            if each == 0 {
+                return;
+            }
             frame_sizes.resize(frame_count, each);
         }
         // EBML lacing

@@ -1964,7 +1964,8 @@ impl MediaBackend {
     }
 }
 
-/// Scans sibling media files in the same folder (videos for video files, audio tracks for music files).
+/// Scans sibling media files in the same folder using `DirEntry::file_type()` (`WIN32_FIND_DATAW`),
+/// issuing **`0` per-file `GetFileAttributesExW` / SMB `stat` round-trips**!
 #[must_use]
 pub fn scan_sibling_media(current_path: &str) -> Vec<String> {
     let p = Path::new(current_path);
@@ -1981,13 +1982,12 @@ pub fn scan_sibling_media(current_path: &str) -> Vec<String> {
     };
     let mut list: Vec<String> = entries
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
         .map(|e| e.path())
         .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| target_exts.contains(&ext.to_ascii_lowercase().as_str()))
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| target_exts.contains(&ext.to_ascii_lowercase().as_str()))
         })
         .map(|path| path.to_string_lossy().into_owned())
         .collect();

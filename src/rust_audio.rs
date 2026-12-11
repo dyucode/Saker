@@ -494,11 +494,21 @@ impl Drop for RustAudioEngine {
         if let Some(th) = self.decode_thread_handle.take() {
             th.unpark();
         }
-        if let Some(t) = self.decode_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.render_thread.take() {
-            let _ = t.join();
+        // Reap worker threads asynchronously off the UI thread so window exit or backend switch
+        // NEVER stalls even if Windows `Audiosrv` is paging a sleeping Bluetooth speaker!
+        let d_join = self.decode_thread.take();
+        let r_join = self.render_thread.take();
+        if d_join.is_some() || r_join.is_some() {
+            let _ = thread::Builder::new()
+                .name("saker-rusta-teardown".into())
+                .spawn(move || {
+                    if let Some(t) = d_join {
+                        let _ = t.join();
+                    }
+                    if let Some(t) = r_join {
+                        let _ = t.join();
+                    }
+                });
         }
     }
 }
