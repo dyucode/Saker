@@ -1652,51 +1652,135 @@ impl PlayerView {
         self.open_url_dialog(cx);
     }
 
+    /// Attaches an external subtitle or external dubbed audio file onto the currently playing video,
+    /// seamlessly hot-switching from `RustVideo` to full-compat `MpvEngine` at the live timestamp if needed.
+    fn attach_external_track_file(
+        &mut self,
+        file_path: &Path,
+        is_audio_track: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.engine() else {
+            return;
+        };
+        let s = file_path.to_string_lossy().into_owned();
+        let active_engine = if matches!(engine, MediaBackend::RustVideo(_))
+            && !self.snapshot.file_path.is_empty()
+        {
+            let cur_media = self.snapshot.file_path.to_string();
+            let cur_pos = self.snapshot.position;
+            drop(engine);
+            if let Some(mpv_eng) = self.ensure_engine_for_path_inner(&cur_media, true) {
+                if let Some(host) = self.video_host() {
+                    host.set_visible(true);
+                }
+                mpv_eng.load_file(&cur_media, Some(cur_pos));
+                Some(mpv_eng)
+            } else {
+                None
+            }
+        } else {
+            Some(engine)
+        };
+        if let Some(eng) = active_engine {
+            if is_audio_track {
+                eng.add_audio_track(&s);
+            } else {
+                eng.add_subtitle(&s);
+            }
+            self.tracks = eng.query_tracks();
+            let name = file_path
+                .file_name()
+                .map_or_else(|| s.clone(), |n| n.to_string_lossy().into_owned());
+            let (ic, prefix) = if is_audio_track {
+                (
+                    icons::AUDIO_LINES,
+                    self.config.lang().tr("已加载音轨：", "Loaded audio: "),
+                )
+            } else {
+                (
+                    icons::SUBTITLES,
+                    self.config.lang().tr("已加载字幕：", "Loaded subtitle: "),
+                )
+            };
+            self.show_osd(ic, format!("{prefix}{name}"), cx);
+        }
+    }
+
+    /// Opens a dedicated OS STA file picker to load an external subtitle (`.srt/.ass/...`) or
+    /// external dubbed audio track (`.mka/.ac3/.dts/.flac/...`) into the active video session.
+    fn open_external_track_dialog(
+        win_handle: AnyWindowHandle,
+        lang: UiLang,
+        is_audio_track: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if FILE_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let title = if is_audio_track {
+            lang.tr("加载外挂音轨 — Saker", "Load External Audio Track — Saker")
+        } else {
+            lang.tr("加载外挂字幕 — Saker", "Load External Subtitle — Saker")
+        };
+        let filter_lbl = if is_audio_track {
+            lang.tr("音轨文件", "Audio Track Files")
+        } else {
+            lang.tr("字幕文件", "Subtitle Files")
+        };
+        let filter_all = lang.tr("所有文件", "All Files");
+        let (tx, rx) = async_channel::bounded::<Option<PathBuf>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("saker-sta-track-dialog".into())
+            .spawn(move || {
+                let exts: &[&str] = if is_audio_track {
+                    &[
+                        "mka", "ac3", "eac3", "dts", "thd", "flac", "aac", "m4a", "mp3", "opus",
+                        "ogg", "wav",
+                    ]
+                } else {
+                    &["ass", "ssa", "srt", "vtt", "sub", "idx", "sup"]
+                };
+                let picked = rfd::FileDialog::new()
+                    .set_title(title)
+                    .add_filter(filter_lbl, exts)
+                    .add_filter(filter_all, &["*"])
+                    .pick_file();
+                FILE_DIALOG_OPEN.store(false, Ordering::SeqCst);
+                let _ = tx.send_blocking(picked);
+            });
+        if spawned.is_err() {
+            FILE_DIALOG_OPEN.store(false, Ordering::SeqCst);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(picked)) = rx.recv().await {
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                    view.attach_external_track_file(&picked, is_audio_track, cx);
+                })
+                .await;
+            }
+        })
+        .detach();
+    }
+
     fn handle_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        const EXT_DUB_AUDIO_EXTS: &[&str] = &["mka", "dts", "ac3", "eac3", "thd"];
         let mut dropped_media: Vec<String> = Vec::new();
         for p in paths.paths() {
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
                 .map_or_default(str::to_ascii_lowercase);
-            let s = p.to_string_lossy().into_owned();
             if SUB_EXTS.contains(&ext.as_str()) {
-                if let Some(engine) = self.engine() {
-                    // If currently on Phase 2 `RustVideo` (before Phase 4 pure-Rust subtitle renderer),
-                    // seamlessly hot-switch to `MpvEngine` at the exact live timestamp so external `.srt/.ass`
-                    // subtitles render immediately with zero user friction!
-                    let active_engine = if matches!(engine, MediaBackend::RustVideo(_))
-                        && !self.snapshot.file_path.is_empty()
-                    {
-                        let cur_media = self.snapshot.file_path.to_string();
-                        let cur_pos = self.snapshot.position;
-                        drop(engine);
-                        if let Some(mpv_eng) = self.ensure_engine_for_path_inner(&cur_media, true) {
-                            if let Some(host) = self.video_host() {
-                                host.set_visible(true);
-                            }
-                            mpv_eng.load_file(&cur_media, Some(cur_pos));
-                            Some(mpv_eng)
-                        } else {
-                            None
-                        }
-                    } else {
-                        Some(engine)
-                    };
-                    if let Some(eng_to_sub) = active_engine {
-                        eng_to_sub.add_subtitle(&s);
-                        let name = p
-                            .file_name()
-                            .map_or_else(|| s.clone(), |n| n.to_string_lossy().into_owned());
-                        let msg = format!(
-                            "{}{name}",
-                            self.config.lang().tr("已加载字幕：", "Loaded subtitle: ")
-                        );
-                        self.show_osd(icons::SUBTITLES, msg, cx);
-                    }
-                }
+                self.attach_external_track_file(p, false, cx);
+            } else if self.snapshot.has_media
+                && !self.snapshot.is_audio_only
+                && EXT_DUB_AUDIO_EXTS.contains(&ext.as_str())
+            {
+                self.attach_external_track_file(p, true, cx);
             } else {
-                dropped_media.push(s);
+                dropped_media.push(p.to_string_lossy().into_owned());
             }
         }
         if dropped_media.len() == 1 {
@@ -3872,7 +3956,8 @@ impl PlayerView {
                     .gap(px(6.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(self.active_popover == ActivePopover::Tracks, |el| {
-                        el.child(self.render_tracks_popover(cx))
+                        let win_h = f32::from(window.viewport_size().height);
+                        el.child(self.render_tracks_popover(dock_w, win_h, cx))
                     })
                     // Row 1: Volume | Rewind · Play/Pause · Forward | Subs · Chapters · PiP · FS
                     .child(
@@ -5383,9 +5468,14 @@ impl PlayerView {
     }
 
     // =========================================================================
-    // Anchored Tracks & Speed Popover (Subtitles + Audio + 1-Click Speed)
+    // Anchored Parallel Tracks & Speed Popover (Side-by-Side Subtitles | Audio + Speed)
     // =========================================================================
-    fn render_tracks_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tracks_popover(
+        &self,
+        dock_w: f32,
+        win_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let lang = self.config.lang();
         let audio: Vec<MediaTrack> = self
             .tracks
@@ -5399,9 +5489,18 @@ impl PlayerView {
             .filter(|t| t.kind == "sub")
             .cloned()
             .collect();
+        // Only show the parallel Audio Track column when the video actually has audio options!
+        let show_audio_col = !audio.is_empty();
+        let popover_w = if show_audio_col {
+            dock_w.clamp(352.0, 504.0)
+        } else {
+            dock_w.min(284.0)
+        };
+        let col_scroll_h = (win_h - 210.0).clamp(132.0, 248.0);
         let no_sub_selected = !subs.iter().any(|t| t.selected);
         let cur_speed = self.snapshot.speed;
         let speeds = [0.75_f64, 1.0, 1.25, 1.5, 2.0];
+        let win_handle = self.win_handle;
 
         div()
             .id("tracks-popover")
@@ -5409,7 +5508,7 @@ impl PlayerView {
             .absolute()
             .bottom(px(92.0))
             .right(px(0.0))
-            .w(px(284.0))
+            .w(px(popover_w))
             .p(px(10.0))
             .rounded(px(12.0))
             .bg(rgba(GLASS_OBSIDIAN))
@@ -5419,220 +5518,356 @@ impl PlayerView {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Top Row: Parallel Two-Column Layout (`字幕` Left | `音轨` Right when `show_audio_col` is true!)
             .child(
                 div()
-                    .id("tracks-scroll")
-                    .max_h(px(300.0))
-                    .overflow_y_scroll()
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .items_start()
+                    .gap(px(8.0))
+                    // Left Column: Subtitles + `+ 加载…` + Independent Scroll List
                     .child(
                         div()
-                            .px(px(10.0))
-                            .pt(px(4.0))
-                            .pb(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(lang.tr("字幕", "Subtitles")),
-                    )
-                    .child(
-                        div()
-                            .id("sub-off-item")
-                            .cursor_pointer()
-                            .h(px(32.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(13.0))
-                            .text_color(if no_sub_selected {
-                                rgb(ACCENT_AMBER)
-                            } else {
-                                rgb(TEXT_SECONDARY)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(eng) = this.engine() {
-                                        eng.select_sub_track(0);
-                                        this.tracks = eng.query_tracks();
-                                    }
-                                    this.active_popover = ActivePopover::None;
-                                    let msg = this.config.lang().tr("关闭字幕", "Subtitles: Off");
-                                    this.show_osd(icons::SUBTITLES, msg, cx);
-                                    cx.stop_propagation();
-                                }),
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .pt(px(2.0))
+                                    .pb(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(icon(icons::SUBTITLES, 12.0, rgb(TEXT_MUTED)))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child(lang.tr("字幕", "Subtitles")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("load-ext-sub-btn")
+                                            .cursor_pointer()
+                                            .h(px(22.0))
+                                            .px(px(7.0))
+                                            .rounded(px(5.0))
+                                            .bg(rgba(0xFFFF_FF0E))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF20)))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.5))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |_, _, _, cx| {
+                                                    Self::open_external_track_dialog(
+                                                        win_handle, lang, false, cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(icon(icons::PLUS, 10.0, rgb(ACCENT_AMBER)))
+                                            .child(lang.tr("加载…", "Load…")),
+                                    ),
                             )
-                            .child(lang.tr("关闭", "Off"))
-                            .when(no_sub_selected, |r| {
-                                r.child(icon(icons::CHECK, 13.0, rgb(ACCENT_AMBER)))
-                            }),
+                            .child(
+                                div()
+                                    .id("tracks-sub-scroll")
+                                    .max_h(px(col_scroll_h))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .id("sub-off-item")
+                                            .cursor_pointer()
+                                            .h(px(31.0))
+                                            .px(px(9.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(7.0))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_size(px(12.5))
+                                            .text_color(if no_sub_selected {
+                                                rgb(ACCENT_AMBER)
+                                            } else {
+                                                rgb(TEXT_SECONDARY)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if let Some(eng) = this.engine() {
+                                                        eng.select_sub_track(0);
+                                                        this.tracks = eng.query_tracks();
+                                                    }
+                                                    this.active_popover = ActivePopover::None;
+                                                    let msg = this
+                                                        .config
+                                                        .lang()
+                                                        .tr("关闭字幕", "Subtitles: Off");
+                                                    this.show_osd(icons::SUBTITLES, msg, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(lang.tr("关闭", "Off"))
+                                            .when(no_sub_selected, |r| {
+                                                r.child(icon(icons::CHECK, 12.5, rgb(ACCENT_AMBER)))
+                                            }),
+                                    )
+                                    .children(subs.into_iter().enumerate().map(|(i, t)| {
+                                        let id = t.id;
+                                        let sel = t.selected;
+                                        div()
+                                            .id(("sub-track", i))
+                                            .cursor_pointer()
+                                            .h(px(31.0))
+                                            .px(px(9.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(7.0))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .text_size(px(12.5))
+                                            .text_color(if sel {
+                                                rgb(ACCENT_AMBER)
+                                            } else {
+                                                rgb(TEXT_PRIMARY)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(eng) = this.engine() {
+                                                        eng.select_sub_track(id);
+                                                        this.tracks = eng.query_tracks();
+                                                    }
+                                                    this.active_popover = ActivePopover::None;
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(SharedString::from(t.label)),
+                                            )
+                                            .when(sel, |r| {
+                                                r.child(icon(icons::CHECK, 12.5, rgb(ACCENT_AMBER)))
+                                            })
+                                    })),
+                            ),
                     )
-                    .children(subs.into_iter().enumerate().map(|(i, t)| {
-                        let id = t.id;
-                        let sel = t.selected;
-                        div()
-                            .id(("sub-track", i))
-                            .cursor_pointer()
-                            .h(px(32.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .text_size(px(13.0))
-                            .text_color(if sel {
-                                rgb(ACCENT_AMBER)
-                            } else {
-                                rgb(TEXT_PRIMARY)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(eng) = this.engine() {
-                                        eng.select_sub_track(id);
-                                        this.tracks = eng.query_tracks();
-                                    }
-                                    this.active_popover = ActivePopover::None;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(div().flex_1().truncate().child(SharedString::from(t.label)))
-                            .when(sel, |r| {
-                                r.child(icon(icons::CHECK, 13.0, rgb(ACCENT_AMBER)))
-                            })
-                    }))
-                    .child(
-                        div()
-                            .my(px(6.0))
-                            .mx(px(8.0))
-                            .h(px(1.0))
-                            .bg(rgba(0xFFFF_FF18)),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .pb(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(lang.tr("音轨", "Audio Track")),
-                    )
-                    .children(audio.into_iter().enumerate().map(|(i, t)| {
-                        let id = t.id;
-                        let sel = t.selected;
-                        div()
-                            .id(("aud-track", i))
-                            .cursor_pointer()
-                            .h(px(32.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .text_size(px(13.0))
-                            .text_color(if sel {
-                                rgb(ACCENT_AMBER)
-                            } else {
-                                rgb(TEXT_PRIMARY)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(eng) = this.engine() {
-                                        eng.select_audio_track(id);
-                                        this.tracks = eng.query_tracks();
-                                    }
-                                    this.active_popover = ActivePopover::None;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(div().flex_1().truncate().child(SharedString::from(t.label)))
-                            .when(sel, |r| {
-                                r.child(icon(icons::CHECK, 13.0, rgb(ACCENT_AMBER)))
-                            })
-                    }))
-                    .child(
-                        div()
-                            .my(px(6.0))
-                            .mx(px(8.0))
-                            .h(px(1.0))
-                            .bg(rgba(0xFFFF_FF18)),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .pb(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(lang.tr("倍速", "Playback Speed")),
-                    )
-                    .child(div().px(px(6.0)).pb(px(2.0)).flex().gap(px(4.0)).children(
-                        speeds.into_iter().enumerate().map(|(i, sp)| {
-                            let active = (cur_speed - sp).abs() < 0.05;
-                            let label = if (sp - sp.round()).abs() < 0.01 {
-                                format!("{sp:.0}×")
-                            } else {
-                                format!("{sp:.2}×").trim_end_matches("0×").to_string()
-                                    + if (sp * 10.0 - (sp * 10.0).round()).abs() < 0.01 {
-                                        "×"
-                                    } else {
-                                        ""
-                                    }
-                            };
-                            let clean_lbl = match i {
-                                0 => "0.75×",
-                                1 => "1.0×",
-                                2 => "1.25×",
-                                3 => "1.5×",
-                                _ => "2.0×",
-                            };
-                            let _ = label;
+                    // Right Column: Parallel Audio Track Selector (ONLY rendered when `show_audio_col` is true!)
+                    .when(show_audio_col, |row| {
+                        row.child(
                             div()
-                                .id(("sp-pill", i))
                                 .flex_1()
-                                .cursor_pointer()
-                                .h(px(28.0))
-                                .rounded(px(6.0))
-                                .bg(rgba(if active { 0xFFFF_FF1F } else { 0x0000_0000 }))
-                                .hover(|s| s.bg(rgba(0xFFFF_FF16)))
+                                .min_w_0()
+                                .pl(px(8.0))
+                                .border_l_1()
+                                .border_color(rgba(0xFFFF_FF14))
                                 .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.0))
-                                .text_color(if active {
-                                    rgb(ACCENT_AMBER)
-                                } else {
-                                    rgb(TEXT_SECONDARY)
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Some(eng) = this.engine() {
-                                            eng.set_speed(sp);
-                                        }
-                                        this.snapshot.speed = sp;
-                                        this.active_popover = ActivePopover::None;
-                                        let msg = format!(
-                                            "{} {clean_lbl}",
-                                            this.config.lang().tr("倍速", "Speed")
-                                        );
-                                        this.show_osd(icons::GAUGE, msg, cx);
-                                        cx.stop_propagation();
-                                    }),
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .pt(px(2.0))
+                                        .pb(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(icon(
+                                                    icons::AUDIO_LINES,
+                                                    12.0,
+                                                    rgb(TEXT_MUTED),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .child(lang.tr("音轨", "Audio Track")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("load-ext-aud-btn")
+                                                .cursor_pointer()
+                                                .h(px(22.0))
+                                                .px(px(7.0))
+                                                .rounded(px(5.0))
+                                                .bg(rgba(0xFFFF_FF0E))
+                                                .hover(|st| st.bg(rgba(0xFFFF_FF20)))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.5))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(TEXT_SECONDARY))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        Self::open_external_track_dialog(
+                                                            win_handle, lang, true, cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(icon(icons::PLUS, 10.0, rgb(ACCENT_AMBER)))
+                                                .child(lang.tr("加载…", "Load…")),
+                                        ),
                                 )
-                                .child(clean_lbl)
-                        }),
-                    )),
+                                .child(
+                                    div()
+                                        .id("tracks-aud-scroll")
+                                        .max_h(px(col_scroll_h))
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .children(audio.into_iter().enumerate().map(|(i, t)| {
+                                            let id = t.id;
+                                            let sel = t.selected;
+                                            let label_for_osd = t.label.clone();
+                                            div()
+                                                .id(("aud-track", i))
+                                                .cursor_pointer()
+                                                .h(px(31.0))
+                                                .px(px(9.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(7.0))
+                                                .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .text_size(px(12.5))
+                                                .text_color(if sel {
+                                                    rgb(ACCENT_AMBER)
+                                                } else {
+                                                    rgb(TEXT_PRIMARY)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if let Some(eng) = this.engine() {
+                                                            eng.select_audio_track(id);
+                                                            this.tracks = eng.query_tracks();
+                                                        }
+                                                        this.active_popover = ActivePopover::None;
+                                                        let msg = format!(
+                                                            "{}: {label_for_osd}",
+                                                            this.config.lang().tr("音轨", "Audio")
+                                                        );
+                                                        this.show_osd(icons::AUDIO_LINES, msg, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(SharedString::from(t.label)),
+                                                )
+                                                .when(sel, |r| {
+                                                    r.child(icon(
+                                                        icons::CHECK,
+                                                        12.5,
+                                                        rgb(ACCENT_AMBER),
+                                                    ))
+                                                })
+                                        })),
+                                ),
+                        )
+                    }),
             )
+            // Bottom Footer: Playback Speed Quick Pills
+            .child(
+                div()
+                    .my(px(7.0))
+                    .mx(px(6.0))
+                    .h(px(1.0))
+                    .bg(rgba(0xFFFF_FF14)),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(lang.tr("倍速", "Playback Speed")),
+            )
+            .child(div().px(px(4.0)).pb(px(2.0)).flex().gap(px(4.0)).children(
+                speeds.into_iter().enumerate().map(|(i, sp)| {
+                    let active = (cur_speed - sp).abs() < 0.05;
+                    let clean_lbl = match i {
+                        0 => "0.75×",
+                        1 => "1.0×",
+                        2 => "1.25×",
+                        3 => "1.5×",
+                        _ => "2.0×",
+                    };
+                    div()
+                        .id(("sp-pill", i))
+                        .flex_1()
+                        .cursor_pointer()
+                        .h(px(28.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(if active { 0xFFFF_FF1F } else { 0x0000_0000 }))
+                        .hover(|s| s.bg(rgba(0xFFFF_FF16)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .text_color(if active {
+                            rgb(ACCENT_AMBER)
+                        } else {
+                            rgb(TEXT_SECONDARY)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.hold_boost_prev_speed = None;
+                                if let Some(eng) = this.engine() {
+                                    eng.set_speed(sp);
+                                }
+                                this.snapshot.speed = sp;
+                                this.active_popover = ActivePopover::None;
+                                let msg = format!(
+                                    "{} {clean_lbl}",
+                                    this.config.lang().tr("倍速", "Speed")
+                                );
+                                this.show_osd(icons::GAUGE, msg, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(clean_lbl)
+                }),
+            ))
     }
 
     // =========================================================================

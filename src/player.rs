@@ -1502,6 +1502,14 @@ impl MpvEngine {
         }
     }
 
+    pub fn add_audio_track(&self, path: &str) {
+        // SAFETY: Valid `mpv_handle`; loads & selects external dubbed audio file (`.mka/.ac3/.dts/.flac/...`).
+        unsafe {
+            self.lib
+                .command(self.handle.0, &["audio-add", path, "select"]);
+        }
+    }
+
     pub fn adjust_sub_delay_ms(&self, delta_ms: i64) -> f64 {
         let next_ms =
             (self.hot.sub_delay_ms.load(Ordering::Relaxed) + delta_ms).clamp(-60_000, 60_000);
@@ -1968,6 +1976,12 @@ impl MediaBackend {
     pub fn add_subtitle_auto(&self, path: &str) {
         if let Self::Mpv(e) = self {
             e.add_subtitle_auto(path);
+        }
+    }
+
+    pub fn add_audio_track(&self, path: &str) {
+        if let Self::Mpv(e) = self {
+            e.add_audio_track(path);
         }
     }
 

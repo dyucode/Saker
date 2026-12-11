@@ -669,7 +669,7 @@ impl RustVideoEngine {
             let mut c = self.cold.lock();
             for t in c.tracks.iter_mut().filter(|t| t.kind == "audio") {
                 t.selected = t.id == id;
-                if t.selected && id > 0 {
+                if t.selected && id >= 0 {
                     target_stream_idx = Some(id as u32);
                 }
             }
