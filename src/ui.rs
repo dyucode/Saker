@@ -5,6 +5,7 @@ use crate::player::{
 };
 use crate::ring_buffer::{TelemetryRing, format_timestamp_shared, format_timestamp_stack};
 use crate::rust_audio::RustAudioEngine;
+use crate::rust_video::RustVideoEngine;
 use crate::storage::{
     SakerConfig, UiLang, WatchHistoryEntry, is_audio_path, load_config, load_history,
     lookup_resume_position, record_watch_progress, save_config, save_history,
@@ -607,16 +608,30 @@ impl PlayerView {
                             let _ = eng.sync_snapshot(&mut view.snapshot);
                             view.apply_seek_settle_guard();
                             if !hot_has_media {
-                                // Stream/codec load failure recovery: return cleanly to Welcome instead of black screen!
-                                view.switch_window_mode(WindowMode::Welcome, true, cx);
-                                if !view.snapshot.last_error.is_empty() {
-                                    let prefix = view
-                                        .config
-                                        .lang()
-                                        .tr("无法播放该媒体", "Failed to play media");
-                                    let err_msg =
-                                        format!("{prefix} ({})", view.snapshot.last_error);
-                                    view.show_osd(icons::CLOSE, err_msg, cx);
+                                if let Some(fb_path) = eng.take_mpv_fallback_path() {
+                                    // Exotic / software-only video codec inside MP4/MKV: fall back seamlessly to MpvEngine!
+                                    let resume = lookup_resume_position(&view.history, &fb_path);
+                                    if let Some(mpv_backend) =
+                                        view.ensure_engine_for_path_inner(&fb_path, true)
+                                    {
+                                        if let Some(host) = view.video_host() {
+                                            host.set_visible(true);
+                                        }
+                                        mpv_backend.load_file(&fb_path, resume);
+                                        let _ = mpv_backend.sync_snapshot(&mut view.snapshot);
+                                    }
+                                } else {
+                                    // Stream/codec load failure recovery: return cleanly to Welcome instead of black screen!
+                                    view.switch_window_mode(WindowMode::Welcome, true, cx);
+                                    if !view.snapshot.last_error.is_empty() {
+                                        let prefix = view
+                                            .config
+                                            .lang()
+                                            .tr("无法播放该媒体", "Failed to play media");
+                                        let err_msg =
+                                            format!("{prefix} ({})", view.snapshot.last_error);
+                                        view.show_osd(icons::CLOSE, err_msg, cx);
+                                    }
                                 }
                             } else if !hot_audio {
                                 view.chapters = eng.query_chapters();
@@ -739,21 +754,37 @@ impl PlayerView {
     }
 
     /// Selects and lazily initializes the optimal playback backend for `path`:
-    /// - Local audio (`FLAC/MP3/WAV/M4A/AAC/OGG/ALAC`) -> **100% Pure-Rust `RustAudioEngine`**
-    ///   (`0` `libmpv-2.dll`, `0` D3D11 video host!).
-    /// - Video or remote streams -> `MpvEngine` (`vo=gpu-next` `d3d11va`).
+    /// - Local audio (`FLAC/MP3/WAV/M4A/AAC/OGG/ALAC`) -> **100% Pure-Rust `RustAudioEngine`** (`0` `libmpv-2.dll`).
+    /// - Local video (`MP4/MOV/M4V/MKV/WEBM`) -> **100% Pure-Rust `RustVideoEngine`** (`saker-demux` + `saker-hwdec`, `0` `libmpv-2.dll`).
+    /// - Remote network streams or legacy/exotic containers -> `MpvEngine` fallback.
     fn ensure_engine_for_path(&mut self, path: &str) -> Option<MediaBackend> {
-        let want_rust_audio = RustAudioEngine::supports_path(path);
+        self.ensure_engine_for_path_inner(path, false)
+    }
+
+    fn ensure_engine_for_path_inner(
+        &mut self,
+        path: &str,
+        force_mpv: bool,
+    ) -> Option<MediaBackend> {
+        let want_rust_audio = !force_mpv && RustAudioEngine::supports_path(path);
+        let want_rust_video =
+            !force_mpv && !want_rust_audio && RustVideoEngine::supports_path(path);
+
         if let Some(existing) = self.engine() {
-            let matches = matches!(
-                (&existing, want_rust_audio),
-                (MediaBackend::RustAudio(_), true) | (MediaBackend::Mpv(_), false)
-            );
+            let matches = match &existing {
+                MediaBackend::RustAudio(_) => want_rust_audio,
+                MediaBackend::RustVideo(_) => want_rust_video,
+                MediaBackend::Mpv(_) => !want_rust_audio && !want_rust_video,
+            };
             if matches {
                 return Some(existing);
             }
+            // Drop old backend BEFORE creating a new swapchain on `host.wid()` (DXGI 1-swapchain-per-HWND rule!)
             existing.stop_playback();
+            *self.handles.engine.lock() = None;
+            drop(existing);
         }
+
         if want_rust_audio {
             let rust_eng = Arc::new(RustAudioEngine::new(self.wake_tx.clone(), &self.config));
             let backend = MediaBackend::RustAudio(rust_eng);
@@ -761,6 +792,7 @@ impl PlayerView {
             self.init_error = None;
             return Some(backend);
         }
+
         let Some(hwnd) = self.gpui_hwnd else {
             self.init_error = Some(
                 self.config
@@ -787,6 +819,19 @@ impl PlayerView {
                 }
             },
         };
+
+        if want_rust_video {
+            let rust_vid = Arc::new(RustVideoEngine::new(
+                host.wid(),
+                self.wake_tx.clone(),
+                &self.config,
+            ));
+            let backend = MediaBackend::RustVideo(rust_vid);
+            *self.handles.engine.lock() = Some(backend.clone());
+            self.init_error = None;
+            return Some(backend);
+        }
+
         match MpvEngine::new(host.wid(), self.wake_tx.clone(), &self.config) {
             Ok(eng) => {
                 let backend = MediaBackend::Mpv(Arc::new(eng));

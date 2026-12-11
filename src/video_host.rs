@@ -981,6 +981,12 @@ impl MmcssGuard {
         Self::register_profile(&["Pro Audio\0", "Playback\0"])
     }
 
+    #[must_use]
+    pub fn register_playback() -> Self {
+        set_current_thread_qos(ThreadQoS::HighPerformance);
+        Self::register_profile(&["Playback\0"])
+    }
+
     #[cfg(target_os = "windows")]
     fn register_profile(profiles: &[&str]) -> Self {
         // SAFETY: Dynamically loads standard Windows `avrt.dll` and invokes documented MMCSS APIs.

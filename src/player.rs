@@ -1695,12 +1695,14 @@ impl Drop for MpvEngine {
 }
 
 /// Unified Saker `1.1a` Playback Engine Abstraction:
-/// - `RustAudio`: 100% Pure-Rust `symphonia` + lock-free `SpscRing` + native Win32 WASAPI (`0` `libmpv-2.dll`!).
-/// - `Mpv`: Zero-copy `vo=gpu-next` `d3d11va` video engine (used for video/network until Phase 2–3).
+/// - `RustAudio`: 100% Pure-Rust `symphonia` + 6-pt Lagrange + WSOLA + native Win32 WASAPI (`0` `libmpv-2.dll`!).
+/// - `RustVideo`: 100% Pure-Rust `saker-demux` (`ReadOnlyMmap`) + `saker-hwdec` Single-Device D3D11 Flip + WASAPI (`0` `libmpv-2.dll`!).
+/// - `Mpv`: Legacy container / network stream / external ASS subtitle fallback (`vo=gpu-next`).
 #[derive(Clone)]
 pub enum MediaBackend {
     Mpv(Arc<MpvEngine>),
     RustAudio(Arc<crate::rust_audio::RustAudioEngine>),
+    RustVideo(Arc<crate::rust_video::RustVideoEngine>),
 }
 
 impl MediaBackend {
@@ -1710,6 +1712,15 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => &e.hot,
             Self::RustAudio(e) => &e.hot,
+            Self::RustVideo(e) => &e.hot,
+        }
+    }
+
+    #[must_use]
+    pub fn take_mpv_fallback_path(&self) -> Option<String> {
+        match self {
+            Self::RustVideo(e) => e.take_mpv_fallback_path(),
+            Self::Mpv(_) | Self::RustAudio(_) => None,
         }
     }
 
@@ -1717,6 +1728,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.load_file(path, start_secs),
             Self::RustAudio(e) => e.load_file(path, start_secs),
+            Self::RustVideo(e) => e.load_file(path, start_secs),
         }
     }
 
@@ -1724,6 +1736,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.stop_playback(),
             Self::RustAudio(e) => e.stop_playback(),
+            Self::RustVideo(e) => e.stop_playback(),
         }
     }
 
@@ -1731,6 +1744,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.stop_for_exit(),
             Self::RustAudio(e) => e.stop_for_exit(),
+            Self::RustVideo(e) => e.stop_for_exit(),
         }
     }
 
@@ -1745,6 +1759,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.sync_snapshot(snap),
             Self::RustAudio(e) => e.sync_snapshot(snap),
+            Self::RustVideo(e) => e.sync_snapshot(snap),
         }
     }
 
@@ -1752,6 +1767,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.refresh_detailed_stats(snap),
             Self::RustAudio(e) => e.refresh_detailed_stats(snap),
+            Self::RustVideo(e) => e.refresh_detailed_stats(snap),
         }
     }
 
@@ -1759,6 +1775,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.toggle_pause(),
             Self::RustAudio(e) => e.toggle_pause(),
+            Self::RustVideo(e) => e.toggle_pause(),
         }
     }
 
@@ -1766,6 +1783,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.seek_relative(seconds),
             Self::RustAudio(e) => e.seek_relative(seconds),
+            Self::RustVideo(e) => e.seek_relative(seconds),
         }
     }
 
@@ -1773,6 +1791,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.seek_fast(seconds),
             Self::RustAudio(e) => e.seek_fast(seconds),
+            Self::RustVideo(e) => e.seek_fast(seconds),
         }
     }
 
@@ -1780,6 +1799,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.seek_exact(seconds),
             Self::RustAudio(e) => e.seek_exact(seconds),
+            Self::RustVideo(e) => e.seek_exact(seconds),
         }
     }
 
@@ -1793,6 +1813,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.set_volume(volume),
             Self::RustAudio(e) => e.set_volume(volume),
+            Self::RustVideo(e) => e.set_volume(volume),
         }
     }
 
@@ -1800,6 +1821,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.adjust_volume(delta),
             Self::RustAudio(e) => e.adjust_volume(delta),
+            Self::RustVideo(e) => e.adjust_volume(delta),
         }
     }
 
@@ -1807,6 +1829,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.toggle_mute(),
             Self::RustAudio(e) => e.toggle_mute(),
+            Self::RustVideo(e) => e.toggle_mute(),
         }
     }
 
@@ -1814,6 +1837,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.set_speed(speed),
             Self::RustAudio(e) => e.set_speed(speed),
+            Self::RustVideo(e) => e.set_speed(speed),
         }
     }
 
@@ -1822,6 +1846,7 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.is_audio_on_null_sink(),
             Self::RustAudio(e) => e.is_audio_on_null_sink(),
+            Self::RustVideo(e) => e.is_audio_on_null_sink(),
         }
     }
 
@@ -1829,12 +1854,14 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.reload_audio_output(),
             Self::RustAudio(e) => e.reload_audio_output(),
+            Self::RustVideo(e) => e.reload_audio_output(),
         }
     }
 
     pub fn toggle_hq_mode(&self) -> bool {
         match self {
             Self::Mpv(e) => e.toggle_hq_mode(),
+            Self::RustVideo(e) => e.toggle_hq_mode(),
             Self::RustAudio(_) => false,
         }
     }
@@ -1843,12 +1870,14 @@ impl MediaBackend {
         match self {
             Self::Mpv(e) => e.toggle_audio_exclusive(),
             Self::RustAudio(e) => e.toggle_audio_exclusive(),
+            Self::RustVideo(e) => e.toggle_audio_exclusive(),
         }
     }
 
     pub fn toggle_display_resample(&self) -> bool {
         match self {
             Self::Mpv(e) => e.toggle_display_resample(),
+            Self::RustVideo(e) => e.toggle_display_resample(),
             Self::RustAudio(_) => true,
         }
     }
@@ -1863,6 +1892,7 @@ impl MediaBackend {
     pub fn query_tracks(&self) -> Vec<MediaTrack> {
         match self {
             Self::Mpv(e) => e.query_tracks(),
+            Self::RustVideo(e) => e.query_tracks(),
             Self::RustAudio(_) => Vec::new(),
         }
     }
@@ -1871,13 +1901,16 @@ impl MediaBackend {
     pub fn query_chapters(&self) -> Vec<ChapterItem> {
         match self {
             Self::Mpv(e) => e.query_chapters(),
+            Self::RustVideo(e) => e.query_chapters(),
             Self::RustAudio(_) => Vec::new(),
         }
     }
 
     pub fn select_audio_track(&self, id: i64) {
-        if let Self::Mpv(e) = self {
-            e.select_audio_track(id);
+        match self {
+            Self::Mpv(e) => e.select_audio_track(id),
+            Self::RustVideo(e) => e.select_audio_track(id),
+            Self::RustAudio(_) => {}
         }
     }
 
@@ -1896,6 +1929,7 @@ impl MediaBackend {
     pub fn cycle_audio(&self, lang: UiLang) -> String {
         match self {
             Self::Mpv(e) => e.cycle_audio(lang),
+            Self::RustVideo(e) => e.cycle_audio(lang),
             Self::RustAudio(_) => lang
                 .tr("纯 Rust 无损音频直出", "Pure-Rust Hi-Fi Audio")
                 .into(),
@@ -1905,19 +1939,24 @@ impl MediaBackend {
     pub fn cycle_subtitle(&self, lang: UiLang) -> String {
         match self {
             Self::Mpv(e) => e.cycle_subtitle(lang),
-            Self::RustAudio(_) => lang.tr("字幕：关闭", "Subtitles: Off").into(),
+            Self::RustAudio(_) | Self::RustVideo(_) => {
+                lang.tr("字幕：关闭", "Subtitles: Off").into()
+            }
         }
     }
 
     pub fn step_frame(&self, forward: bool) {
-        if let Self::Mpv(e) = self {
-            e.step_frame(forward);
+        match self {
+            Self::Mpv(e) => e.step_frame(forward),
+            Self::RustVideo(e) => e.step_frame(forward),
+            Self::RustAudio(_) => {}
         }
     }
 
     pub fn screenshot(&self, lang: UiLang) -> String {
         match self {
             Self::Mpv(e) => e.screenshot(lang),
+            Self::RustVideo(e) => e.screenshot(lang),
             Self::RustAudio(_) => lang
                 .tr("仅视频模式支持截图", "Screenshots are for video mode")
                 .into(),

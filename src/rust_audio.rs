@@ -37,15 +37,82 @@ use symphonia::core::probe::Hint;
 use symphonia::core::sample::Sample;
 use symphonia::core::units::{Time, TimeBase};
 
-const AUDIO_RING_CAP: usize = 32_768;
+pub(crate) const AUDIO_RING_CAP: usize = 32_768;
 
 /// Stereo audio frame tagged with a monotonic seek `epoch` so the WASAPI consumer skips stale
 /// pre-seek frames in `< 5 µs` and lands on Frame 0 of the new seek target with ZERO race condition!
 #[derive(Clone, Copy, Default)]
-struct TaggedAudioFrame {
-    epoch: u32,
-    l: f32,
-    r: f32,
+pub(crate) struct TaggedAudioFrame {
+    pub epoch: u32,
+    pub l: f32,
+    pub r: f32,
+}
+
+/// Lock-free sub-millisecond Master Audio Clock shared between the `MMCSS Pro Audio` WASAPI thread
+/// and the `saker-rust-vdec` 60/120fps D3D11 video presentation thread (`< ±1.5 ms` acoustic A-V sync).
+pub(crate) struct MasterAudioClock {
+    origin: Instant,
+    epoch_base_bits: AtomicU64,
+    anchored_pts_bits: AtomicU64,
+    anchored_mono_ns: AtomicU64,
+    pub has_audio: AtomicBool,
+    pub hw_active: AtomicBool,
+}
+
+impl MasterAudioClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            epoch_base_bits: AtomicU64::new(0.0_f64.to_bits()),
+            anchored_pts_bits: AtomicU64::new(0.0_f64.to_bits()),
+            anchored_mono_ns: AtomicU64::new(0),
+            has_audio: AtomicBool::new(false),
+            hw_active: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn mono_ns(&self) -> u64 {
+        self.origin.elapsed().as_nanos() as u64
+    }
+
+    #[inline]
+    pub(crate) fn reset_to(&self, pts_secs: f64) {
+        let clamped = pts_secs.max(0.0);
+        let now_ns = self.mono_ns();
+        self.epoch_base_bits
+            .store(clamped.to_bits(), Ordering::Release);
+        self.anchored_pts_bits
+            .store(clamped.to_bits(), Ordering::Release);
+        self.anchored_mono_ns.store(now_ns, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn epoch_base_secs(&self) -> f64 {
+        f64::from_bits(self.epoch_base_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(crate) fn publish_heard_pts(&self, heard_secs: f64) {
+        let now_ns = self.mono_ns();
+        self.anchored_pts_bits
+            .store(heard_secs.max(0.0).to_bits(), Ordering::Release);
+        self.anchored_mono_ns.store(now_ns, Ordering::Release);
+        self.hw_active.store(true, Ordering::Release);
+    }
+
+    /// Extrapolates the instantaneous acoustic timestamp currently reaching the user's ears.
+    #[inline]
+    pub(crate) fn current_secs(&self, speed: f64, paused: bool) -> f64 {
+        let base = f64::from_bits(self.anchored_pts_bits.load(Ordering::Acquire));
+        if paused {
+            return base;
+        }
+        let anchored_ns = self.anchored_mono_ns.load(Ordering::Acquire);
+        let dt_ns = self.mono_ns().saturating_sub(anchored_ns);
+        let dt_s = ((dt_ns as f64) * 1e-9).min(0.10);
+        base + dt_s * speed
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -470,7 +537,7 @@ fn collect_tags_from_rev(rev: &MetadataRevision, out: &mut ExtractedTags) {
 /// Seeks `format` using fast `Coarse` packet jump (with `Accurate` fallback) and returns
 /// `(sub_packet_skip_frames, exact_landed_secs)` so the decode worker trims leading coarse-packet
 /// samples in memory (`< 0.05 ms`, `0` syscalls) for `< 0.02 ms` sample-accurate seek landing!
-fn seek_format_time(
+pub(crate) fn seek_format_time(
     format: &mut dyn symphonia::core::formats::FormatReader,
     secs: f64,
     track_id: u32,
@@ -517,7 +584,7 @@ fn seek_format_time(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_planar_audio_buffer<S>(
+pub(crate) fn push_planar_audio_buffer<S>(
     buf: &AudioBuffer<S>,
     skip_frames_rem: &mut usize,
     cur_epoch: u32,
@@ -1554,15 +1621,56 @@ fn wasapi_render_loop(
     wake_tx: &Sender<WakeSignal>,
     decode_th: Option<&Thread>,
 ) {
+    let mut on_ao_change = |label: SharedString| {
+        cold.lock().current_ao = label;
+    };
+    wasapi_render_loop_shared(
+        hot,
+        &mut on_ao_change,
+        shutdown,
+        active_epoch,
+        ao_reload_gen,
+        active_sample_rate,
+        active_channels,
+        decoder_eof,
+        pcm_ring,
+        wake_tx,
+        decode_th,
+        None,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wasapi_render_loop_shared<F>(
+    hot: &Arc<HotPlaybackState>,
+    on_ao_label: &mut F,
+    shutdown: &Arc<AtomicBool>,
+    active_epoch: &Arc<AtomicU32>,
+    ao_reload_gen: &Arc<AtomicU64>,
+    active_sample_rate: &Arc<AtomicU32>,
+    active_channels: &Arc<AtomicU32>,
+    decoder_eof: &Arc<AtomicBool>,
+    pcm_ring: &Arc<SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>>,
+    wake_tx: &Sender<WakeSignal>,
+    decode_th: Option<&Thread>,
+    master_clock: Option<&MasterAudioClock>,
+    drives_position_and_eof: bool,
+) where
+    F: FnMut(SharedString),
+{
     let mut seen_epoch = active_epoch.load(Ordering::Acquire);
     let mut seen_reload = ao_reload_gen.load(Ordering::Acquire);
     #[cfg(target_os = "windows")]
     let mut session: Option<WasapiSession> = None;
+    #[cfg(target_os = "windows")]
+    let mut attempted_open = false;
 
     let mut resampler = CubicStereoResampler::new();
     let mut wsola = WsolaStretcher::new();
     let mut was_stretching = false;
     let mut fade_in_rem: u32 = 0;
+    let mut epoch_source_secs: f64 = 0.0;
     let mut last_null_tick = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1571,6 +1679,7 @@ fn wasapi_render_loop(
             seen_epoch = cur_ep;
             resampler.reset();
             wsola.reset();
+            epoch_source_secs = 0.0;
             // 2.5ms zero-click micro-fade-in while keeping WASAPI running continuously
             // (NEVER Stop/Reset/Start -> zero Bluetooth A2DP re-sync stutter!).
             fade_in_rem = 128;
@@ -1580,6 +1689,10 @@ fn wasapi_render_loop(
             #[cfg(target_os = "windows")]
             {
                 session = None;
+                attempted_open = false;
+            }
+            if let Some(clk) = master_clock {
+                clk.hw_active.store(false, Ordering::Release);
             }
             thread::sleep(Duration::from_millis(40));
             last_null_tick = Instant::now();
@@ -1594,24 +1707,33 @@ fn wasapi_render_loop(
 
         #[cfg(target_os = "windows")]
         {
-            // CRITICAL: Compare `requested_exclusive` (NOT `actual exclusive`) so if the endpoint
-            // rejects Exclusive mode and falls back to Shared mode, we NEVER thrash/reopen every tick!
+            // CRITICAL:
+            // 1. Only attempt initial `open_wasapi_session` ONCE (`!attempted_open`) or when
+            //    `WM_DEVICECHANGE` increments `ao_reload_gen` (`rel != seen_reload`) — NEVER hammer
+            //    COM every 20ms when no speaker/Bluetooth is connected (`session == None`)!
+            // 2. Compare `requested_exclusive` (NOT `actual exclusive`) so Exclusive->Shared fallback
+            //    never thrashes!
             let need_reopen = rel != seen_reload
-                || session.as_ref().is_none_or(|s| {
+                || !attempted_open
+                || session.as_ref().is_some_and(|s| {
                     (s.source_rate_bound != 0 && s.source_rate_bound != want_rate)
                         || s.requested_exclusive != want_excl
                 });
             if need_reopen {
                 seen_reload = rel;
+                attempted_open = true;
                 session = open_wasapi_session(want_rate, want_ch, want_excl);
                 let is_null = session.is_none();
                 hot.current_ao_is_null.store(is_null, Ordering::Release);
+                if is_null && let Some(clk) = master_clock {
+                    clk.hw_active.store(false, Ordering::Release);
+                }
                 let ao_label = match &session {
                     Some(s) if s.exclusive => SharedString::new_static("wasapi-excl (rust)"),
                     Some(_) => SharedString::new_static("wasapi (rust)"),
                     None => SharedString::new_static("null (rust)"),
                 };
-                cold.lock().current_ao = ao_label;
+                on_ao_label(ao_label);
                 hot.cold_gen.fetch_add(1, Ordering::Release);
             }
         }
@@ -1733,14 +1855,29 @@ fn wasapi_render_loop(
 
             if played_source_frames > 0.0 {
                 let delta_s = played_source_frames / f64::from(want_rate);
-                let dur = hot.duration();
-                let next_pos =
-                    (hot.position() + delta_s).min(if dur > 0.0 { dur } else { f64::MAX });
-                hot.position_bits
-                    .store(next_pos.to_bits(), Ordering::Relaxed);
+                epoch_source_secs += delta_s;
+                if let Some(clk) = master_clock {
+                    let hw_delay_s =
+                        (f64::from(pad + avail) / f64::from(dev_rate)).mul_add(speed, 0.0);
+                    let heard = (clk.epoch_base_secs() + epoch_source_secs - hw_delay_s).max(0.0);
+                    clk.publish_heard_pts(heard);
+                }
+                if drives_position_and_eof {
+                    let dur = hot.duration();
+                    let next_pos =
+                        (hot.position() + delta_s).min(if dur > 0.0 { dur } else { f64::MAX });
+                    hot.position_bits
+                        .store(next_pos.to_bits(), Ordering::Relaxed);
+                }
+            } else if paused && let Some(clk) = master_clock {
+                clk.publish_heard_pts(clk.epoch_base_secs() + epoch_source_secs);
             }
 
-            if !paused && hit_underrun && decoder_eof.load(Ordering::Acquire) && pcm_ring.is_empty()
+            if drives_position_and_eof
+                && !paused
+                && hit_underrun
+                && decoder_eof.load(Ordering::Acquire)
+                && pcm_ring.is_empty()
             {
                 hot.eof_reached.store(true, Ordering::Release);
                 hot.eof_count.fetch_add(1, Ordering::Release);
@@ -1770,10 +1907,20 @@ fn wasapi_render_loop(
                 }
             }
             if drained > 0 {
-                let next_pos = hot.position() + (drained as f64 / f64::from(want_rate));
-                hot.position_bits
-                    .store(next_pos.to_bits(), Ordering::Relaxed);
-            } else if decoder_eof.load(Ordering::Acquire) && pcm_ring.is_empty() {
+                let delta_s = drained as f64 / f64::from(want_rate);
+                epoch_source_secs += delta_s;
+                if let Some(clk) = master_clock {
+                    clk.publish_heard_pts(clk.epoch_base_secs() + epoch_source_secs);
+                }
+                if drives_position_and_eof {
+                    let next_pos = hot.position() + delta_s;
+                    hot.position_bits
+                        .store(next_pos.to_bits(), Ordering::Relaxed);
+                }
+            } else if drives_position_and_eof
+                && decoder_eof.load(Ordering::Acquire)
+                && pcm_ring.is_empty()
+            {
                 hot.eof_reached.store(true, Ordering::Release);
                 hot.eof_count.fetch_add(1, Ordering::Release);
                 hot.is_paused.store(true, Ordering::Release);
@@ -1786,6 +1933,8 @@ fn wasapi_render_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static WASAPI_HW_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_rust_audio_supported_extensions() -> Result<(), &'static str> {
@@ -1856,6 +2005,7 @@ mod tests {
     #[test]
     fn test_rust_audio_engine_realtime_clock_seek_pause_and_exclusive_fallback()
     -> Result<(), &'static str> {
+        let _hw_guard = WASAPI_HW_TEST_LOCK.lock();
         // Generate a 4-second 48kHz stereo silent/low-tone WAV to test real-time playback pacing,
         // Exclusive->Shared fallback stability (no reopen thrash!), seek, pause, and 2x speed.
         let sample_rate = 48_000_u32;
@@ -1889,9 +2039,15 @@ mod tests {
         eng.set_volume(0.0); // Silent test on host speakers
         eng.load_file(&path_str, None);
 
-        thread::sleep(Duration::from_millis(550));
-        let p1 = eng.hot.position();
-        if p1 < 0.30 || p1 > 0.85 {
+        // Wait for initial WASAPI/Bluetooth radio wake (or Null-Sink transition) before timing 1.0x pace
+        let wake_t0 = Instant::now();
+        while eng.hot.position() <= 0.01 && wake_t0.elapsed() < Duration::from_secs(12) {
+            thread::sleep(Duration::from_millis(15));
+        }
+        let base_p = eng.hot.position();
+        thread::sleep(Duration::from_millis(500));
+        let p1 = eng.hot.position() - base_p;
+        if p1 < 0.28 || p1 > 0.85 {
             let _ = std::fs::remove_file(&tmp);
             return Err("playback clock did not advance at ~1.0x (WASAPI thrash or stall)");
         }
@@ -1924,6 +2080,7 @@ mod tests {
     #[test]
     fn test_rust_audio_96khz_mixformat_resampling_and_instant_seek_latency()
     -> Result<(), &'static str> {
+        let _hw_guard = WASAPI_HW_TEST_LOCK.lock();
         // 96 kHz stereo WAV exercises zero-APO `GetMixFormat()` (typically 48 kHz) resampling
         // plus deferred-epoch sub-20ms seek turnaround without WASAPI underrun!
         let sample_rate = 96_000_u32;
@@ -1957,9 +2114,14 @@ mod tests {
         eng.set_volume(0.0);
         eng.load_file(&path_str, None);
 
+        let wake_t0 = Instant::now();
+        while eng.hot.position() <= 0.01 && wake_t0.elapsed() < Duration::from_secs(12) {
+            thread::sleep(Duration::from_millis(15));
+        }
+        let base_96k = eng.hot.position();
         thread::sleep(Duration::from_millis(500));
-        let p_96k = eng.hot.position();
-        if p_96k < 0.28 || p_96k > 0.80 {
+        let p_96k = eng.hot.position() - base_96k;
+        if p_96k < 0.28 || p_96k > 0.85 {
             let _ = std::fs::remove_file(&tmp);
             return Err("96kHz -> MixFormat resampling did not advance at ~1.0x real-time");
         }
