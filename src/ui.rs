@@ -2147,7 +2147,12 @@ impl PlayerView {
         if duration > 0.1 {
             let target = (f64::from(clamped) * duration).clamp(0.0, duration);
             self.snapshot.position = target;
-            if self.last_scrub_dispatch.elapsed() >= Duration::from_millis(6)
+            let min_interval = if self.snapshot.is_audio_only {
+                Duration::from_millis(40)
+            } else {
+                Duration::from_millis(6)
+            };
+            if self.last_scrub_dispatch.elapsed() >= min_interval
                 && (target - self.last_scrub_secs).abs() >= 0.02
             {
                 self.last_scrub_dispatch = Instant::now();
