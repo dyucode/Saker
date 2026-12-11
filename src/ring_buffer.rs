@@ -112,6 +112,38 @@ impl<T, const N: usize> SpscRing<T, N> {
         Ok(())
     }
 
+    /// Bulk-enqueues as many elements from `items` as fit in the ring using **1 single `Acquire` load**
+    /// of `tail` and **1 single `Release` store** of `head` (`0` per-element atomic barriers!).
+    ///
+    /// Contract: Must be called by at most one producer thread concurrently.
+    #[inline]
+    pub fn push_slice(&self, items: &[T]) -> usize
+    where
+        T: Copy,
+    {
+        if items.is_empty() {
+            return 0;
+        }
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let free = (N - 1).saturating_sub(used);
+        let count = items.len().min(free);
+        if count == 0 {
+            return 0;
+        }
+        for (i, &val) in items[..count].iter().enumerate() {
+            let slot_idx = head.wrapping_add(i) & Self::MASK;
+            // SAFETY: `count <= free` ensures `[head .. head + count)` does not overlap active consumer
+            // slots `[tail .. head)`, and `Acquire` on `tail` ensures prior reads completed.
+            unsafe {
+                (*self.buffer[slot_idx].get()).write(val);
+            }
+        }
+        self.head.store(head.wrapping_add(count), Ordering::Release);
+        count
+    }
+
     /// Dequeues the oldest element without locks or heap allocation.
     ///
     /// Contract: Must be called by at most one consumer thread concurrently.
@@ -481,6 +513,34 @@ mod tests {
         }
         if format_timestamp_stack(295.0, true, true).as_str() != "-04:55" {
             return Err("negative remaining timestamp mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_spsc_ring_bulk_push_slice_wraparound() -> Result<(), &'static str> {
+        let ring = SpscRing::<u32, 8>::new(); // usable capacity = 7
+        let n1 = ring.push_slice(&[10, 20, 30, 40, 50]);
+        if n1 != 5 {
+            return Err("expected 5 items pushed");
+        }
+        for expected in [10, 20, 30] {
+            if ring.try_pop() != Some(expected) {
+                return Err("FIFO mismatch before wrap");
+            }
+        }
+        // 2 items remain (`40, 50`), free = 5; pushing 6 items must wrap around & enqueue 5
+        let n2 = ring.push_slice(&[60, 70, 80, 90, 100, 110]);
+        if n2 != 5 {
+            return Err("expected 5 items pushed across wraparound boundary");
+        }
+        for expected in [40, 50, 60, 70, 80, 90, 100] {
+            if ring.try_pop() != Some(expected) {
+                return Err("FIFO mismatch after wraparound push_slice");
+            }
+        }
+        if ring.try_pop().is_some() {
+            return Err("ring should be empty after draining all pushed items");
         }
         Ok(())
     }

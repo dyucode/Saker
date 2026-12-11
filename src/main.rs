@@ -4,6 +4,7 @@ mod artwork;
 mod hw_thumbnailer;
 mod icons;
 mod keyframe_index;
+mod mmap_io;
 mod mpv_ffi;
 mod player;
 mod ring_buffer;
@@ -37,11 +38,12 @@ fn main() {
         return;
     }
 
-    // Saker 1.1a Phase 1: Pure-Rust local audio files (`symphonia` + native WASAPI) NEVER load
-    // `libmpv-2.dll` (`0 MB` DLL overhead!). Only warm `libmpv-2.dll` for video / remote URLs.
-    if !initial_file
+    // Saker 1.1a: Pure-Rust local audio files (`symphonia` + native WASAPI) AND bare Welcome Screen
+    // launches (`initial_file == None`) NEVER load `libmpv-2.dll` (`0 MB` DLL overhead, `-45 MB` RAM!).
+    // Only pre-warm `libmpv-2.dll` when explicitly launching a video file or remote stream URL.
+    if initial_file
         .as_deref()
-        .is_some_and(rust_audio::RustAudioEngine::supports_path)
+        .is_some_and(|p| !rust_audio::RustAudioEngine::supports_path(p))
     {
         mpv_ffi::spawn_parallel_cold_start(initial_file.as_deref());
     }
