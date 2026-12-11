@@ -760,6 +760,21 @@ unsafe extern "system" fn caption_drag_subclass_proc(
             // SAFETY: Own window; diagnostic counter only, message continues down the chain.
             unsafe { bump_window_prop_counter(hwnd, PROP_SC_MOVE) };
         }
+        0x0219 => {
+            // `WM_DEVICECHANGE`: Bluetooth A2DP / USB DAC / HDMI audio endpoint arrival/removal!
+            const DBT_DEVNODES_CHANGED: usize = 0x0007;
+            const DBT_DEVICEARRIVAL: usize = 0x8000;
+            const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+            if wparam == DBT_DEVNODES_CHANGED
+                || wparam == DBT_DEVICEARRIVAL
+                || wparam == DBT_DEVICEREMOVECOMPLETE
+            {
+                DEVICE_CHANGE_GEN.fetch_add(1, Ordering::Release);
+                if let Some(tx) = DEVICE_CHANGE_WAKER.get() {
+                    let _ = tx.try_send(WakeSignal::StateChanged);
+                }
+            }
+        }
         WM_NCDESTROY => {
             // SAFETY: Unhook & drop diagnostic properties before the window is destroyed.
             unsafe {
@@ -1147,21 +1162,6 @@ unsafe extern "system" fn gpui_resize_subclass_proc(
             WM_DESTROY => {
                 // SAFETY: Hide child plane immediately when main window is destroyed.
                 unsafe { ShowWindow(state.video_hwnd, SW_HIDE) };
-            }
-            0x0219 => {
-                // `WM_DEVICECHANGE`: Bluetooth A2DP / USB DAC / HDMI audio endpoint arrival/removal!
-                const DBT_DEVNODES_CHANGED: usize = 0x0007;
-                const DBT_DEVICEARRIVAL: usize = 0x8000;
-                const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
-                if wparam == DBT_DEVNODES_CHANGED
-                    || wparam == DBT_DEVICEARRIVAL
-                    || wparam == DBT_DEVICEREMOVECOMPLETE
-                {
-                    DEVICE_CHANGE_GEN.fetch_add(1, Ordering::Release);
-                    if let Some(tx) = DEVICE_CHANGE_WAKER.get() {
-                        let _ = tx.try_send(WakeSignal::StateChanged);
-                    }
-                }
             }
             _ => {}
         }

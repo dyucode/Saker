@@ -7,6 +7,7 @@ mod keyframe_index;
 mod mpv_ffi;
 mod player;
 mod ring_buffer;
+mod rust_audio;
 mod single_instance;
 mod storage;
 mod thumbnailer;
@@ -36,9 +37,14 @@ fn main() {
         return;
     }
 
-    // P0 Parallel Cold-Start Pipeline: Immediately DMA-prefetch `libmpv-2.dll`, resolve its C ABI
-    // symbols in parallel, and warm the first 4 MiB of `initial_file` while GPUI creates its window!
-    mpv_ffi::spawn_parallel_cold_start(initial_file.as_deref());
+    // Saker 1.1a Phase 1: Pure-Rust local audio files (`symphonia` + native WASAPI) NEVER load
+    // `libmpv-2.dll` (`0 MB` DLL overhead!). Only warm `libmpv-2.dll` for video / remote URLs.
+    if !initial_file
+        .as_deref()
+        .is_some_and(rust_audio::RustAudioEngine::supports_path)
+    {
+        mpv_ffi::spawn_parallel_cold_start(initial_file.as_deref());
+    }
 
     let (ipc_tx, ipc_rx) = async_channel::bounded::<String>(8);
     if !isolated_instance {

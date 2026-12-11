@@ -77,6 +77,12 @@ impl<T, const N: usize> SpscRing<T, N> {
         }
     }
 
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+    }
+
     /// Enqueues `value` without locks or heap allocation. Returns `Err(value)` if the ring is full.
     ///
     /// Contract: Must be called by at most one producer thread concurrently.

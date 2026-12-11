@@ -1,7 +1,10 @@
 use crate::artwork::extract_embedded_artwork;
 use crate::icons::{self, icon};
-use crate::player::{ChapterItem, MediaTrack, MpvEngine, PlaybackSnapshot, scan_sibling_media};
+use crate::player::{
+    ChapterItem, MediaBackend, MediaTrack, MpvEngine, PlaybackSnapshot, scan_sibling_media,
+};
 use crate::ring_buffer::{TelemetryRing, format_timestamp_shared, format_timestamp_stack};
+use crate::rust_audio::RustAudioEngine;
 use crate::storage::{
     SakerConfig, UiLang, WatchHistoryEntry, is_audio_path, load_config, load_history,
     lookup_resume_position, record_watch_progress, save_config, save_history,
@@ -229,7 +232,7 @@ struct OsdMessage {
 #[derive(Clone)]
 struct SharedEngineHandles {
     video_host: Arc<Mutex<Option<Arc<NativeVideoHost>>>>,
-    engine: Arc<Mutex<Option<Arc<MpvEngine>>>>,
+    engine: Arc<Mutex<Option<MediaBackend>>>,
 }
 
 pub struct PlayerView {
@@ -552,10 +555,10 @@ impl PlayerView {
                     let mut changed = false;
 
                     if let Some(eng) = view.engine() {
-                        let hot_has_media = eng.hot.has_media.load(Ordering::Relaxed);
-                        let hot_audio = eng.hot.is_audio_only.load(Ordering::Relaxed);
-                        let hot_paused = eng.hot.is_paused.load(Ordering::Relaxed);
-                        let eof_now = eng.hot.eof_count.load(Ordering::Acquire);
+                        let hot_has_media = eng.hot().has_media.load(Ordering::Relaxed);
+                        let hot_audio = eng.hot().is_audio_only.load(Ordering::Relaxed);
+                        let hot_paused = eng.hot().is_paused.load(Ordering::Relaxed);
+                        let eof_now = eng.hot().eof_count.load(Ordering::Acquire);
 
                         if eof_now != view.last_eof_count {
                             view.last_eof_count = eof_now;
@@ -568,7 +571,7 @@ impl PlayerView {
                         if hot_has_media {
                             // Event-driven Bluetooth / USB audio hot-plug detection (0 polling!)
                             let hp_gen = crate::video_host::device_change_gen()
-                                .wrapping_add(eng.hot.audio_hotplug_gen.load(Ordering::Acquire));
+                                .wrapping_add(eng.hot().audio_hotplug_gen.load(Ordering::Acquire));
                             if hp_gen != view.last_audio_hotplug_gen {
                                 view.last_audio_hotplug_gen = hp_gen;
                                 // Debounce 350ms for Bluetooth A2DP sink activation
@@ -726,7 +729,7 @@ impl PlayerView {
         self.handles.video_host.lock().clone()
     }
 
-    fn engine(&self) -> Option<Arc<MpvEngine>> {
+    fn engine(&self) -> Option<MediaBackend> {
         self.handles.engine.lock().clone()
     }
 
@@ -735,11 +738,28 @@ impl PlayerView {
             .map_or_else(|| window.is_maximized(), is_hwnd_maximized)
     }
 
-    /// Lazily initializes `NativeVideoHost` + `MpvEngine` on first media playback.
-    /// Keeps Welcome screen at minimal RAM with zero DLL / D3D11 `SwapChain` overhead!
-    fn ensure_engine(&mut self) -> Option<Arc<MpvEngine>> {
+    /// Selects and lazily initializes the optimal playback backend for `path`:
+    /// - Local audio (`FLAC/MP3/WAV/M4A/AAC/OGG/ALAC`) -> **100% Pure-Rust `RustAudioEngine`**
+    ///   (`0` `libmpv-2.dll`, `0` D3D11 video host!).
+    /// - Video or remote streams -> `MpvEngine` (`vo=gpu-next` `d3d11va`).
+    fn ensure_engine_for_path(&mut self, path: &str) -> Option<MediaBackend> {
+        let want_rust_audio = RustAudioEngine::supports_path(path);
         if let Some(existing) = self.engine() {
-            return Some(existing);
+            let matches = matches!(
+                (&existing, want_rust_audio),
+                (MediaBackend::RustAudio(_), true) | (MediaBackend::Mpv(_), false)
+            );
+            if matches {
+                return Some(existing);
+            }
+            existing.stop_playback();
+        }
+        if want_rust_audio {
+            let rust_eng = Arc::new(RustAudioEngine::new(self.wake_tx.clone(), &self.config));
+            let backend = MediaBackend::RustAudio(rust_eng);
+            *self.handles.engine.lock() = Some(backend.clone());
+            self.init_error = None;
+            return Some(backend);
         }
         let Some(hwnd) = self.gpui_hwnd else {
             self.init_error = Some(
@@ -769,10 +789,10 @@ impl PlayerView {
         };
         match MpvEngine::new(host.wid(), self.wake_tx.clone(), &self.config) {
             Ok(eng) => {
-                let arc = Arc::new(eng);
-                *self.handles.engine.lock() = Some(arc.clone());
+                let backend = MediaBackend::Mpv(Arc::new(eng));
+                *self.handles.engine.lock() = Some(backend.clone());
                 self.init_error = None;
-                Some(arc)
+                Some(backend)
             }
             Err(e) => {
                 self.init_error = Some(e);
@@ -977,7 +997,7 @@ impl PlayerView {
         }
 
         self.save_current_progress();
-        let Some(eng) = self.ensure_engine() else {
+        let Some(eng) = self.ensure_engine_for_path(trimmed) else {
             cx.notify();
             return;
         };
@@ -1045,7 +1065,7 @@ impl PlayerView {
         self.active_popover = ActivePopover::None;
         self.drawer_open = false;
         let _ = eng.sync_snapshot(&mut self.snapshot);
-        self.last_eof_count = eng.hot.eof_count.load(Ordering::Acquire);
+        self.last_eof_count = eng.hot().eof_count.load(Ordering::Acquire);
         if let Some(pos) = resume {
             let msg = match self.config.lang() {
                 UiLang::ZhCn => format!("已续播 {}", format_time(pos)),
@@ -2096,7 +2116,7 @@ impl PlayerView {
             self.last_scrub_dispatch = Instant::now();
             self.last_scrub_secs = target;
             if let Some(eng) = self.engine() {
-                eng.hot
+                eng.hot()
                     .position_bits
                     .store(target.to_bits(), Ordering::Relaxed);
                 if self.snapshot.is_audio_only {
@@ -2133,7 +2153,7 @@ impl PlayerView {
                 self.last_scrub_dispatch = Instant::now();
                 self.last_scrub_secs = target;
                 if let Some(eng) = self.engine() {
-                    eng.hot
+                    eng.hot()
                         .position_bits
                         .store(target.to_bits(), Ordering::Relaxed);
                     if self.snapshot.is_audio_only {
@@ -2160,7 +2180,7 @@ impl PlayerView {
                 self.last_scrub_secs = target;
                 self.seek_settle_target = Some((target, Instant::now()));
                 if let Some(eng) = self.engine() {
-                    eng.hot
+                    eng.hot()
                         .position_bits
                         .store(target.to_bits(), Ordering::Relaxed);
                     eng.seek_exact(target);
@@ -2359,7 +2379,7 @@ impl PlayerView {
                     && self.snapshot.has_media
                 {
                     eng.adjust_volume(5.0);
-                    let v = eng.hot.volume();
+                    let v = eng.hot().volume();
                     self.snapshot.volume = v;
                     self.snapshot.is_muted = false;
                     if !self.snapshot.is_audio_only {
@@ -2378,7 +2398,7 @@ impl PlayerView {
                     && self.snapshot.has_media
                 {
                     eng.adjust_volume(-5.0);
-                    let v = eng.hot.volume();
+                    let v = eng.hot().volume();
                     self.snapshot.volume = v;
                     if !self.snapshot.is_audio_only {
                         self.show_osd_bar(
@@ -5419,7 +5439,7 @@ impl PlayerView {
                                         this.snapshot.position = target_t;
                                         this.seek_settle_target = Some((target_t, Instant::now()));
                                         if let Some(eng) = this.engine() {
-                                            eng.hot
+                                            eng.hot()
                                                 .position_bits
                                                 .store(target_t.to_bits(), Ordering::Relaxed);
                                             eng.seek_exact(target_t);
@@ -7575,7 +7595,7 @@ impl Render for PlayerView {
                 if let Some(eng) = this.engine() {
                     let delta = if dy > 0.0 { 5.0 } else { -5.0 };
                     eng.adjust_volume(delta);
-                    let v = eng.hot.volume();
+                    let v = eng.hot().volume();
                     this.snapshot.volume = v;
                     if delta > 0.0 {
                         this.snapshot.is_muted = false;

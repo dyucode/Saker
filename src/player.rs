@@ -87,6 +87,11 @@ pub struct HotPlaybackState {
 }
 
 impl HotPlaybackState {
+    #[must_use]
+    pub fn new_for_rust_audio(cfg: &SakerConfig) -> Self {
+        Self::new(cfg)
+    }
+
     fn new(cfg: &SakerConfig) -> Self {
         Self {
             has_media: AtomicBool::new(false),
@@ -329,6 +334,14 @@ impl LockFreeSeekMailbox {
         let exact = (hi >> 31) != 0;
         let secs = f64::from(f32::from_bits(packed as u32));
         Some((secs, exact))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_newer(&self, last_seq: u32) -> bool {
+        let packed = self.slot.load(Ordering::Acquire);
+        let seq = ((packed >> 32) as u32) & 0x7FFF_FFFF;
+        seq != 0 && seq != last_seq
     }
 
     #[inline]
@@ -1122,13 +1135,6 @@ impl MpvEngine {
         changed
     }
 
-    #[must_use]
-    pub fn snapshot(&self) -> PlaybackSnapshot {
-        let mut s = PlaybackSnapshot::default();
-        let _ = self.sync_snapshot(&mut s);
-        s
-    }
-
     pub fn refresh_detailed_stats(&self, snap: &mut PlaybackSnapshot) {
         let _ = self.sync_snapshot(snap);
         let (cpu, ram) = self.metrics.lock().sample();
@@ -1685,6 +1691,237 @@ impl Drop for MpvEngine {
                 unsafe { (lib.mpv_terminate_destroy)(h.0) };
             });
         set_display_keep_awake(false);
+    }
+}
+
+/// Unified Saker `1.1a` Playback Engine Abstraction:
+/// - `RustAudio`: 100% Pure-Rust `symphonia` + lock-free `SpscRing` + native Win32 WASAPI (`0` `libmpv-2.dll`!).
+/// - `Mpv`: Zero-copy `vo=gpu-next` `d3d11va` video engine (used for video/network until Phase 2–3).
+#[derive(Clone)]
+pub enum MediaBackend {
+    Mpv(Arc<MpvEngine>),
+    RustAudio(Arc<crate::rust_audio::RustAudioEngine>),
+}
+
+impl MediaBackend {
+    #[inline]
+    #[must_use]
+    pub fn hot(&self) -> &HotPlaybackState {
+        match self {
+            Self::Mpv(e) => &e.hot,
+            Self::RustAudio(e) => &e.hot,
+        }
+    }
+
+    pub fn load_file(&self, path: &str, start_secs: Option<f64>) {
+        match self {
+            Self::Mpv(e) => e.load_file(path, start_secs),
+            Self::RustAudio(e) => e.load_file(path, start_secs),
+        }
+    }
+
+    pub fn stop_playback(&self) {
+        match self {
+            Self::Mpv(e) => e.stop_playback(),
+            Self::RustAudio(e) => e.stop_playback(),
+        }
+    }
+
+    pub fn stop_for_exit(&self) {
+        match self {
+            Self::Mpv(e) => e.stop_for_exit(),
+            Self::RustAudio(e) => e.stop_for_exit(),
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> PlaybackSnapshot {
+        let mut s = PlaybackSnapshot::default();
+        let _ = self.sync_snapshot(&mut s);
+        s
+    }
+
+    pub fn sync_snapshot(&self, snap: &mut PlaybackSnapshot) -> bool {
+        match self {
+            Self::Mpv(e) => e.sync_snapshot(snap),
+            Self::RustAudio(e) => e.sync_snapshot(snap),
+        }
+    }
+
+    pub fn refresh_detailed_stats(&self, snap: &mut PlaybackSnapshot) {
+        match self {
+            Self::Mpv(e) => e.refresh_detailed_stats(snap),
+            Self::RustAudio(e) => e.refresh_detailed_stats(snap),
+        }
+    }
+
+    pub fn toggle_pause(&self) {
+        match self {
+            Self::Mpv(e) => e.toggle_pause(),
+            Self::RustAudio(e) => e.toggle_pause(),
+        }
+    }
+
+    pub fn seek_relative(&self, seconds: f64) {
+        match self {
+            Self::Mpv(e) => e.seek_relative(seconds),
+            Self::RustAudio(e) => e.seek_relative(seconds),
+        }
+    }
+
+    pub fn seek_fast(&self, seconds: f64) {
+        match self {
+            Self::Mpv(e) => e.seek_fast(seconds),
+            Self::RustAudio(e) => e.seek_exact(seconds),
+        }
+    }
+
+    pub fn seek_exact(&self, seconds: f64) {
+        match self {
+            Self::Mpv(e) => e.seek_exact(seconds),
+            Self::RustAudio(e) => e.seek_exact(seconds),
+        }
+    }
+
+    pub fn prefetch_gop_at_secs(&self, target_secs: f64) {
+        if let Self::Mpv(e) = self {
+            e.prefetch_gop_at_secs(target_secs);
+        }
+    }
+
+    pub fn set_volume(&self, volume: f64) {
+        match self {
+            Self::Mpv(e) => e.set_volume(volume),
+            Self::RustAudio(e) => e.set_volume(volume),
+        }
+    }
+
+    pub fn adjust_volume(&self, delta: f64) {
+        match self {
+            Self::Mpv(e) => e.adjust_volume(delta),
+            Self::RustAudio(e) => e.adjust_volume(delta),
+        }
+    }
+
+    pub fn toggle_mute(&self) {
+        match self {
+            Self::Mpv(e) => e.toggle_mute(),
+            Self::RustAudio(e) => e.toggle_mute(),
+        }
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        match self {
+            Self::Mpv(e) => e.set_speed(speed),
+            Self::RustAudio(e) => e.set_speed(speed),
+        }
+    }
+
+    #[must_use]
+    pub fn is_audio_on_null_sink(&self) -> bool {
+        match self {
+            Self::Mpv(e) => e.is_audio_on_null_sink(),
+            Self::RustAudio(e) => e.is_audio_on_null_sink(),
+        }
+    }
+
+    pub fn reload_audio_output(&self) {
+        match self {
+            Self::Mpv(e) => e.reload_audio_output(),
+            Self::RustAudio(e) => e.reload_audio_output(),
+        }
+    }
+
+    pub fn toggle_hq_mode(&self) -> bool {
+        match self {
+            Self::Mpv(e) => e.toggle_hq_mode(),
+            Self::RustAudio(_) => false,
+        }
+    }
+
+    pub fn toggle_audio_exclusive(&self) -> bool {
+        match self {
+            Self::Mpv(e) => e.toggle_audio_exclusive(),
+            Self::RustAudio(e) => e.toggle_audio_exclusive(),
+        }
+    }
+
+    pub fn toggle_display_resample(&self) -> bool {
+        match self {
+            Self::Mpv(e) => e.toggle_display_resample(),
+            Self::RustAudio(_) => true,
+        }
+    }
+
+    pub fn set_sub_margin_y(&self, margin_px: i64) {
+        if let Self::Mpv(e) = self {
+            e.set_sub_margin_y(margin_px);
+        }
+    }
+
+    #[must_use]
+    pub fn query_tracks(&self) -> Vec<MediaTrack> {
+        match self {
+            Self::Mpv(e) => e.query_tracks(),
+            Self::RustAudio(_) => Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn query_chapters(&self) -> Vec<ChapterItem> {
+        match self {
+            Self::Mpv(e) => e.query_chapters(),
+            Self::RustAudio(_) => Vec::new(),
+        }
+    }
+
+    pub fn select_audio_track(&self, id: i64) {
+        if let Self::Mpv(e) = self {
+            e.select_audio_track(id);
+        }
+    }
+
+    pub fn select_sub_track(&self, id: i64) {
+        if let Self::Mpv(e) = self {
+            e.select_sub_track(id);
+        }
+    }
+
+    pub fn add_subtitle(&self, path: &str) {
+        if let Self::Mpv(e) = self {
+            e.add_subtitle(path);
+        }
+    }
+
+    pub fn cycle_audio(&self, lang: UiLang) -> String {
+        match self {
+            Self::Mpv(e) => e.cycle_audio(lang),
+            Self::RustAudio(_) => lang
+                .tr("纯 Rust 无损音频直出", "Pure-Rust Hi-Fi Audio")
+                .into(),
+        }
+    }
+
+    pub fn cycle_subtitle(&self, lang: UiLang) -> String {
+        match self {
+            Self::Mpv(e) => e.cycle_subtitle(lang),
+            Self::RustAudio(_) => lang.tr("字幕：关闭", "Subtitles: Off").into(),
+        }
+    }
+
+    pub fn step_frame(&self, forward: bool) {
+        if let Self::Mpv(e) = self {
+            e.step_frame(forward);
+        }
+    }
+
+    pub fn screenshot(&self, lang: UiLang) -> String {
+        match self {
+            Self::Mpv(e) => e.screenshot(lang),
+            Self::RustAudio(_) => lang
+                .tr("仅视频模式支持截图", "Screenshots are for video mode")
+                .into(),
+        }
     }
 }
 
