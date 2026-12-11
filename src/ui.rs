@@ -283,6 +283,9 @@ pub struct PlayerView {
     top_badges_until: Option<Instant>,
     play_pulse_at: Option<Instant>,
     chevron_pulse: Option<(i8, Instant)>,
+    boot_flash_at: Option<Instant>,
+    update_scan_started_at: Option<Instant>,
+    seek_drag_vel: f32,
     thumb_smooth_ratio: Option<f32>,
     last_fwd_tap: Option<Instant>,
     last_rew_tap: Option<Instant>,
@@ -428,6 +431,9 @@ impl PlayerView {
             top_badges_until: None,
             play_pulse_at: None,
             chevron_pulse: None,
+            boot_flash_at: Some(Instant::now()),
+            update_scan_started_at: None,
+            seek_drag_vel: 0.0,
             thumb_smooth_ratio: None,
             last_fwd_tap: None,
             last_rew_tap: None,
@@ -1239,6 +1245,8 @@ impl PlayerView {
             return;
         }
         self.update_state = UpdateUiState::Checking;
+        self.update_scan_started_at = Some(Instant::now());
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
         cx.notify();
 
         let (tx, rx) = async_channel::bounded::<UpdateCheckResult>(1);
@@ -1259,6 +1267,7 @@ impl PlayerView {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.recv().await {
                 let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                    view.update_scan_started_at = None;
                     view.update_state = match result {
                         UpdateCheckResult::UpToDate(v) => UpdateUiState::UpToDate(v),
                         UpdateCheckResult::Available { version, url } => {
@@ -1609,8 +1618,20 @@ impl PlayerView {
         }
         if self
             .play_pulse_at
-            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(190))
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(220))
         {
+            return true;
+        }
+        if self
+            .boot_flash_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(220))
+        {
+            return true;
+        }
+        if self.seek_drag_vel.abs() > 0.015 {
+            return true;
+        }
+        if self.update_state == UpdateUiState::Checking {
             return true;
         }
         if self
@@ -1683,9 +1704,28 @@ impl PlayerView {
         }
 
         if let Some(t) = self.play_pulse_at {
-            if now.duration_since(t) >= Duration::from_millis(190) {
+            if now.duration_since(t) >= Duration::from_millis(220) {
                 self.play_pulse_at = None;
             }
+            changed = true;
+        }
+
+        if let Some(t) = self.boot_flash_at {
+            if now.duration_since(t) >= Duration::from_millis(220) {
+                self.boot_flash_at = None;
+            }
+            changed = true;
+        }
+
+        if self.seek_drag_vel.abs() > 0.015 {
+            self.seek_drag_vel *= 0.62;
+            if self.seek_drag_vel.abs() <= 0.015 {
+                self.seek_drag_vel = 0.0;
+            }
+            changed = true;
+        }
+
+        if self.update_state == UpdateUiState::Checking {
             changed = true;
         }
 
@@ -1712,14 +1752,26 @@ impl PlayerView {
         let Some(t) = self.play_pulse_at else {
             return 1.0;
         };
-        let p = (t.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
-        if p < 0.35 {
-            1.0 - 0.10 * (p / 0.35)
-        } else if p < 0.75 {
-            0.90 + 0.14 * ((p - 0.35) / 0.40)
+        // Scheme A: 95ms crisp Mach optical-shutter snap (zero sluggish bounce!)
+        let p = (t.elapsed().as_secs_f32() / 0.095).clamp(0.0, 1.0);
+        if p < 0.45 {
+            1.0 - 0.12 * (p / 0.45)
         } else {
-            1.04 - 0.04 * ((p - 0.75) / 0.25)
+            0.88 + 0.12 * ((p - 0.45) / 0.55)
         }
+    }
+
+    /// Expanding 1.5px amber optical-shutter ring (`(ring_diameter, alpha)` for `0..220ms`).
+    fn hero_play_shutter_ring(&self, base_sz: f32) -> Option<(f32, f32)> {
+        let t = self.play_pulse_at?;
+        let p = (t.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+        if p >= 1.0 {
+            return None;
+        }
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let ring_sz = base_sz * (0.94 + 0.40 * ease);
+        let alpha = (1.0 - ease) * 0.85;
+        Some((ring_sz, alpha))
     }
 
     fn chevron_nudge_dx(&self, dir: i8) -> f32 {
@@ -1848,14 +1900,31 @@ impl PlayerView {
         let sz = (base_sz * spring).round();
         let ic_sz = (icon_sz * spring).round();
         let is_paused = self.snapshot.is_paused;
+        let ring = self.hero_play_shutter_ring(base_sz);
 
         div()
-            .w(px(base_sz + 4.0))
-            .h(px(base_sz + 4.0))
+            .relative()
+            .w(px(base_sz + 6.0))
+            .h(px(base_sz + 6.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
+            .when_some(ring, |wrap, (ring_sz, ring_alpha)| {
+                let offset = ((base_sz + 6.0) - ring_sz) * 0.5;
+                wrap.child(
+                    div()
+                        .absolute()
+                        .left(px(offset))
+                        .top(px(offset))
+                        .w(px(ring_sz))
+                        .h(px(ring_sz))
+                        .rounded(px(ring_sz * 0.5))
+                        .border_1()
+                        .border_color(rgba(0xFFB5_47FF))
+                        .opacity(ring_alpha),
+                )
+            })
             .child(
                 div()
                     .id(id)
@@ -2046,6 +2115,12 @@ impl PlayerView {
     /// preview with zero queue buildup inside `libmpv`.
     fn update_seek_drag(&mut self, rel: f32, cx: &mut Context<Self>) {
         let clamped = rel.clamp(0.0, 1.0);
+        if let Some(prev) = self.seek_drag_ratio {
+            let delta = clamped - prev;
+            if delta.abs() > 0.001 {
+                self.seek_drag_vel = (delta * 26.0).clamp(-1.0, 1.0);
+            }
+        }
         self.seek_drag_ratio = Some(clamped);
         self.seek_hover_ratio = Some(clamped);
         let duration = self.snapshot.duration;
@@ -3378,15 +3453,24 @@ impl PlayerView {
         let seek_track_w =
             (dock_w - 2.0 * (1.0 + VIDEO_OSC_PAD_X + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP)).max(80.0);
 
+        // Scheme C: Solid Amber Inversion for active secondary buttons (`Subtitles`, `Chapters`, `PiP`, `FS`)
         let ib = |id: &'static str, path: &'static str, sz: f32, active: bool| {
             div()
                 .id(id)
                 .cursor_pointer()
                 .w(px(32.0))
                 .h(px(32.0))
-                .rounded(px(6.0))
-                .when(active, |st| st.bg(rgba(0xFFB5_471A)))
-                .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                .rounded(px(8.0))
+                .when(active, |st| {
+                    st.bg(rgb(ACCENT_AMBER)).shadow(subtle_shadow())
+                })
+                .hover(|st| {
+                    if active {
+                        st.bg(rgb(0xFFC46B))
+                    } else {
+                        st.bg(rgba(0xFFFF_FF18))
+                    }
+                })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3394,7 +3478,7 @@ impl PlayerView {
                     path,
                     sz,
                     if active {
-                        rgb(ACCENT_AMBER)
+                        rgb(ACCENT_INK)
                     } else {
                         rgba(0xFFFF_FFE0)
                     },
@@ -3446,24 +3530,45 @@ impl PlayerView {
                                         .items_center()
                                         .gap(px(6.0))
                                         .child(
-                                            ib(
-                                                "mute-btn",
-                                                volume_icon_for(s.is_muted, s.volume),
-                                                17.0,
-                                                s.is_muted,
-                                            )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    if let Some(eng) = this.engine() {
-                                                        eng.toggle_mute();
-                                                        this.snapshot.is_muted =
-                                                            !this.snapshot.is_muted;
-                                                        cx.notify();
-                                                    }
-                                                    cx.stop_propagation();
-                                                }),
-                                            ),
+                                            // Scheme C: Red-locked mute button + Amber volume bar
+                                            div()
+                                                .id("mute-btn")
+                                                .cursor_pointer()
+                                                .w(px(32.0))
+                                                .h(px(32.0))
+                                                .rounded(px(8.0))
+                                                .border_1()
+                                                .border_color(if s.is_muted {
+                                                    rgba(0xF871_7173)
+                                                } else {
+                                                    rgba(0x0000_0000)
+                                                })
+                                                .when(s.is_muted, |st| st.bg(rgba(0xF871_711F)))
+                                                .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon(
+                                                    volume_icon_for(s.is_muted, s.volume),
+                                                    17.0,
+                                                    if s.is_muted {
+                                                        rgb(0xF87171)
+                                                    } else {
+                                                        rgba(0xFFFF_FFE0)
+                                                    },
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        if let Some(eng) = this.engine() {
+                                                            eng.toggle_mute();
+                                                            this.snapshot.is_muted =
+                                                                !this.snapshot.is_muted;
+                                                            cx.notify();
+                                                        }
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -3502,7 +3607,7 @@ impl PlayerView {
                                                                 .h_full()
                                                                 .w(gpui::relative(vol_ratio))
                                                                 .rounded(px(2.0))
-                                                                .bg(rgb(0xFFFFFF)),
+                                                                .bg(rgb(ACCENT_AMBER)),
                                                         ),
                                                 ),
                                         ),
@@ -3823,6 +3928,41 @@ impl PlayerView {
                                                     .rounded(px(3.0))
                                                     .bg(rgb(ACCENT_AMBER)),
                                             )
+                                            // Scheme A: Velocity-scaled amber Mach light-blade trail during fast scrub!
+                                            .when(self.seek_drag_vel.abs() > 0.02, |bar| {
+                                                let vel = self.seek_drag_vel;
+                                                let trail_w = (vel.abs() * 64.0).clamp(8.0, 64.0);
+                                                let trail_alpha =
+                                                    (vel.abs() * 0.92).clamp(0.15, 0.92);
+                                                let left_px = if vel > 0.0 {
+                                                    (display_pct * seek_track_w - trail_w).max(0.0)
+                                                } else {
+                                                    (display_pct * seek_track_w)
+                                                        .min((seek_track_w - trail_w).max(0.0))
+                                                };
+                                                let angle = if vel > 0.0 { 90.0 } else { 270.0 };
+                                                bar.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .left(px(left_px))
+                                                        .w(px(trail_w))
+                                                        .rounded(px(3.0))
+                                                        .opacity(trail_alpha)
+                                                        .bg(linear_gradient(
+                                                            angle,
+                                                            linear_color_stop(
+                                                                rgba(0xFFD0_7A00),
+                                                                0.0,
+                                                            ),
+                                                            linear_color_stop(
+                                                                rgba(0xFFE6_ADFF),
+                                                                1.0,
+                                                            ),
+                                                        )),
+                                                )
+                                            })
                                             .children(chapters_for_ticks.into_iter().map(|r| {
                                                 div()
                                                     .absolute()
@@ -3918,6 +4058,7 @@ impl PlayerView {
         let chrome_opacity = (1.0 - focus_t * 1.15).clamp(0.0, 1.0);
         let track_thick = self.is_dragging_seek || self.seek_hover_ratio.is_some();
 
+        // Scheme C: Solid Amber Inversion for active Music controls (`Shuffle`, `Repeat`)
         let ib = |id: &'static str, path: &'static str, sz: f32, active: bool| {
             div()
                 .id(id)
@@ -3925,8 +4066,16 @@ impl PlayerView {
                 .w(px(32.0))
                 .h(px(32.0))
                 .rounded(px(8.0))
-                .when(active, |st| st.bg(rgba(0xFFB5_471F)))
-                .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                .when(active, |st| {
+                    st.bg(rgb(ACCENT_AMBER)).shadow(subtle_shadow())
+                })
+                .hover(|st| {
+                    if active {
+                        st.bg(rgb(0xFFC46B))
+                    } else {
+                        st.bg(rgba(0xFFFF_FF18))
+                    }
+                })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3934,7 +4083,7 @@ impl PlayerView {
                     path,
                     sz,
                     if active {
-                        rgb(ACCENT_AMBER)
+                        rgb(ACCENT_INK)
                     } else {
                         rgba(0xFFFF_FFE0)
                     },
@@ -4493,7 +4642,7 @@ impl PlayerView {
                                                                                     ),
                                                                                     15.5,
                                                                                     if s.is_muted {
-                                                                                        rgb(ACCENT_AMBER)
+                                                                                        rgb(0xF87171)
                                                                                     } else {
                                                                                         rgba(0xFFFF_FFD9)
                                                                                     },
@@ -4559,7 +4708,7 @@ impl PlayerView {
                                                                                                     px(2.0),
                                                                                                 )
                                                                                                 .bg(rgb(
-                                                                                                    0xFFFFFF,
+                                                                                                    ACCENT_AMBER,
                                                                                                 )),
                                                                                         ),
                                                                                 ),
@@ -5588,7 +5737,7 @@ impl PlayerView {
                                                 }),
                                             )
                                             .child(icon(
-                                                icons::SPARKLES,
+                                                icons::UPDATE_ARROW,
                                                 13.0,
                                                 if tab == SettingsTab::About {
                                                     rgb(ACCENT_AMBER)
@@ -6112,8 +6261,8 @@ impl PlayerView {
         let (status_text, status_color) = if store_pfn.is_some() {
             (
                 lang.tr(
-                    "✓ 更新由 Microsoft Store 自动管理",
-                    "✓ Updates managed automatically by Microsoft Store",
+                    "更新由 Microsoft Store 自动管理",
+                    "Updates managed automatically by Microsoft Store",
                 )
                 .to_string(),
                 rgb(0x34D399),
@@ -6122,29 +6271,27 @@ impl PlayerView {
             match &upd {
                 UpdateUiState::Idle => (
                     format!(
-                        "{} v{APP_VERSION}",
-                        lang.tr("当前已安装正式版", "Installed release")
+                        "{} · v{APP_VERSION}",
+                        lang.tr("检查更新", "Check for Updates")
                     ),
-                    rgb(TEXT_MUTED),
+                    rgb(TEXT_PRIMARY),
                 ),
                 UpdateUiState::Checking => (
-                    lang.tr("正在连接 GitHub 检查更新…", "Checking GitHub Releases…")
+                    lang.tr("正在校验最新版本…", "Checking latest build…")
                         .to_string(),
                     rgb(ACCENT_AMBER),
                 ),
                 UpdateUiState::UpToDate(v) => (
-                    format!(
-                        "✓ {} (v{v})",
-                        lang.tr("当前已是最新版本", "Saker is up to date")
-                    ),
+                    format!("{} · v{v}", lang.tr("已是最新版本", "Up to date")),
                     rgb(0x34D399),
                 ),
                 UpdateUiState::Available { version, .. } => (
                     format!(
-                        "★ {} v{version}",
-                        lang.tr("发现新版本：", "New version available:")
+                        "{} v{version} · {}",
+                        lang.tr("发现新版本", "Update available"),
+                        lang.tr("点击下载", "Download")
                     ),
-                    rgb(ACCENT_AMBER),
+                    rgb(ACCENT_INK),
                 ),
                 UpdateUiState::Offline(err) => (
                     format!(
@@ -6248,123 +6395,111 @@ impl PlayerView {
                             ),
                     ),
             )
-            // Check for Updates Action Bar
-            .child(
-                div()
-                    .px(px(13.0))
-                    .py(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(SURFACE_SLATE))
-                    .border_1()
-                    .border_color(rgb(BORDER_HAIRLINE))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(status_color)
-                            .child(SharedString::from(status_text)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_shrink_0()
-                            .when_some(
-                                match &upd {
-                                    UpdateUiState::Available { url, .. } => Some(url.clone()),
-                                    _ => None,
-                                },
-                                |row, dl_url| {
-                                    row.child(
-                                        div()
-                                            .id("download-update-btn")
-                                            .cursor_pointer()
-                                            .px(px(12.0))
-                                            .h(px(30.0))
-                                            .rounded(px(7.0))
-                                            .bg(rgb(ACCENT_AMBER))
-                                            .hover(|s| s.opacity(0.9))
-                                            .flex()
-                                            .items_center()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(ACCENT_INK))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                open_external_url(&dl_url);
-                                                cx.stop_propagation();
-                                            })
-                                            .child(lang.tr("前往下载", "Download Update")),
-                                    )
-                                },
-                            )
-                            .child({
-                                if let Some(pfn) = store_pfn {
-                                    let store_uri = format!("ms-windows-store://pdp/?PFN={pfn}");
-                                    div()
-                                        .id("open-ms-store-btn")
-                                        .cursor_pointer()
-                                        .px(px(13.0))
-                                        .h(px(30.0))
-                                        .rounded(px(7.0))
-                                        .bg(rgba(0xFFFF_FF14))
-                                        .hover(|s| s.opacity(0.92))
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            open_external_url(&store_uri);
-                                            cx.stop_propagation();
-                                        })
-                                        .child(lang.tr("打开 Microsoft Store", "Open Microsoft Store"))
+            // Update 1: Mach Edge-Scan Full-Width Hardware Update Button (zero AI sparkles, no ✓!)
+            .child({
+                if let Some(pfn) = store_pfn {
+                    let store_uri = format!("ms-windows-store://pdp/?PFN={pfn}");
+                    div()
+                        .id("open-ms-store-btn")
+                        .cursor_pointer()
+                        .h(px(38.0))
+                        .px(px(14.0))
+                        .rounded(px(8.0))
+                        .bg(rgba(0x34D3_9914))
+                        .border_1()
+                        .border_color(rgba(0x34D3_997A))
+                        .hover(|s| s.opacity(0.92))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(status_color)
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            open_external_url(&store_uri);
+                            cx.stop_propagation();
+                        })
+                        .child(icon(icons::UPDATE_ARROW, 14.0, status_color))
+                        .child(SharedString::from(status_text))
+                } else {
+                    let is_checking = upd == UpdateUiState::Checking;
+                    let is_uptodate = matches!(upd, UpdateUiState::UpToDate(_));
+                    let avail_url = match &upd {
+                        UpdateUiState::Available { url, .. } => Some(url.clone()),
+                        _ => None,
+                    };
+                    let has_avail = avail_url.is_some();
+                    // Oscillating 2px amber laser-scan position (0.0 ..= 0.65) while Checking
+                    let laser_left = self.update_scan_started_at.map_or(0.0_f32, |t| {
+                        let phase = (t.elapsed().as_secs_f32() / 0.68) % 2.0;
+                        let tri = if phase <= 1.0 { phase } else { 2.0 - phase };
+                        tri * 0.65
+                    });
+
+                    div()
+                        .id("check-updates-btn")
+                        .relative()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .h(px(38.0))
+                        .px(px(14.0))
+                        .rounded(px(8.0))
+                        .bg(if has_avail {
+                            rgba(0xFFB5_47FF)
+                        } else if is_uptodate {
+                            rgba(0x34D3_9914)
+                        } else {
+                            rgba(0x1519_24FF)
+                        })
+                        .border_1()
+                        .border_color(if has_avail {
+                            rgba(0xFFE4_ACFF)
+                        } else if is_uptodate {
+                            rgba(0x34D3_997A)
+                        } else if is_checking {
+                            rgba(0xFFB5_4773)
+                        } else {
+                            rgba(0xFFFF_FF21)
+                        })
+                        .hover(|s| s.opacity(0.94))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(status_color)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(ref dl) = avail_url {
+                                    open_external_url(dl);
                                 } else {
-                                    let is_checking = upd == UpdateUiState::Checking;
-                                    let has_avail = matches!(upd, UpdateUiState::Available { .. });
-                                    div()
-                                        .id("check-updates-btn")
-                                        .cursor_pointer()
-                                        .px(px(13.0))
-                                        .h(px(30.0))
-                                        .rounded(px(7.0))
-                                        .bg(if has_avail || is_checking {
-                                            rgba(0xFFFF_FF14)
-                                        } else {
-                                            rgba(0xFFB5_47E6)
-                                        })
-                                        .hover(|s| s.opacity(0.92))
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if has_avail || is_checking {
-                                            rgb(TEXT_SECONDARY)
-                                        } else {
-                                            rgb(ACCENT_INK)
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.trigger_update_check(cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child(if is_checking {
-                                            lang.tr("检查中…", "Checking…")
-                                        } else {
-                                            lang.tr("检查更新 (Check for Updates)", "Check for Updates")
-                                        })
+                                    this.trigger_update_check(cx);
                                 }
+                                cx.stop_propagation();
                             }),
-                    ),
-            )
+                        )
+                        .child(icon(icons::UPDATE_ARROW, 14.0, status_color))
+                        .child(SharedString::from(status_text))
+                        .when(is_checking, |btn| {
+                            btn.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left(gpui::relative(laser_left))
+                                    .w(gpui::relative(0.35))
+                                    .h(px(2.0))
+                                    .bg(linear_gradient(
+                                        90.0,
+                                        linear_color_stop(rgba(0xFFB5_4700), 0.0),
+                                        linear_color_stop(rgba(0xFFF4_D6FF), 0.5),
+                                    )),
+                            )
+                        })
+                }
+            })
             // Version & Architecture Metadata Table
             .child(
                 div()
@@ -6544,27 +6679,54 @@ impl PlayerView {
                             ),
                     ),
             )
+            // Toggle 2: Camera Hardware Detent Switch (48×22 darkroom trough + 3×10 amber LED + physical detent knob)
             .child(
                 div()
-                    .w(px(36.0))
-                    .h(px(20.0))
-                    .px(px(3.0))
+                    .relative()
+                    .w(px(48.0))
+                    .h(px(22.0))
                     .flex_shrink_0()
-                    .rounded(px(999.0))
-                    .bg(if is_on {
-                        rgb(ACCENT_AMBER)
+                    .rounded(px(5.0))
+                    .bg(rgb(0x0D1017))
+                    .border_1()
+                    .border_color(if is_on {
+                        rgba(0xFFB5_478C)
                     } else {
-                        rgba(0xFFFF_FF22)
+                        rgba(0xFFFF_FF24)
                     })
                     .flex()
                     .items_center()
-                    .when(is_on, gpui::Styled::justify_end)
                     .child(
                         div()
-                            .w(px(14.0))
-                            .h(px(14.0))
-                            .rounded(px(7.0))
-                            .bg(rgb(0xFFFFFF)),
+                            .ml(px(6.0))
+                            .w(px(3.0))
+                            .h(px(10.0))
+                            .rounded(px(1.5))
+                            .bg(if is_on {
+                                rgb(ACCENT_AMBER)
+                            } else {
+                                rgba(0xFFFF_FF2E)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(2.0))
+                            .left(px(if is_on { 22.0 } else { 2.0 }))
+                            .w(px(22.0))
+                            .h(px(16.0))
+                            .rounded(px(3.0))
+                            .bg(if is_on {
+                                rgb(ACCENT_AMBER)
+                            } else {
+                                rgb(0x2A3142)
+                            })
+                            .border_1()
+                            .border_color(if is_on {
+                                rgb(0xFFE4AC)
+                            } else {
+                                rgba(0xFFFF_FF29)
+                            }),
                     ),
             )
     }
@@ -7350,6 +7512,31 @@ impl Render for PlayerView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.handle_drop(paths, cx);
             }))
+            // Scheme C: Sub-50ms Cold-Boot Top-Edge 120ms Amber Horizon Flash (0 Hz once elapsed!)
+            .when_some(self.boot_flash_at, |root, t| {
+                let p = (t.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                let alpha = if p < 0.45 {
+                    1.0
+                } else {
+                    1.0 - (p - 0.45) / 0.55
+                };
+                let width_frac = (0.12 + 0.88 * (1.0 - (1.0 - p).powi(3))).clamp(0.12, 1.0);
+                let left_frac = (1.0 - width_frac) * 0.5;
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(gpui::relative(left_frac))
+                        .w(gpui::relative(width_frac))
+                        .h(px(2.0))
+                        .opacity(alpha)
+                        .bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(rgba(0xFFB5_4700), 0.0),
+                            linear_color_stop(rgba(0xFFF4_D6FF), 0.5),
+                        )),
+                )
+            })
             // Window-wide capture listeners so `.occlude()` foreground overlays (`video-osc-capsule`,
             // `stats-overlay`, PiP controls) never block active seekbar, volume, or stats dragging!
             .child(

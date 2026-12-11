@@ -40,6 +40,7 @@ pub const CAPTURE: &str = "icons/capture.svg";
 pub const HW_CHIP: &str = "icons/hw_chip.svg";
 pub const HQ_OPTICAL: &str = "icons/hq_optical.svg";
 pub const HQ_OPTICAL_ON: &str = "icons/hq_optical_on.svg";
+pub const UPDATE_ARROW: &str = "icons/update_arrow.svg";
 
 // Navigation & chrome glyphs
 pub const FILM: &str = "icons/film.svg";
@@ -93,6 +94,7 @@ impl SakerAssets {
             HW_CHIP => Some(SVG_HW_CHIP),
             HQ_OPTICAL | SPARKLES => Some(SVG_HQ_OPTICAL),
             HQ_OPTICAL_ON => Some(SVG_HQ_OPTICAL_ON),
+            UPDATE_ARROW => Some(SVG_UPDATE_ARROW),
             FILM => Some(SVG_FILM),
             MUSIC => Some(SVG_MUSIC),
             HISTORY => Some(SVG_HISTORY),
@@ -262,6 +264,8 @@ const SVG_WIN_RESTORE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" view
 
 const SVG_WIN_CLOSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="butt"><path d="m3.6 3.6 8.8 8.8m0-8.8-8.8 8.8"/></svg>"##;
 
+const SVG_UPDATE_ARROW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3L18.5 9.5H14.2V16H9.8V9.5H5.5L12 3ZM5 18H19V20.5H5V18Z"/></svg>"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +298,7 @@ mod tests {
             HW_CHIP,
             HQ_OPTICAL,
             HQ_OPTICAL_ON,
+            UPDATE_ARROW,
             FILM,
             MUSIC,
             HISTORY,
