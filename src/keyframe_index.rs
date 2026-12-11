@@ -11,10 +11,17 @@ use std::path::Path;
 const MAX_BOX_READ_BYTES: usize = 16 * 1024 * 1024;
 const MAX_KEYFRAMES: usize = 131_072;
 
-/// Sorted in-memory table of IDR keyframe presentation timestamps (in milliseconds).
+/// Single IDR keyframe entry storing both presentation timestamp and physical container byte offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyframeEntry {
+    pts_ms: u32,
+    file_offset: u64,
+}
+
+/// Sorted in-memory table of IDR keyframe presentation timestamps (ms) and byte offsets.
 #[derive(Clone, Debug, Default)]
 pub struct KeyframeIndex {
-    pts_ms: Vec<u32>,
+    entries: Vec<KeyframeEntry>,
 }
 
 impl KeyframeIndex {
@@ -42,39 +49,52 @@ impl KeyframeIndex {
         parsed.unwrap_or_default()
     }
 
-    #[must_use]
-    pub fn from_pts_ms(mut pts_ms: Vec<u32>) -> Self {
-        pts_ms.sort_unstable();
-        pts_ms.dedup();
-        if pts_ms.len() > MAX_KEYFRAMES {
-            pts_ms.truncate(MAX_KEYFRAMES);
+    fn from_entries(mut entries: Vec<KeyframeEntry>) -> Self {
+        entries.sort_unstable_by_key(|e| e.pts_ms);
+        entries.dedup_by_key(|e| e.pts_ms);
+        if entries.len() > MAX_KEYFRAMES {
+            entries.truncate(MAX_KEYFRAMES);
         }
-        Self { pts_ms }
+        Self { entries }
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pts_ms.is_empty()
+        self.entries.is_empty()
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.pts_ms.len()
+        self.entries.len()
+    }
+
+    fn preceding_entry(&self, target_secs: f64) -> Option<KeyframeEntry> {
+        if self.entries.is_empty() || !target_secs.is_finite() {
+            return None;
+        }
+        let target_ms = (target_secs.max(0.0) * 1000.0).round() as u32;
+        match self.entries.binary_search_by_key(&target_ms, |e| e.pts_ms) {
+            Ok(idx) => self.entries.get(idx).copied(),
+            Err(0) => self.entries.first().copied(),
+            Err(ins) => self.entries.get(ins - 1).copied(),
+        }
     }
 
     /// `O(log N)` binary search returning the nearest IDR keyframe PTS `<= target_secs`.
     #[must_use]
     pub fn preceding_keyframe_secs(&self, target_secs: f64) -> Option<f64> {
-        if self.pts_ms.is_empty() || !target_secs.is_finite() {
-            return None;
-        }
-        let target_ms = (target_secs.max(0.0) * 1000.0).round() as u32;
-        match self.pts_ms.binary_search(&target_ms) {
-            Ok(idx) => self.pts_ms.get(idx).map(|&ms| f64::from(ms) / 1000.0),
-            Err(0) => self.pts_ms.first().map(|&ms| f64::from(ms) / 1000.0),
-            Err(ins) => self.pts_ms.get(ins - 1).map(|&ms| f64::from(ms) / 1000.0),
-        }
+        self.preceding_entry(target_secs)
+            .map(|e| f64::from(e.pts_ms) / 1000.0)
+    }
+
+    /// `O(log N)` binary search returning the physical file byte offset of the GOP cluster
+    /// containing `target_secs`, enabling zero-latency speculative `PrefetchVirtualMemory` on hover.
+    #[must_use]
+    pub fn preceding_keyframe_offset(&self, target_secs: f64) -> Option<u64> {
+        self.preceding_entry(target_secs)
+            .filter(|e| e.file_offset > 0)
+            .map(|e| e.file_offset)
     }
 
     /// Decides whether an active drag-scrub seek can afford exact frame decoding (`< 18 ms`)
@@ -144,20 +164,20 @@ fn parse_mp4_from_reader<R: Read + Seek>(reader: &mut R) -> Option<KeyframeIndex
 }
 
 pub(crate) fn parse_mp4_moov_slice(moov: &[u8]) -> Option<KeyframeIndex> {
-    let mut best: Option<Vec<u32>> = None;
+    let mut best: Option<Vec<KeyframeEntry>> = None;
     for (fourcc, body) in iter_bmff_boxes(moov) {
         if &fourcc == b"trak"
-            && let Some(pts) = parse_mp4_trak(body)
-            && !pts.is_empty()
+            && let Some(entries) = parse_mp4_trak(body)
+            && !entries.is_empty()
         {
-            best = Some(pts);
+            best = Some(entries);
             break;
         }
     }
-    best.map(KeyframeIndex::from_pts_ms)
+    best.map(KeyframeIndex::from_entries)
 }
 
-fn parse_mp4_trak(trak: &[u8]) -> Option<Vec<u32>> {
+fn parse_mp4_trak(trak: &[u8]) -> Option<Vec<KeyframeEntry>> {
     let mdia = find_bmff_box(trak, *b"mdia")?;
     let mdhd = find_bmff_box(mdia, *b"mdhd")?;
     let timescale = parse_mdhd_timescale(mdhd)?;
@@ -171,8 +191,11 @@ fn parse_mp4_trak(trak: &[u8]) -> Option<Vec<u32>> {
     let stbl = find_bmff_box(minf, *b"stbl")?;
     let stts = find_bmff_box(stbl, *b"stts")?;
     let stss = find_bmff_box(stbl, *b"stss")?;
+    let stsc = find_bmff_box(stbl, *b"stsc");
+    let stco = find_bmff_box(stbl, *b"stco");
+    let co64 = find_bmff_box(stbl, *b"co64");
 
-    parse_stss_with_stts(stss, stts, timescale)
+    parse_stss_with_stts(stss, stts, timescale, stsc, stco, co64)
 }
 
 fn parse_mdhd_timescale(mdhd: &[u8]) -> Option<u32> {
@@ -200,7 +223,136 @@ fn parse_mdhd_timescale(mdhd: &[u8]) -> Option<u32> {
     }
 }
 
-fn parse_stss_with_stts(stss: &[u8], stts: &[u8], timescale: u32) -> Option<Vec<u32>> {
+fn parse_chunk_offsets(stco: Option<&[u8]>, co64: Option<&[u8]>) -> Vec<u64> {
+    if let Some(b) = co64
+        && b.len() >= 8
+    {
+        let count = (u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize)
+            .min((b.len() - 8) / 8)
+            .min(524_288);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 8 + i * 8;
+            if let Some(s) = b.get(off..off + 8) {
+                out.push(u64::from_be_bytes([
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                ]));
+            }
+        }
+        return out;
+    }
+    if let Some(b) = stco
+        && b.len() >= 8
+    {
+        let count = (u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize)
+            .min((b.len() - 8) / 4)
+            .min(524_288);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 8 + i * 4;
+            if let Some(s) = b.get(off..off + 4) {
+                out.push(u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])));
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+/// Maps 1-based sample number to 1-based chunk index using `stsc` run-length table.
+struct StscCursor<'a> {
+    stsc: &'a [u8],
+    count: usize,
+    run_idx: usize,
+    cur_chunk: u64,
+    first_sample_in_chunk: u64,
+    samples_per_chunk: u64,
+    next_run_first_chunk: u64,
+}
+
+impl<'a> StscCursor<'a> {
+    fn new(stsc: &'a [u8]) -> Option<Self> {
+        if stsc.len() < 20 {
+            return None;
+        }
+        let count = (u32::from_be_bytes([stsc[4], stsc[5], stsc[6], stsc[7]]) as usize)
+            .min((stsc.len() - 8) / 12);
+        if count == 0 {
+            return None;
+        }
+        let first_chunk = u64::from(u32::from_be_bytes([stsc[8], stsc[9], stsc[10], stsc[11]]));
+        let spc = u64::from(u32::from_be_bytes([stsc[12], stsc[13], stsc[14], stsc[15]]));
+        if spc == 0 {
+            return None;
+        }
+        let next_fc = if count > 1 {
+            u64::from(u32::from_be_bytes([stsc[20], stsc[21], stsc[22], stsc[23]]))
+        } else {
+            u64::MAX
+        };
+        Some(Self {
+            stsc,
+            count,
+            run_idx: 0,
+            cur_chunk: first_chunk.max(1),
+            first_sample_in_chunk: 1,
+            samples_per_chunk: spc,
+            next_run_first_chunk: next_fc,
+        })
+    }
+
+    fn chunk_for_sample(&mut self, target_sample: u64) -> u64 {
+        loop {
+            let chunk_end = self
+                .first_sample_in_chunk
+                .saturating_add(self.samples_per_chunk);
+            if target_sample < chunk_end {
+                return self.cur_chunk;
+            }
+            let remaining_chunks_in_run = self.next_run_first_chunk.saturating_sub(self.cur_chunk);
+            let samples_needed = target_sample.saturating_sub(self.first_sample_in_chunk);
+            let chunks_to_skip = (samples_needed / self.samples_per_chunk).max(1);
+            if chunks_to_skip < remaining_chunks_in_run {
+                self.cur_chunk = self.cur_chunk.saturating_add(chunks_to_skip);
+                self.first_sample_in_chunk = self
+                    .first_sample_in_chunk
+                    .saturating_add(chunks_to_skip.saturating_mul(self.samples_per_chunk));
+                return self.cur_chunk;
+            }
+            self.cur_chunk = self.next_run_first_chunk;
+            self.first_sample_in_chunk = self
+                .first_sample_in_chunk
+                .saturating_add(remaining_chunks_in_run.saturating_mul(self.samples_per_chunk));
+            self.run_idx += 1;
+            if self.run_idx >= self.count {
+                return self.cur_chunk;
+            }
+            let roff = 8 + self.run_idx * 12;
+            let Some(rb) = self.stsc.get(roff..roff + 8) else {
+                return self.cur_chunk;
+            };
+            self.samples_per_chunk =
+                u64::from(u32::from_be_bytes([rb[4], rb[5], rb[6], rb[7]])).max(1);
+            self.next_run_first_chunk = if self.run_idx + 1 < self.count {
+                let noff = 8 + (self.run_idx + 1) * 12;
+                self.stsc.get(noff..noff + 4).map_or(u64::MAX, |nb| {
+                    u64::from(u32::from_be_bytes([nb[0], nb[1], nb[2], nb[3]]))
+                })
+            } else {
+                u64::MAX
+            };
+        }
+    }
+}
+
+fn parse_stss_with_stts(
+    stss: &[u8],
+    stts: &[u8],
+    timescale: u32,
+    stsc: Option<&[u8]>,
+    stco: Option<&[u8]>,
+    co64: Option<&[u8]>,
+) -> Option<Vec<KeyframeEntry>> {
     if stss.len() < 8 || stts.len() < 8 {
         return None;
     }
@@ -212,6 +364,9 @@ fn parse_stss_with_stts(stss: &[u8], stts: &[u8], timescale: u32) -> Option<Vec<
     if sync_count == 0 || stts_count == 0 {
         return None;
     }
+
+    let chunk_offsets = parse_chunk_offsets(stco, co64);
+    let mut stsc_cursor = stsc.and_then(StscCursor::new);
 
     let mut out = Vec::with_capacity(sync_count);
     let mut stts_idx = 0_usize;
@@ -247,8 +402,21 @@ fn parse_stss_with_stts(stss: &[u8], stts: &[u8], timescale: u32) -> Option<Vec<
             run_rem -= step;
         }
 
+        let file_offset = if let Some(cursor) = stsc_cursor.as_mut() {
+            let chunk_1based = cursor.chunk_for_sample(target_sample);
+            chunk_offsets
+                .get(chunk_1based.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
         let ms = (cur_ticks.saturating_mul(1000)) / u64::from(timescale);
-        out.push(ms.min(u64::from(u32::MAX)) as u32);
+        out.push(KeyframeEntry {
+            pts_ms: ms.min(u64::from(u32::MAX)) as u32,
+            file_offset,
+        });
     }
 
     Some(out)
@@ -319,6 +487,8 @@ const MKV_ID_TIMESTAMP_SCALE: u32 = 0x002A_D7B1;
 const MKV_ID_CUES: u32 = 0x1C53_BB6B;
 const MKV_ID_CUE_POINT: u32 = 0xBB;
 const MKV_ID_CUE_TIME: u32 = 0xB3;
+const MKV_ID_CUE_TRACK_POS: u32 = 0xB7;
+const MKV_ID_CUE_CLUSTER_POS: u32 = 0xF1;
 const MKV_ID_CLUSTER: u32 = 0x1F43_B675;
 
 fn parse_mkv_from_reader<R: Read + Seek>(reader: &mut R) -> Option<KeyframeIndex> {
@@ -379,7 +549,7 @@ fn parse_mkv_from_reader<R: Read + Seek>(reader: &mut R) -> Option<KeyframeIndex
                     cues_rel_offset = Some(off);
                 }
             } else if id == MKV_ID_CUES {
-                return parse_mkv_cues_body(body, ts_scale_ns);
+                return parse_mkv_cues_body(body, ts_scale_ns, seg_base);
             }
         }
         cur = body_start.saturating_add(sz);
@@ -401,7 +571,7 @@ fn parse_mkv_from_reader<R: Read + Seek>(reader: &mut R) -> Option<KeyframeIndex
                     .ok()?;
                 let mut cues_buf = vec![0_u8; cues_sz];
                 reader.read_exact(&mut cues_buf).ok()?;
-                return parse_mkv_cues_body(&cues_buf, ts_scale_ns);
+                return parse_mkv_cues_body(&cues_buf, ts_scale_ns, seg_base);
             }
         }
     }
@@ -470,10 +640,14 @@ fn parse_mkv_seek_entry(entry: &[u8]) -> Option<u64> {
     }
 }
 
-pub(crate) fn parse_mkv_cues_body(cues: &[u8], ts_scale_ns: u64) -> Option<KeyframeIndex> {
-    let mut pts_ms = Vec::with_capacity(1024);
+pub(crate) fn parse_mkv_cues_body(
+    cues: &[u8],
+    ts_scale_ns: u64,
+    seg_base: u64,
+) -> Option<KeyframeIndex> {
+    let mut entries = Vec::with_capacity(1024);
     let mut pos = 0_usize;
-    while pos < cues.len() && pts_ms.len() < MAX_KEYFRAMES {
+    while pos < cues.len() && entries.len() < MAX_KEYFRAMES {
         let Some((id, id_len)) = read_ebml_id(cues.get(pos..)?) else {
             break;
         };
@@ -489,22 +663,28 @@ pub(crate) fn parse_mkv_cues_body(cues: &[u8], ts_scale_ns: u64) -> Option<Keyfr
             break;
         };
         if id == MKV_ID_CUE_POINT
-            && let Some(raw_t) = parse_mkv_cue_point_time(body)
+            && let Some((raw_t, cluster_rel)) = parse_mkv_cue_point(body)
         {
             let ms = (raw_t.saturating_mul(ts_scale_ns)) / 1_000_000;
-            pts_ms.push(ms.min(u64::from(u32::MAX)) as u32);
+            let abs_offset = cluster_rel.map_or(0, |rel| seg_base.saturating_add(rel));
+            entries.push(KeyframeEntry {
+                pts_ms: ms.min(u64::from(u32::MAX)) as u32,
+                file_offset: abs_offset,
+            });
         }
         pos = bstart + sz;
     }
-    if pts_ms.is_empty() {
+    if entries.is_empty() {
         None
     } else {
-        Some(KeyframeIndex::from_pts_ms(pts_ms))
+        Some(KeyframeIndex::from_entries(entries))
     }
 }
 
-fn parse_mkv_cue_point_time(cp: &[u8]) -> Option<u64> {
+fn parse_mkv_cue_point(cp: &[u8]) -> Option<(u64, Option<u64>)> {
     let mut pos = 0_usize;
+    let mut cue_time: Option<u64> = None;
+    let mut cluster_pos: Option<u64> = None;
     while pos < cp.len() {
         let (id, id_len) = read_ebml_id(cp.get(pos..)?)?;
         let (sz_opt, sz_len) = read_ebml_size(cp.get(pos + id_len..)?)?;
@@ -512,6 +692,24 @@ fn parse_mkv_cue_point_time(cp: &[u8]) -> Option<u64> {
         let bstart = pos + id_len + sz_len;
         let body = cp.get(bstart..bstart.saturating_add(sz))?;
         if id == MKV_ID_CUE_TIME {
+            cue_time = read_ebml_uint(body);
+        } else if id == MKV_ID_CUE_TRACK_POS && cluster_pos.is_none() {
+            cluster_pos = parse_mkv_cue_track_pos(body);
+        }
+        pos = bstart + sz;
+    }
+    Some((cue_time?, cluster_pos))
+}
+
+fn parse_mkv_cue_track_pos(tp: &[u8]) -> Option<u64> {
+    let mut pos = 0_usize;
+    while pos < tp.len() {
+        let (id, id_len) = read_ebml_id(tp.get(pos..)?)?;
+        let (sz_opt, sz_len) = read_ebml_size(tp.get(pos + id_len..)?)?;
+        let sz = sz_opt? as usize;
+        let bstart = pos + id_len + sz_len;
+        let body = tp.get(bstart..bstart.saturating_add(sz))?;
+        if id == MKV_ID_CUE_CLUSTER_POS {
             return read_ebml_uint(body);
         }
         pos = bstart + sz;
@@ -648,14 +846,23 @@ mod tests {
 
     #[test]
     fn test_mkv_cues_ebml_parser() -> Result<(), &'static str> {
-        // Two CuePoints (0xBB) containing CueTime (0xB3): 0 ms and 4000 ms
+        // Two CuePoints (0xBB) containing CueTime (0xB3) + CueTrackPositions (0xB7 -> CueClusterPosition 0xF1)
         let cues = [
-            0xBB, 0x83, 0xB3, 0x81, 0x00, // CuePoint #1: CueTime = 0
-            0xBB, 0x84, 0xB3, 0x82, 0x0F, 0xA0, // CuePoint #2: CueTime = 4000
+            0xBB, 0x89, // CuePoint #1 (9 bytes)
+            0xB3, 0x81, 0x00, // CueTime = 0
+            0xB7, 0x84, 0xF1, 0x82, 0x01, 0x00, // CueClusterPosition = 256
+            0xBB, 0x8A, // CuePoint #2 (10 bytes)
+            0xB3, 0x82, 0x0F, 0xA0, // CueTime = 4000
+            0xB7, 0x84, 0xF1, 0x82, 0x20, 0x00, // CueClusterPosition = 8192
         ];
-        let idx = parse_mkv_cues_body(&cues, 1_000_000).ok_or("failed to parse MKV cues")?;
+        let seg_base = 1024_u64;
+        let idx =
+            parse_mkv_cues_body(&cues, 1_000_000, seg_base).ok_or("failed to parse MKV cues")?;
         if idx.len() != 2 || idx.preceding_keyframe_secs(6.5) != Some(4.0) {
             return Err("unexpected MKV cue lookup result");
+        }
+        if idx.preceding_keyframe_offset(6.5) != Some(seg_base + 8192) {
+            return Err("expected MKV absolute cluster byte offset 9216");
         }
         Ok(())
     }

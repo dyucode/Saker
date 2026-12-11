@@ -58,7 +58,8 @@ use windows_sys::Win32::{
         Threading::{
             GetCurrentProcess, GetCurrentThread, GetProcessTimes,
             PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            PROCESS_POWER_THROTTLING_STATE, SetThreadInformation, ThreadPowerThrottling,
+            PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+            SetThreadInformation, ThreadPowerThrottling,
         },
     },
     UI::{
@@ -860,7 +861,35 @@ pub fn hide_hwnd_and_quit(gpui_hwnd_raw: isize) {
     }
 }
 
+/// Enables Windows 11 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` when idle/paused so
+/// `libmpv`/`WASAPI` never force system-wide `1 ms` timer ticks when no active video is playing.
+pub fn set_process_timer_coalescing(coalesce: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        const IGNORE_TIMER_RESOLUTION: u32 = 0x0000_0004;
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: IGNORE_TIMER_RESOLUTION,
+            StateMask: if coalesce { IGNORE_TIMER_RESOLUTION } else { 0 },
+        };
+        // SAFETY: `GetCurrentProcess()` pseudo-handle + documented Win11 `ProcessPowerThrottling` struct.
+        unsafe {
+            let _ = SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = coalesce;
+    }
+}
+
 pub fn set_display_keep_awake(keep_awake: bool) {
+    set_process_timer_coalescing(!keep_awake);
     #[cfg(target_os = "windows")]
     // SAFETY: `SetThreadExecutionState` is a stateless per-thread Win32 power-management call.
     unsafe {

@@ -347,7 +347,7 @@ struct IsolatedThumbContext {
 
 impl IsolatedThumbContext {
     fn create() -> Option<Self> {
-        let lib = Arc::new(MpvLib::load().ok()?);
+        let lib = MpvLib::load_cached().ok()?;
         // SAFETY: `mpv_create` has no preconditions once `libmpv-2.dll` is loaded.
         let handle = unsafe { (lib.mpv_create)() };
         if handle.is_null() {

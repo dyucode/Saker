@@ -18,7 +18,11 @@ use gpui::{
     App, AppContext, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowOptions, px, size,
 };
+use mimalloc::MiMalloc;
 use ui::PlayerView;
+
+#[global_allocator]
+static GLOBAL_ALLOC: MiMalloc = MiMalloc;
 
 fn main() {
     let initial_file = std::env::args().nth(1);
@@ -32,9 +36,9 @@ fn main() {
         return;
     }
 
-    // Extreme-Performance Route A: Asynchronously DMA-prefetch `libmpv-2.dll` code pages into
-    // Windows standby RAM via `PrefetchVirtualMemory` on an `EcoQoS` E-Core while GPUI paints Frame 0!
-    mpv_ffi::spawn_async_dll_prefetch();
+    // P0 Parallel Cold-Start Pipeline: Immediately DMA-prefetch `libmpv-2.dll`, resolve its C ABI
+    // symbols in parallel, and warm the first 4 MiB of `initial_file` while GPUI creates its window!
+    mpv_ffi::spawn_parallel_cold_start(initial_file.as_deref());
 
     let (ipc_tx, ipc_rx) = async_channel::bounded::<String>(8);
     if !isolated_instance {

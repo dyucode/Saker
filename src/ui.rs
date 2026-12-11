@@ -3612,6 +3612,13 @@ impl PlayerView {
                                                 f32::from(ev.position.x),
                                             );
                                             this.seek_hover_ratio = Some(rel);
+                                            if this.snapshot.duration > 1.0
+                                                && let Some(eng) = this.engine()
+                                            {
+                                                eng.prefetch_gop_at_secs(
+                                                    f64::from(rel) * this.snapshot.duration,
+                                                );
+                                            }
                                             this.wake_chrome(cx);
                                             cx.notify();
                                         },
