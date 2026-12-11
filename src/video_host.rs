@@ -20,9 +20,10 @@
 //!   `ThreadQoS::HighPerformance` + `MmcssGuard` (`"Pro Audio"` / `"Playback"`) for P-Core real-time
 //!   threads, and `ThreadQoS::Eco` (`EcoQoS`) to pin background index, thumbnail, and disk workers to E-Cores.
 
+use async_channel::Sender;
 use parking_lot::Mutex;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "windows")]
 use windows::{
@@ -83,6 +84,54 @@ const SUBCLASS_ID: usize = 0x5341_4B52; // "SAKR"
 
 #[cfg(target_os = "windows")]
 const WS_EX_NOREDIRECTIONBITMAP_U32: u32 = 0x0020_0000;
+
+static DEVICE_CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
+static DEVICE_CHANGE_WAKER: OnceLock<Sender<WakeSignal>> = OnceLock::new();
+
+/// Registers the UI event-loop waker so Win32 `WM_DEVICECHANGE` (Bluetooth/USB audio hot-plug)
+/// wakes even a `0 Hz` parked UI loop in `< 1 ms`.
+pub fn register_device_change_waker(tx: Sender<WakeSignal>) {
+    let _ = DEVICE_CHANGE_WAKER.set(tx);
+}
+
+#[must_use]
+pub fn device_change_gen() -> u64 {
+    DEVICE_CHANGE_GEN.load(Ordering::Acquire)
+}
+
+/// Queries Windows Core Audio (`IMMDeviceEnumerator::GetDefaultAudioEndpoint`) for the active
+/// default multimedia audio render endpoint ID (returns `None` when no speaker/headphone/BT is active).
+#[must_use]
+pub fn query_default_audio_render_endpoint_id() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::{
+            Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender},
+            System::Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            },
+        };
+
+        // SAFETY: Queries standard Windows Core Audio COM singleton for default render endpoint ID
+        // and frees the returned `PWSTR` with `CoTaskMemFree`.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let dev = enumerator
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .ok()?;
+            let id_pwstr = dev.GetId().ok()?;
+            let id_str = id_pwstr.to_string().ok();
+            CoTaskMemFree(Some(id_pwstr.0.cast()));
+            id_str
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum WakeSignal {
@@ -1098,6 +1147,21 @@ unsafe extern "system" fn gpui_resize_subclass_proc(
             WM_DESTROY => {
                 // SAFETY: Hide child plane immediately when main window is destroyed.
                 unsafe { ShowWindow(state.video_hwnd, SW_HIDE) };
+            }
+            0x0219 => {
+                // `WM_DEVICECHANGE`: Bluetooth A2DP / USB DAC / HDMI audio endpoint arrival/removal!
+                const DBT_DEVNODES_CHANGED: usize = 0x0007;
+                const DBT_DEVICEARRIVAL: usize = 0x8000;
+                const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+                if wparam == DBT_DEVNODES_CHANGED
+                    || wparam == DBT_DEVICEARRIVAL
+                    || wparam == DBT_DEVICEREMOVECOMPLETE
+                {
+                    DEVICE_CHANGE_GEN.fetch_add(1, Ordering::Release);
+                    if let Some(tx) = DEVICE_CHANGE_WAKER.get() {
+                        let _ = tx.try_send(WakeSignal::StateChanged);
+                    }
+                }
             }
             _ => {}
         }

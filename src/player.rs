@@ -1,8 +1,8 @@
 use crate::keyframe_index::KeyframeIndex;
 use crate::mpv_ffi::{
     MPV_END_FILE_REASON_EOF, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_PROPERTY_CHANGE,
-    MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING,
-    MpvEventEndFile, MpvEventProperty, MpvLib,
+    MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_NONE,
+    MPV_FORMAT_STRING, MpvEventEndFile, MpvEventProperty, MpvLib,
 };
 use crate::storage::{AUDIO_EXTS, SakerConfig, UiLang, is_audio_path, normalize_media_metadata};
 use crate::video_host::{
@@ -43,6 +43,8 @@ const OBS_AUDIO_CODEC: u64 = 16;
 const OBS_AUDIO_RATE: u64 = 17;
 const OBS_AUDIO_FMT: u64 = 18;
 const OBS_EOF_REACHED: u64 = 19;
+const OBS_CURRENT_AO: u64 = 20;
+const OBS_AUDIO_DEVICE_LIST: u64 = 21;
 
 #[derive(Clone, Debug)]
 pub struct MediaTrack {
@@ -78,6 +80,8 @@ pub struct HotPlaybackState {
     pub hq_mode: AtomicBool,
     pub audio_exclusive: AtomicBool,
     pub display_resample: AtomicBool,
+    pub current_ao_is_null: AtomicBool,
+    pub audio_hotplug_gen: AtomicU64,
     pub cold_gen: AtomicU64,
     pub eof_count: AtomicU64,
 }
@@ -101,6 +105,8 @@ impl HotPlaybackState {
             hq_mode: AtomicBool::new(cfg.hq_mode),
             audio_exclusive: AtomicBool::new(cfg.audio_exclusive),
             display_resample: AtomicBool::new(cfg.display_resample),
+            current_ao_is_null: AtomicBool::new(false),
+            audio_hotplug_gen: AtomicU64::new(0),
             cold_gen: AtomicU64::new(1),
             eof_count: AtomicU64::new(0),
         }
@@ -627,6 +633,13 @@ impl MpvEngine {
                 MPV_FORMAT_STRING,
             );
             lib.observe(handle, OBS_EOF_REACHED, c"eof-reached", MPV_FORMAT_FLAG);
+            lib.observe(handle, OBS_CURRENT_AO, c"current-ao", MPV_FORMAT_STRING);
+            lib.observe(
+                handle,
+                OBS_AUDIO_DEVICE_LIST,
+                c"audio-device-list",
+                MPV_FORMAT_NONE,
+            );
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -745,7 +758,15 @@ impl MpvEngine {
                             }
                             // SAFETY: `MPV_EVENT_PROPERTY_CHANGE` delivers a valid `MpvEventProperty` pointer.
                             let prop = unsafe { &*ev.data.cast::<MpvEventProperty>() };
+                            if ev.reply_userdata == OBS_AUDIO_DEVICE_LIST {
+                                ev_hot.audio_hotplug_gen.fetch_add(1, Ordering::Release);
+                                let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
+                                continue;
+                            }
                             if prop.data.is_null() {
+                                if ev.reply_userdata == OBS_CURRENT_AO {
+                                    ev_hot.current_ao_is_null.store(true, Ordering::Release);
+                                }
                                 continue;
                             }
                             // O(1) integer jump-table dispatch — ZERO CStr strlen/UTF-8 work per frame!
@@ -867,6 +888,12 @@ impl MpvEngine {
                                         ev_cold.lock().audio_format = SharedString::from(v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                     }
+                                }
+                                (OBS_CURRENT_AO, MPV_FORMAT_STRING) => {
+                                    // SAFETY: Same as above.
+                                    let is_null = unsafe { read_cstr_prop(prop.data) }
+                                        .is_none_or(|v| v.is_empty() || v == "null");
+                                    ev_hot.current_ao_is_null.store(is_null, Ordering::Release);
                                 }
                                 _ => {}
                             }
@@ -1396,6 +1423,23 @@ impl MpvEngine {
                 .set_prop_cstr(self.handle.0, c"deband", if next { c"yes" } else { c"no" });
         }
         next
+    }
+
+    #[must_use]
+    pub fn is_audio_on_null_sink(&self) -> bool {
+        self.hot.current_ao_is_null.load(Ordering::Acquire)
+    }
+
+    /// Re-probes Windows WASAPI default render endpoint and reloads `libmpv` audio output.
+    /// Fixes mid-playback Bluetooth / USB audio hot-plug recovery when playback began on `ao=null`
+    /// (zero audio devices connected) or switched default output endpoints.
+    pub fn reload_audio_output(&self) {
+        // SAFETY: Valid `mpv_handle`; async commands never block the Win32/GPUI UI thread.
+        unsafe {
+            self.lib
+                .set_prop_cstr(self.handle.0, c"audio-device", c"auto");
+            self.lib.command_cstr(self.handle.0, &[c"ao-reload"]);
+        }
     }
 
     pub fn toggle_audio_exclusive(&self) -> bool {

@@ -296,6 +296,11 @@ pub struct PlayerView {
     seek_settle_target: Option<(f64, Instant)>,
     is_dragging_volume: bool,
 
+    // Bluetooth / USB / HDMI audio hot-plug auto-recovery (0-polling, event-driven)
+    last_audio_hotplug_gen: u64,
+    last_default_audio_endpoint: Option<String>,
+    pending_audio_reprobe: Option<(Instant, u8)>,
+
     // Draggable Stats for Nerds state + lock-free cache-padded telemetry rings + right-click anchor
     stats_pos: (f32, f32),
     is_dragging_stats: bool,
@@ -320,6 +325,7 @@ impl PlayerView {
         let config = load_config();
         let history = load_history();
         let (wake_tx, wake_rx) = async_channel::bounded::<WakeSignal>(16);
+        crate::video_host::register_device_change_waker(wake_tx.clone());
         let gpui_hwnd = extract_win32_hwnd(window).ok();
         if let Some(hwnd) = gpui_hwnd {
             // Route title-bar / drag-strip presses straight to native Win32 window moving.
@@ -432,6 +438,10 @@ impl PlayerView {
             last_scrub_secs: -1.0,
             seek_settle_target: None,
             is_dragging_volume: false,
+            last_audio_hotplug_gen: crate::video_host::device_change_gen(),
+            last_default_audio_endpoint: crate::video_host::query_default_audio_render_endpoint_id(
+            ),
+            pending_audio_reprobe: None,
             stats_pos: (14.0, 44.0),
             is_dragging_stats: false,
             stats_drag_anchor: (0.0, 0.0),
@@ -479,6 +489,9 @@ impl PlayerView {
                 let sleep_ms: Option<u64> = try_read_view(loop_win, &this, cx, |view, _| {
                     if view.has_active_motion() {
                         return Some(16);
+                    }
+                    if view.pending_audio_reprobe.is_some() {
+                        return Some(150);
                     }
                     let has_osd = view.osd.is_some() || view.top_badges_until.is_some();
                     if !view.snapshot.has_media {
@@ -543,6 +556,38 @@ impl PlayerView {
                             if hot_audio {
                                 view.handle_music_track_ended(cx);
                                 return;
+                            }
+                        }
+
+                        if hot_has_media {
+                            // Event-driven Bluetooth / USB audio hot-plug detection (0 polling!)
+                            let hp_gen = crate::video_host::device_change_gen()
+                                .wrapping_add(eng.hot.audio_hotplug_gen.load(Ordering::Acquire));
+                            if hp_gen != view.last_audio_hotplug_gen {
+                                view.last_audio_hotplug_gen = hp_gen;
+                                // Debounce 350ms for Bluetooth A2DP sink activation
+                                view.pending_audio_reprobe =
+                                    Some((Instant::now() + Duration::from_millis(350), 0));
+                            }
+                            if let Some((due_at, attempt)) = view.pending_audio_reprobe
+                                && Instant::now() >= due_at
+                            {
+                                let cur_ep =
+                                    crate::video_host::query_default_audio_render_endpoint_id();
+                                let on_null = eng.is_audio_on_null_sink();
+                                let ep_changed = cur_ep != view.last_default_audio_endpoint;
+                                if (on_null && cur_ep.is_some()) || ep_changed {
+                                    eng.reload_audio_output();
+                                    view.last_default_audio_endpoint.clone_from(&cur_ep);
+                                    changed = true;
+                                }
+                                if attempt == 0 && (on_null || cur_ep.is_none()) {
+                                    // Second check +800ms later for slower BT A2DP handshakes
+                                    view.pending_audio_reprobe =
+                                        Some((Instant::now() + Duration::from_millis(800), 1));
+                                } else {
+                                    view.pending_audio_reprobe = None;
+                                }
                             }
                         }
 
