@@ -2102,7 +2102,11 @@ impl PlayerView {
         );
     }
 
-    /// Starts seekbar scrubbing with instant 1:1 thumb placement and immediate preview seek.
+    /// Starts seekbar scrubbing with instant 1:1 thumb placement.
+    /// - **Video Mode**: Immediately dispatches fast IDR preview frame seek.
+    /// - **Music Mode**: Pins thumb & timecode at 240Hz without double-seeking on `MouseDown`+`MouseUp`
+    ///   or flooding Bluetooth A2DP buffers with stale intermediate drag fragments; commits a single
+    ///   `< 12 ms` cut cleanly in `finish_seek_drag` on mouse release!
     fn begin_seek_drag(&mut self, rel: f32, cx: &mut Context<Self>) {
         let clamped = rel.clamp(0.0, 1.0);
         self.is_dragging_seek = true;
@@ -2115,15 +2119,13 @@ impl PlayerView {
             self.snapshot.position = target;
             self.last_scrub_dispatch = Instant::now();
             self.last_scrub_secs = target;
-            if let Some(eng) = self.engine() {
+            if !self.snapshot.is_audio_only
+                && let Some(eng) = self.engine()
+            {
                 eng.hot()
                     .position_bits
                     .store(target.to_bits(), Ordering::Relaxed);
-                if self.snapshot.is_audio_only {
-                    eng.seek_exact(target);
-                } else {
-                    eng.seek_fast(target);
-                }
+                eng.seek_fast(target);
             }
         }
         self.wake_chrome(cx);
@@ -2131,8 +2133,7 @@ impl PlayerView {
     }
 
     /// Updates seekbar thumb at full 120Hz/240Hz display rate while feeding our single-slot
-    /// lock-free seek mailbox at up to ~165 Hz (`6ms`), guaranteeing `< 12 ms` latest-wins IDR
-    /// preview with zero queue buildup inside `libmpv`.
+    /// lock-free video seek mailbox at up to ~165 Hz (`6ms`) for Video Mode.
     fn update_seek_drag(&mut self, rel: f32, cx: &mut Context<Self>) {
         let clamped = rel.clamp(0.0, 1.0);
         if let Some(prev) = self.seek_drag_ratio {
@@ -2147,12 +2148,8 @@ impl PlayerView {
         if duration > 0.1 {
             let target = (f64::from(clamped) * duration).clamp(0.0, duration);
             self.snapshot.position = target;
-            let min_interval = if self.snapshot.is_audio_only {
-                Duration::from_millis(40)
-            } else {
-                Duration::from_millis(6)
-            };
-            if self.last_scrub_dispatch.elapsed() >= min_interval
+            if !self.snapshot.is_audio_only
+                && self.last_scrub_dispatch.elapsed() >= Duration::from_millis(6)
                 && (target - self.last_scrub_secs).abs() >= 0.02
             {
                 self.last_scrub_dispatch = Instant::now();

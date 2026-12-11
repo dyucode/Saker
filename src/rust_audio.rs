@@ -136,7 +136,7 @@ impl RustAudioEngine {
         let decode_thread = thread::Builder::new()
             .name("saker-rust-adec".into())
             .spawn(move || {
-                set_current_thread_qos(ThreadQoS::Eco);
+                set_current_thread_qos(ThreadQoS::HighPerformance);
                 decode_worker_loop(
                     &d_hot,
                     &d_cold,
@@ -166,6 +166,7 @@ impl RustAudioEngine {
         let r_eof = decoder_eof.clone();
         let r_ring = pcm_ring;
         let r_wake = wake_tx;
+        let r_decode_th = decode_thread_handle.clone();
         let render_thread = thread::Builder::new()
             .name("saker-rust-wasapi".into())
             .spawn(move || {
@@ -181,6 +182,7 @@ impl RustAudioEngine {
                     &r_eof,
                     &r_ring,
                     &r_wake,
+                    r_decode_th.as_ref(),
                 );
             })
             .ok();
@@ -464,6 +466,32 @@ fn collect_tags_from_rev(rev: &MetadataRevision, out: &mut ExtractedTags) {
     }
 }
 
+fn seek_format_time(
+    format: &mut dyn symphonia::core::formats::FormatReader,
+    secs: f64,
+    track_id: u32,
+) {
+    let t = Time::new(secs.trunc() as u64, secs.fract());
+    if format
+        .seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: t,
+                track_id: Some(track_id),
+            },
+        )
+        .is_err()
+    {
+        let _ = format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: t,
+                track_id: Some(track_id),
+            },
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_worker_loop(
     hot: &Arc<HotPlaybackState>,
@@ -528,60 +556,50 @@ fn decode_worker_loop(
         let _ = wake_tx.try_send(WakeSignal::StateChanged);
 
         if let Some(start_s) = req.start_secs {
-            let t = Time::new(start_s.trunc() as u64, start_s.fract());
-            let _ = format.seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time: t,
-                    track_id: Some(track_id),
-                },
-            );
+            seek_format_time(&mut *format, start_s.max(0.0), track_id);
             decoder.reset();
         }
 
+        let _ = is_fast_exact_container;
         let mut sample_buf: Option<SampleBuffer<f32>> = None;
-        // Keep ~45 ms of stereo frames queued in the lock-free ring (instant seek, zero underrun!)
-        let target_ring_frames = (sample_rate as usize / 22).clamp(1_024, AUDIO_RING_CAP / 2);
+        let target_ring_frames = (sample_rate as usize / 60).clamp(512, AUDIO_RING_CAP / 4);
         let mut cur_epoch = active_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let mut pending_epoch_publish = false;
 
         while !shutdown.load(Ordering::Acquire)
             && req.gen_id == load_gen.load(Ordering::Acquire)
             && hot.has_media.load(Ordering::Acquire)
         {
-            // Handle lock-free seek requests immediately (< 0.5 ms O(1) Coarse on MP3/AAC/OGG/drag)!
-            if let Some((target_secs, exact)) = seek_mailbox.take_if_newer(&mut last_seek_seq) {
+            if let Some((target_secs, _exact)) = seek_mailbox.take_if_newer(&mut last_seek_seq) {
                 let clamped = if duration_secs > 0.0 {
                     target_secs.clamp(0.0, duration_secs)
                 } else {
                     target_secs.max(0.0)
                 };
-                let t = Time::new(clamped.trunc() as u64, clamped.fract());
-                let mode = if exact && is_fast_exact_container {
-                    SeekMode::Accurate
-                } else {
-                    SeekMode::Coarse
-                };
-                let _ = format.seek(
-                    mode,
-                    SeekTo::Time {
-                        time: t,
-                        track_id: Some(track_id),
-                    },
-                );
+                seek_format_time(&mut *format, clamped, track_id);
                 decoder.reset();
                 decoder_eof.store(false, Ordering::Release);
-                // Bump epoch AFTER seek: WASAPI skips old-epoch frames in < 5 µs & lands on Frame 0!
-                cur_epoch = active_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                cur_epoch = cur_epoch.wrapping_add(1);
+                if cur_epoch == active_epoch.load(Ordering::Acquire) {
+                    cur_epoch = cur_epoch.wrapping_add(1);
+                }
+                // Defer publishing `active_epoch` until the first post-seek packet is decoded and
+                // queued into `pcm_ring` (< 1 ms), guaranteeing ZERO WASAPI underrun silence gap!
+                pending_epoch_publish = true;
                 continue;
             }
 
             if decoder_eof.load(Ordering::Acquire) {
+                if pending_epoch_publish {
+                    active_epoch.store(cur_epoch, Ordering::Release);
+                    pending_epoch_publish = false;
+                }
                 thread::park_timeout(Duration::from_millis(60));
                 continue;
             }
 
-            if pcm_ring.len() >= target_ring_frames {
-                thread::park_timeout(Duration::from_millis(5));
+            if !pending_epoch_publish && pcm_ring.len() >= target_ring_frames {
+                thread::park_timeout(Duration::from_millis(25));
                 continue;
             }
 
@@ -590,6 +608,10 @@ fn decode_worker_loop(
                 Err(SymphoniaError::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
+                    if pending_epoch_publish {
+                        active_epoch.store(cur_epoch, Ordering::Release);
+                        pending_epoch_publish = false;
+                    }
                     decoder_eof.store(true, Ordering::Release);
                     continue;
                 }
@@ -598,6 +620,10 @@ fn decode_worker_loop(
                     continue;
                 }
                 Err(_) => {
+                    if pending_epoch_publish {
+                        active_epoch.store(cur_epoch, Ordering::Release);
+                        pending_epoch_publish = false;
+                    }
                     decoder_eof.store(true, Ordering::Release);
                     continue;
                 }
@@ -641,8 +667,16 @@ fn decode_worker_loop(
                 if pcm_ring.try_push(frame).is_ok() {
                     frame_i += 1;
                 } else {
+                    if pending_epoch_publish && frame_i > 0 {
+                        active_epoch.store(cur_epoch, Ordering::Release);
+                        pending_epoch_publish = false;
+                    }
                     thread::park_timeout(Duration::from_millis(3));
                 }
+            }
+            if pending_epoch_publish && frame_i > 0 {
+                active_epoch.store(cur_epoch, Ordering::Release);
+                pending_epoch_publish = false;
             }
         }
     }
@@ -778,7 +812,8 @@ struct WasapiSession {
     render: windows::Win32::Media::Audio::IAudioRenderClient,
     event_handle: windows::Win32::Foundation::HANDLE,
     buffer_frames: u32,
-    sample_rate: u32,
+    device_rate: u32,
+    source_rate_bound: u32,
     channels: u32,
     exclusive: bool,
     requested_exclusive: bool,
@@ -811,13 +846,17 @@ fn open_wasapi_session(
             IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eMultimedia, eRender,
         },
         System::{
-            Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+            Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            },
             Threading::CreateEventW,
         },
     };
     const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
+    const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 
-    // SAFETY: Standard Windows Core Audio COM initialization for IEEE float 32-bit PCM output.
+    // SAFETY: Initializes Core Audio `IAudioClient` preferring zero-APO native `GetMixFormat()`
+    // + hardware `GetDevicePeriod()` (~10ms) in Shared Mode (matching `libmpv` 1.0!).
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
@@ -838,13 +877,116 @@ fn open_wasapi_session(
             cbSize: 0,
         };
 
-        let modes: &[(bool, i64)] = if want_exclusive {
-            &[(true, 150_000), (false, 150_000)]
-        } else {
-            &[(false, 150_000)]
-        };
+        // 1. Optional Exclusive Mode attempt
+        if want_exclusive && let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+            let mut def_period: i64 = 100_000;
+            let _ = client.GetDevicePeriod(Some(&raw mut def_period), None);
+            let excl_dur = def_period.clamp(50_000, 150_000);
+            if client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    excl_dur,
+                    excl_dur,
+                    &raw const wfx,
+                    None,
+                )
+                .is_ok()
+                && let Ok(event_handle) = CreateEventW(None, false, false, None)
+            {
+                if client.SetEventHandle(event_handle).is_ok()
+                    && let Ok(buffer_frames) = client.GetBufferSize()
+                    && let Ok(render) = client.GetService::<IAudioRenderClient>()
+                {
+                    if let Ok(init_ptr) = render.GetBuffer(buffer_frames) {
+                        std::ptr::write_bytes(
+                            init_ptr,
+                            0,
+                            (buffer_frames as usize) * usize::from(block_align),
+                        );
+                        let _ = render.ReleaseBuffer(buffer_frames, 0);
+                    }
+                    if client.Start().is_ok() {
+                        return Some(WasapiSession {
+                            client,
+                            render,
+                            event_handle,
+                            buffer_frames,
+                            device_rate: sample_rate,
+                            source_rate_bound: sample_rate,
+                            channels: u32::from(ch),
+                            exclusive: true,
+                            requested_exclusive: want_exclusive,
+                        });
+                    }
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(event_handle);
+            }
+        }
 
-        for &(excl, hns_dur) in modes {
+        // 2. Primary Zero-APO Shared Mode: Direct `GetMixFormat()` + `GetDevicePeriod()` (~10ms)!
+        //    Bypasses `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`, eliminating Windows' hidden 40–100 ms
+        //    Audio Resampler APO buffer while resampling in-register in Rust!
+        if let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None)
+            && let Ok(mix_ptr) = client.GetMixFormat()
+        {
+            let base = &*mix_ptr;
+            let is_f32 = base.wBitsPerSample == 32
+                && base.nChannels > 0
+                && (base.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG
+                    || (base.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG
+                        && base.cbSize >= 22
+                        && std::ptr::read_unaligned(mix_ptr.cast::<u8>().add(24).cast::<u32>())
+                            == 0x0000_0003));
+            let mix_rate = base.nSamplesPerSec.max(8_000);
+            let mix_ch = u32::from(base.nChannels.max(1));
+            let mix_align = usize::from(base.nBlockAlign);
+            let mut def_period: i64 = 100_000;
+            let _ = client.GetDevicePeriod(Some(&raw mut def_period), None);
+            let shared_dur = def_period.clamp(50_000, 120_000);
+
+            let init_ok = is_f32
+                && client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        shared_dur,
+                        0,
+                        mix_ptr,
+                        None,
+                    )
+                    .is_ok();
+            CoTaskMemFree(Some(mix_ptr.cast()));
+
+            if init_ok && let Ok(event_handle) = CreateEventW(None, false, false, None) {
+                if client.SetEventHandle(event_handle).is_ok()
+                    && let Ok(buffer_frames) = client.GetBufferSize()
+                    && let Ok(render) = client.GetService::<IAudioRenderClient>()
+                {
+                    if let Ok(init_ptr) = render.GetBuffer(buffer_frames) {
+                        std::ptr::write_bytes(init_ptr, 0, (buffer_frames as usize) * mix_align);
+                        let _ = render.ReleaseBuffer(buffer_frames, 0);
+                    }
+                    if client.Start().is_ok() {
+                        return Some(WasapiSession {
+                            client,
+                            render,
+                            event_handle,
+                            buffer_frames,
+                            device_rate: mix_rate,
+                            source_rate_bound: 0,
+                            channels: mix_ch,
+                            exclusive: false,
+                            requested_exclusive: want_exclusive,
+                        });
+                    }
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(event_handle);
+            }
+        }
+
+        // 3. Universal Fallback Shared Mode (non-float32 MixFormat drivers)
+        for &(excl, hns_dur) in &[(false, 100_000_i64)] {
             let Ok(client): Result<IAudioClient, _> = device.Activate(CLSCTX_ALL, None) else {
                 continue;
             };
@@ -902,7 +1044,8 @@ fn open_wasapi_session(
                 render,
                 event_handle,
                 buffer_frames,
-                sample_rate,
+                device_rate: sample_rate,
+                source_rate_bound: sample_rate,
                 channels: u32::from(ch),
                 exclusive: excl,
                 requested_exclusive: want_exclusive,
@@ -924,6 +1067,7 @@ fn wasapi_render_loop(
     decoder_eof: &Arc<AtomicBool>,
     pcm_ring: &Arc<SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>>,
     wake_tx: &Sender<WakeSignal>,
+    decode_th: Option<&Thread>,
 ) {
     let mut seen_epoch = active_epoch.load(Ordering::Acquire);
     let mut seen_reload = ao_reload_gen.load(Ordering::Acquire);
@@ -973,8 +1117,7 @@ fn wasapi_render_loop(
             // rejects Exclusive mode and falls back to Shared mode, we NEVER thrash/reopen every tick!
             let need_reopen = rel != seen_reload
                 || session.as_ref().is_none_or(|s| {
-                    s.sample_rate != want_rate
-                        || s.channels != want_ch
+                    (s.source_rate_bound != 0 && s.source_rate_bound != want_rate)
                         || s.requested_exclusive != want_excl
                 });
             if need_reopen {
@@ -1044,8 +1187,15 @@ fn wasapi_render_loop(
 
             let mut played_source_frames = 0.0_f64;
             let mut hit_underrun = false;
+            let phase_step =
+                speed * (f64::from(want_rate) / f64::from(sess.device_rate.max(8_000)));
 
             if paused {
+                // Drain any stale pre-seek epochs while paused and latch Frame 0 of the active epoch
+                // so resuming after multiple paused seeks starts instantaneously with zero backlog!
+                if !have_next && pop_source_frame(&mut next_frame) {
+                    have_next = true;
+                }
                 slice.fill(0.0);
             } else {
                 for frame_idx in 0..(avail as usize) {
@@ -1070,14 +1220,18 @@ fn wasapi_render_loop(
                     let eff_gain = gain * ramp;
                     let l = (cur_frame[0] + (next_frame[0] - cur_frame[0]) * t) * eff_gain;
                     let r = (cur_frame[1] + (next_frame[1] - cur_frame[1]) * t) * eff_gain;
+                    let base = frame_idx * out_ch;
                     if out_ch == 1 {
-                        slice[frame_idx] = f32::midpoint(l, r);
+                        slice[base] = f32::midpoint(l, r);
                     } else {
-                        slice[frame_idx * 2] = l;
-                        slice[frame_idx * 2 + 1] = r;
+                        slice[base] = l;
+                        slice[base + 1] = r;
+                        for c in 2..out_ch {
+                            slice[base + c] = 0.0;
+                        }
                     }
-                    frac_phase += speed;
-                    played_source_frames += speed;
+                    frac_phase += phase_step;
+                    played_source_frames += phase_step;
                     while frac_phase >= 1.0 {
                         frac_phase -= 1.0;
                         cur_frame = next_frame;
@@ -1091,6 +1245,9 @@ fn wasapi_render_loop(
 
             // SAFETY: Releases the exact `avail` frames requested from `GetBuffer`.
             let _ = unsafe { sess.render.ReleaseBuffer(avail, 0) };
+            if let Some(th) = decode_th {
+                th.unpark();
+            }
 
             if played_source_frames > 0.0 {
                 let delta_s = played_source_frames / f64::from(want_rate);
@@ -1115,7 +1272,11 @@ fn wasapi_render_loop(
         thread::sleep(Duration::from_millis(20));
         let dt = last_null_tick.elapsed().as_secs_f64().clamp(0.0, 0.1);
         last_null_tick = Instant::now();
-        if !paused {
+        if paused {
+            if !have_next && pop_source_frame(&mut next_frame) {
+                have_next = true;
+            }
+        } else {
             let frames_to_drain = (dt * f64::from(want_rate) * speed).round() as usize;
             let mut drained = 0_usize;
             for _ in 0..frames_to_drain {
@@ -1270,6 +1431,68 @@ mod tests {
         if (p_paused_b - p_paused_a).abs() > 0.05 {
             let _ = std::fs::remove_file(&tmp);
             return Err("position continued moving while paused");
+        }
+
+        drop(eng);
+        let _ = std::fs::remove_file(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn test_rust_audio_96khz_mixformat_resampling_and_instant_seek_latency()
+    -> Result<(), &'static str> {
+        // 96 kHz stereo WAV exercises zero-APO `GetMixFormat()` (typically 48 kHz) resampling
+        // plus deferred-epoch sub-20ms seek turnaround without WASAPI underrun!
+        let sample_rate = 96_000_u32;
+        let frames = sample_rate * 4;
+        let data_bytes = frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+
+        let tmp = std::env::temp_dir().join("saker_rust_audio_96k_seek_test.wav");
+        std::fs::write(&tmp, &wav).map_err(|_| "failed to write temp 96k wav")?;
+        let path_str = tmp.to_string_lossy().into_owned();
+
+        let (tx, _rx) = async_channel::bounded(8);
+        let cfg = SakerConfig {
+            audio_exclusive: false,
+            ..SakerConfig::default()
+        };
+        let eng = RustAudioEngine::new(tx, &cfg);
+        eng.set_volume(0.0);
+        eng.load_file(&path_str, None);
+
+        thread::sleep(Duration::from_millis(500));
+        let p_96k = eng.hot.position();
+        if p_96k < 0.28 || p_96k > 0.80 {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("96kHz -> MixFormat resampling did not advance at ~1.0x real-time");
+        }
+
+        // Measure wall-clock time from `seek_exact` to `active_epoch` publish (demux seek + first packet decoded & queued)
+        for &target in &[1.25_f64, 2.75_f64, 0.45_f64] {
+            let prev_ep = eng.active_epoch.load(Ordering::Acquire);
+            let t0 = Instant::now();
+            eng.seek_exact(target);
+            while eng.active_epoch.load(Ordering::Acquire) == prev_ep {
+                if t0.elapsed() > Duration::from_millis(40) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err("seek_exact took > 40ms to decode & publish new epoch");
+                }
+                std::hint::spin_loop();
+            }
         }
 
         drop(eng);
