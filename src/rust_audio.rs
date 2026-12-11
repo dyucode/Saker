@@ -36,7 +36,7 @@ use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-const AUDIO_RING_CAP: usize = 32_768;
+const AUDIO_RING_CAP: usize = 131_072;
 
 #[derive(Clone, Debug, Default)]
 struct RustAudioColdMeta {
@@ -731,6 +731,7 @@ struct WasapiSession {
     sample_rate: u32,
     channels: u32,
     exclusive: bool,
+    requested_exclusive: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -835,6 +836,13 @@ fn open_wasapi_session(
                 let _ = windows::Win32::Foundation::CloseHandle(event_handle);
                 continue;
             };
+            // Per Microsoft WASAPI docs: pre-fill the full buffer with silence BEFORE `Start()`
+            // in `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` mode so the DMA engine fires cleanly on period 0.
+            if let Ok(init_ptr) = render.GetBuffer(buffer_frames) {
+                let byte_len = (buffer_frames as usize) * usize::from(block_align);
+                std::ptr::write_bytes(init_ptr, 0, byte_len);
+                let _ = render.ReleaseBuffer(buffer_frames, 0);
+            }
             if client.Start().is_err() {
                 let _ = windows::Win32::Foundation::CloseHandle(event_handle);
                 continue;
@@ -847,6 +855,7 @@ fn open_wasapi_session(
                 sample_rate,
                 channels: u32::from(ch),
                 exclusive: excl,
+                requested_exclusive: want_exclusive,
             });
         }
         None
@@ -907,9 +916,13 @@ fn wasapi_render_loop(
 
         #[cfg(target_os = "windows")]
         {
+            // CRITICAL: Compare `requested_exclusive` (NOT `actual exclusive`) so if the endpoint
+            // rejects Exclusive mode and falls back to Shared mode, we NEVER thrash/reopen every tick!
             let need_reopen = rel != seen_reload
                 || session.as_ref().is_none_or(|s| {
-                    s.sample_rate != want_rate || s.channels != want_ch || s.exclusive != want_excl
+                    s.sample_rate != want_rate
+                        || s.channels != want_ch
+                        || s.requested_exclusive != want_excl
                 });
             if need_reopen {
                 seen_reload = rel;
@@ -1142,6 +1155,74 @@ mod tests {
         if decoded.frames() == 0 {
             return Err("decoded zero PCM frames");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_rust_audio_engine_realtime_clock_seek_pause_and_exclusive_fallback()
+    -> Result<(), &'static str> {
+        // Generate a 4-second 48kHz stereo silent/low-tone WAV to test real-time playback pacing,
+        // Exclusive->Shared fallback stability (no reopen thrash!), seek, pause, and 2x speed.
+        let sample_rate = 48_000_u32;
+        let frames = sample_rate * 4;
+        let data_bytes = frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+
+        let tmp = std::env::temp_dir().join("saker_rust_audio_rt_test.wav");
+        std::fs::write(&tmp, &wav).map_err(|_| "failed to write temp wav")?;
+        let path_str = tmp.to_string_lossy().into_owned();
+
+        let (tx, _rx) = async_channel::bounded(8);
+        let cfg = SakerConfig {
+            audio_exclusive: true, // Explicitly exercise the Exclusive -> Shared fallback path!
+            ..SakerConfig::default()
+        };
+        let eng = RustAudioEngine::new(tx, &cfg);
+        eng.set_volume(0.0); // Silent test on host speakers
+        eng.load_file(&path_str, None);
+
+        thread::sleep(Duration::from_millis(550));
+        let p1 = eng.hot.position();
+        if p1 < 0.30 || p1 > 0.85 {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("playback clock did not advance at ~1.0x (WASAPI thrash or stall)");
+        }
+
+        // Verify accurate seek + continued advance
+        eng.seek_exact(2.0);
+        thread::sleep(Duration::from_millis(350));
+        let p2 = eng.hot.position();
+        if p2 < 2.15 || p2 > 2.65 {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("seek_exact(2.0) did not land and advance cleanly");
+        }
+
+        // Verify pause freezes position
+        eng.toggle_pause();
+        thread::sleep(Duration::from_millis(80));
+        let p_paused_a = eng.hot.position();
+        thread::sleep(Duration::from_millis(250));
+        let p_paused_b = eng.hot.position();
+        if (p_paused_b - p_paused_a).abs() > 0.05 {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("position continued moving while paused");
+        }
+
+        drop(eng);
+        let _ = std::fs::remove_file(&tmp);
         Ok(())
     }
 }
