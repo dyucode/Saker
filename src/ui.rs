@@ -1,7 +1,8 @@
 use crate::artwork::extract_embedded_artwork;
 use crate::icons::{self, icon};
 use crate::player::{
-    ChapterItem, MediaBackend, MediaTrack, MpvEngine, PlaybackSnapshot, scan_sibling_media,
+    ChapterItem, MediaBackend, MediaTrack, MpvEngine, PlaybackSnapshot,
+    find_matching_external_subtitles, scan_sibling_media,
 };
 use crate::ring_buffer::{TelemetryRing, format_timestamp_shared, format_timestamp_stack};
 use crate::rust_audio::RustAudioEngine;
@@ -26,10 +27,11 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, BoxShadow, ClipboardItem, Context, ExternalPaths,
     FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Image,
-    ImageFormat, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window,
-    WindowControlArea, div, hsla, img, linear_color_stop, linear_gradient, point, px, rgb, rgba,
+    ImageFormat, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, WeakEntity,
+    Window, WindowControlArea, div, hsla, img, linear_color_stop, linear_gradient, point, px, rgb,
+    rgba,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -183,6 +185,8 @@ struct CanvasDragState {
     anchor_phys_y: i32,
     active: bool,
     toggle_pause_on_click: bool,
+    press_seq: u64,
+    boost_activated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +297,10 @@ pub struct PlayerView {
     thumb_smooth_ratio: Option<f32>,
     last_fwd_tap: Option<Instant>,
     last_rew_tap: Option<Instant>,
+    hold_boost_prev_speed: Option<f64>,
+    hold_boost_active_speed: f64,
+    right_arrow_down_seq: Option<u64>,
+    press_seq_counter: u64,
 
     // Smooth seekbar & volume dragging state (zero snap-back, coalesced decoder scrub)
     is_dragging_seek: bool,
@@ -441,6 +449,10 @@ impl PlayerView {
             thumb_smooth_ratio: None,
             last_fwd_tap: None,
             last_rew_tap: None,
+            hold_boost_prev_speed: None,
+            hold_boost_active_speed: 2.5,
+            right_arrow_down_seq: None,
+            press_seq_counter: 0,
             is_dragging_seek: false,
             seek_hover_ratio: None,
             seek_drag_ratio: None,
@@ -768,7 +780,7 @@ impl PlayerView {
     ) -> Option<MediaBackend> {
         let want_rust_audio = !force_mpv && RustAudioEngine::supports_path(path);
         let want_rust_video =
-            !force_mpv && !want_rust_audio && RustVideoEngine::supports_path(path);
+            !force_mpv && !want_rust_audio && RustVideoEngine::can_play_pure_rust_now(path);
 
         if let Some(existing) = self.engine() {
             let matches = match &existing {
@@ -992,6 +1004,8 @@ impl PlayerView {
         self.seek_drag_ratio = None;
         self.seek_hover_ratio = None;
         self.seek_settle_target = None;
+        self.hold_boost_prev_speed = None;
+        self.right_arrow_down_seq = None;
         self.album_art = None;
         self.drawer_open = false;
         self.show_stats = false;
@@ -1092,6 +1106,8 @@ impl PlayerView {
         self.seek_settle_target = None;
         self.last_fwd_tap = None;
         self.last_rew_tap = None;
+        self.hold_boost_prev_speed = None;
+        self.right_arrow_down_seq = None;
         self.bitrate_history.reset();
         self.read_history.reset();
         self.buffer_history.reset();
@@ -1101,45 +1117,98 @@ impl PlayerView {
 
         eng.load_file(trimmed, resume);
 
+        // Background `EcoQoS` directory scan:
+        // 1. Populates folder sibling playlist (`0.00 ms` UI thread block even on NAS SMB!);
+        // 2. Auto-discovers sibling & `Subs/` external subtitles (`E04.chs.ass`, `Subs/E04.srt`),
+        //    mounting them automatically (and seamlessly hot-switching to `MpvEngine` if needed on NAS)!
         if rebuild_playlist {
-            // Initialize playlist instantaneously (`0.00 ms` on UI thread!) and scan folder siblings
-            // asynchronously on an `EcoQoS` worker so NAS SMB folders never delay Time-To-First-Frame!
             self.playlist = vec![trimmed.to_string()];
             self.playlist_index = 0;
-            if self.config.auto_folder_playlist && !is_remote {
-                let scan_target = trimmed.to_string();
-                let win_handle = self.win_handle;
-                let (ptx, prx) = async_channel::bounded::<(String, Vec<String>, usize)>(1);
-                let _ = std::thread::Builder::new()
-                    .name("saker-playlist-scan".into())
-                    .spawn(move || {
-                        crate::video_host::set_current_thread_qos(
-                            crate::video_host::ThreadQoS::Eco,
-                        );
-                        let siblings = scan_sibling_media(&scan_target);
-                        let idx = siblings
+        }
+        if !is_remote && (rebuild_playlist || !audio_only) {
+            let scan_target = trimmed.to_string();
+            let do_playlist = rebuild_playlist && self.config.auto_folder_playlist;
+            let do_subs = !audio_only;
+            let win_handle = self.win_handle;
+            let (ptx, prx) = async_channel::bounded::<(String, Vec<String>, usize, Vec<String>)>(1);
+            let _ = std::thread::Builder::new()
+                .name("saker-playlist-scan".into())
+                .spawn(move || {
+                    crate::video_host::set_current_thread_qos(crate::video_host::ThreadQoS::Eco);
+                    let (siblings, idx) = if do_playlist {
+                        let s = scan_sibling_media(&scan_target);
+                        let i = s
                             .iter()
                             .position(|p| p.eq_ignore_ascii_case(&scan_target))
                             .unwrap_or(0);
-                        let _ = ptx.send_blocking((scan_target, siblings, idx));
-                    });
-                cx.spawn(async move |this, cx| {
-                    if let Ok((expected_path, siblings, idx)) = prx.recv().await {
-                        let _ = update_view_safe(win_handle, &this, cx, |view, _cx| {
-                            if view
+                        (s, i)
+                    } else {
+                        (Vec::new(), 0)
+                    };
+                    let ext_subs = if do_subs {
+                        find_matching_external_subtitles(&scan_target)
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = ptx.send_blocking((scan_target, siblings, idx, ext_subs));
+                });
+            cx.spawn(async move |this, cx| {
+                if let Ok((expected_path, siblings, idx, ext_subs)) = prx.recv().await {
+                    let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                        if do_playlist
+                            && !siblings.is_empty()
+                            && view
                                 .playlist
                                 .get(view.playlist_index)
                                 .is_some_and(|cur| cur.eq_ignore_ascii_case(&expected_path))
-                            {
-                                view.playlist = siblings;
-                                view.playlist_index = idx;
+                        {
+                            view.playlist = siblings;
+                            view.playlist_index = idx;
+                        }
+                        if !ext_subs.is_empty()
+                            && view
+                                .snapshot
+                                .file_path
+                                .as_ref()
+                                .eq_ignore_ascii_case(&expected_path)
+                            && let Some(cur_eng) = view.engine()
+                        {
+                            let target_eng = if matches!(cur_eng, MediaBackend::RustVideo(_)) {
+                                // NAS SMB video had external subtitles in folder / `Subs/`:
+                                // seamlessly hot-switch to full subtitle pipeline at live position!
+                                let live_pos = view.snapshot.position;
+                                drop(cur_eng);
+                                if let Some(mpv_eng) =
+                                    view.ensure_engine_for_path_inner(&expected_path, true)
+                                {
+                                    if let Some(host) = view.video_host() {
+                                        host.set_visible(true);
+                                    }
+                                    mpv_eng.load_file(&expected_path, Some(live_pos));
+                                    Some(mpv_eng)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Some(cur_eng)
+                            };
+                            if let Some(sub_eng) = target_eng {
+                                for (si, sp) in ext_subs.iter().enumerate() {
+                                    if si == 0 {
+                                        sub_eng.add_subtitle(sp);
+                                    } else {
+                                        sub_eng.add_subtitle_auto(sp);
+                                    }
+                                }
+                                view.tracks = sub_eng.query_tracks();
+                                cx.notify();
                             }
-                        })
-                        .await;
-                    }
-                })
-                .detach();
-            }
+                        }
+                    })
+                    .await;
+                }
+            })
+            .detach();
         }
 
         self.chapters.clear();
@@ -2000,6 +2069,7 @@ impl PlayerView {
     }
 
     fn reset_playback_speed(&mut self, cx: &mut Context<Self>) {
+        self.hold_boost_prev_speed = None;
         if (self.snapshot.speed - 1.0).abs() > 0.01
             && let Some(eng) = self.engine()
         {
@@ -2012,6 +2082,43 @@ impl PlayerView {
             self.show_osd(icons::PLAY, msg, cx);
             cx.notify();
         }
+    }
+
+    /// Engages temporary Hold-to-Boost fast-forward (`2.5×` default, or `3.5×` if base speed >= `1.9×`).
+    /// Releasing the mouse button or `→` key snaps back to the exact prior speed in `0 ms`!
+    fn engage_hold_speed_boost(&mut self, cx: &mut Context<Self>) {
+        if self.hold_boost_prev_speed.is_some()
+            || !self.snapshot.has_media
+            || self.snapshot.is_paused
+        {
+            return;
+        }
+        let Some(eng) = self.engine() else {
+            return;
+        };
+        let prev = self.snapshot.speed.clamp(0.20, 8.0);
+        let boost = if prev >= 1.9 {
+            (prev + 1.5).min(8.0)
+        } else {
+            2.5
+        };
+        self.hold_boost_prev_speed = Some(prev);
+        self.hold_boost_active_speed = boost;
+        eng.set_speed(boost);
+        self.snapshot.speed = boost;
+        cx.notify();
+    }
+
+    fn release_hold_speed_boost(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prev) = self.hold_boost_prev_speed.take() else {
+            return false;
+        };
+        if let Some(eng) = self.engine() {
+            eng.set_speed(prev);
+            self.snapshot.speed = prev;
+        }
+        cx.notify();
+        true
     }
 
     fn render_hero_play_button(
@@ -2464,17 +2571,41 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
-                    self.seek_settle_target = None;
-                    let delta = if shift { 30.0 } else { 10.0 };
-                    eng.seek_relative(delta);
-                    if !self.snapshot.is_audio_only {
-                        self.show_osd(
-                            icons::FORWARD,
-                            format!("{delta:+.0} {}", lang.tr("秒", "s")),
-                            cx,
-                        );
+                    if shift {
+                        self.seek_settle_target = None;
+                        eng.seek_relative(30.0);
+                        if !self.snapshot.is_audio_only {
+                            self.show_osd(
+                                icons::FORWARD,
+                                format!("+30 {}", lang.tr("秒", "s")),
+                                cx,
+                            );
+                        }
+                        self.wake_chrome(cx);
+                    } else if ev.is_held {
+                        // Windows key-repeat arrived while holding `→`: ensure Hold-to-Boost is active!
+                        self.right_arrow_down_seq = None;
+                        self.engage_hold_speed_boost(cx);
+                    } else if self.hold_boost_prev_speed.is_none() {
+                        // Initial `→` press: arm 210ms hold-to-boost timer; quick tap (<210ms) seeks +10s on KeyUp!
+                        self.press_seq_counter = self.press_seq_counter.wrapping_add(1);
+                        let seq = self.press_seq_counter;
+                        self.right_arrow_down_seq = Some(seq);
+                        let win_handle = self.win_handle;
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(210))
+                                .await;
+                            let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                                if view.right_arrow_down_seq == Some(seq) {
+                                    view.right_arrow_down_seq = None;
+                                    view.engage_hold_speed_boost(cx);
+                                }
+                            })
+                            .await;
+                        })
+                        .detach();
                     }
-                    self.wake_chrome(cx);
                 }
             }
             "up" => {
@@ -2578,8 +2709,22 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
-                    let next = (self.snapshot.speed - 0.25).clamp(0.25, 4.0);
+                    self.hold_boost_prev_speed = None;
+                    let cur = self.snapshot.speed;
+                    let step = if cur > 3.01 {
+                        0.50
+                    } else if cur > 0.51 {
+                        0.25
+                    } else {
+                        0.10
+                    };
+                    let mut next = ((cur - step) * 100.0).round() / 100.0;
+                    if (next - 1.0).abs() < 0.06 {
+                        next = 1.0;
+                    }
+                    let next = next.clamp(0.20, 8.0);
                     eng.set_speed(next);
+                    self.snapshot.speed = next;
                     self.show_osd(
                         icons::GAUGE,
                         format!("{} {next:.2}×", lang.tr("倍速", "Speed")),
@@ -2591,8 +2736,22 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
-                    let next = (self.snapshot.speed + 0.25).clamp(0.25, 4.0);
+                    self.hold_boost_prev_speed = None;
+                    let cur = self.snapshot.speed;
+                    let step = if cur >= 3.00 {
+                        0.50
+                    } else if cur >= 0.50 {
+                        0.25
+                    } else {
+                        0.10
+                    };
+                    let mut next = ((cur + step) * 100.0).round() / 100.0;
+                    if (next - 1.0).abs() < 0.06 {
+                        next = 1.0;
+                    }
+                    let next = next.clamp(0.20, 8.0);
                     eng.set_speed(next);
+                    self.snapshot.speed = next;
                     self.show_osd(
                         icons::GAUGE,
                         format!("{} {next:.2}×", lang.tr("倍速", "Speed")),
@@ -2604,8 +2763,58 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
+                    self.hold_boost_prev_speed = None;
                     eng.set_speed(1.0);
+                    self.snapshot.speed = 1.0;
                     self.show_osd(icons::GAUGE, lang.tr("倍速 1.00×", "Speed 1.00×"), cx);
+                }
+            }
+            "z" => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                {
+                    if shift {
+                        if eng.reset_sub_delay() {
+                            self.show_osd(
+                                icons::SUBTITLES,
+                                lang.tr("字幕延迟已重置 (0.0s)", "Sub Delay Reset (0.0s)"),
+                                cx,
+                            );
+                        }
+                    } else if let Some(secs) = eng.adjust_sub_delay_ms(-100) {
+                        self.show_osd(
+                            icons::SUBTITLES,
+                            format!("{}: {secs:+.1}s", lang.tr("字幕延迟", "Sub Delay")),
+                            cx,
+                        );
+                    } else {
+                        self.show_osd(
+                            icons::SUBTITLES,
+                            lang.tr("当前无活动字幕轨", "No active subtitle track"),
+                            cx,
+                        );
+                    }
+                }
+            }
+            "x" => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                {
+                    if let Some(secs) = eng.adjust_sub_delay_ms(100) {
+                        self.show_osd(
+                            icons::SUBTITLES,
+                            format!("{}: {secs:+.1}s", lang.tr("字幕延迟", "Sub Delay")),
+                            cx,
+                        );
+                    } else {
+                        self.show_osd(
+                            icons::SUBTITLES,
+                            lang.tr("当前无活动字幕轨", "No active subtitle track"),
+                            cx,
+                        );
+                    }
                 }
             }
             "," => {
@@ -2709,6 +2918,31 @@ impl PlayerView {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_key_up(&mut self, ev: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_popover == ActivePopover::OpenUrl {
+            return;
+        }
+        if ev.keystroke.key.as_str() == "right" {
+            let was_quick_tap = self.right_arrow_down_seq.take().is_some();
+            if self.release_hold_speed_boost(cx) {
+                return;
+            }
+            if was_quick_tap
+                && !ev.keystroke.modifiers.shift
+                && let Some(eng) = self.engine()
+                && self.snapshot.has_media
+            {
+                self.seek_settle_target = None;
+                eng.seek_relative(10.0);
+                if !self.snapshot.is_audio_only {
+                    let lang = self.config.lang();
+                    self.show_osd(icons::FORWARD, format!("+10 {}", lang.tr("秒", "s")), cx);
+                }
+                self.wake_chrome(cx);
+            }
         }
     }
 
@@ -4240,6 +4474,8 @@ impl PlayerView {
                             anchor_phys_y: (f32::from(ev.position.y) * scale).round() as i32,
                             active: false,
                             toggle_pause_on_click: false,
+                            press_seq: 0,
+                            boost_activated: false,
                         });
                     }
                 }),
@@ -7506,6 +7742,11 @@ impl Render for PlayerView {
             // Direct 1:1 Win32 `SetWindowPos` dragging on the video canvas (Windowed, Maximized & PiP)
             if let Some(mut drag) = this.canvas_drag {
                 if ev.pressed_button == Some(MouseButton::Left) && !window.is_fullscreen() {
+                    if drag.boost_activated {
+                        // Ignore slight hand tremor while holding Left-Button Speed Boost!
+                        this.last_activity = Instant::now();
+                        return;
+                    }
                     let scale = window.scale_factor();
                     let cx_phys = (f32::from(ev.position.x) * scale).round() as i32;
                     let cy_phys = (f32::from(ev.position.y) * scale).round() as i32;
@@ -7597,10 +7838,13 @@ impl Render for PlayerView {
             }
         });
         let up_listener = cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            let boost_released = this.release_hold_speed_boost(cx);
             if let Some(drag) = this.canvas_drag.take()
                 && !drag.active
+                && !drag.boost_activated
+                && !boost_released
             {
-                // Released in place without dragging => plain click
+                // Released in place before hold-boost threshold without dragging => plain click
                 if drag.toggle_pause_on_click {
                     this.toggle_play_or_replay(cx);
                 } else {
@@ -7632,6 +7876,7 @@ impl Render for PlayerView {
                 rgba(0x080A_0FFF)
             })
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.handle_drop(paths, cx);
             }))
@@ -7769,6 +8014,7 @@ impl Render for PlayerView {
                                     return;
                                 }
                                 if ev.click_count >= 2 {
+                                    let _ = this.release_hold_speed_boost(cx);
                                     this.canvas_drag = None;
                                     if this.is_pip {
                                         this.toggle_pip(window, cx);
@@ -7782,6 +8028,8 @@ impl Render for PlayerView {
                                     }
                                     return;
                                 }
+                                this.press_seq_counter = this.press_seq_counter.wrapping_add(1);
+                                let seq = this.press_seq_counter;
                                 let scale = window.scale_factor();
                                 this.canvas_drag = Some(CanvasDragState {
                                     anchor_phys_x: (f32::from(ev.position.x) * scale).round()
@@ -7790,7 +8038,31 @@ impl Render for PlayerView {
                                         as i32,
                                     active: false,
                                     toggle_pause_on_click: !this.is_pip,
+                                    press_seq: seq,
+                                    boost_activated: false,
                                 });
+                                if !this.is_pip && !this.snapshot.is_paused {
+                                    let win_handle = this.win_handle;
+                                    cx.spawn(async move |weak, cx| {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(230))
+                                            .await;
+                                        let _ =
+                                            update_view_safe(win_handle, &weak, cx, |view, cx| {
+                                                if let Some(mut d) = view.canvas_drag
+                                                    && d.press_seq == seq
+                                                    && !d.active
+                                                    && !view.snapshot.is_paused
+                                                {
+                                                    d.boost_activated = true;
+                                                    view.canvas_drag = Some(d);
+                                                    view.engage_hold_speed_boost(cx);
+                                                }
+                                            })
+                                            .await;
+                                    })
+                                    .detach();
+                                }
                                 this.wake_chrome(cx);
                             }),
                         )
@@ -7831,8 +8103,13 @@ impl Render for PlayerView {
             .when(self.active_popover == ActivePopover::OpenUrl, |el| {
                 el.child(self.render_open_url_modal(cx))
             })
-            // Centered Top Glass OSD Pill
-            .when_some(osd, |el, msg| {
+            // Pinned Top-Center Amber Hold-to-Boost Capsule (`长按左键 / →` 瞬时倍速快进)
+            .when(self.hold_boost_prev_speed.is_some(), |el| {
+                let boost_val = self.hold_boost_active_speed;
+                let boost_txt = match self.config.lang() {
+                    UiLang::ZhCn => format!("{boost_val:.1}× 倍速快进中"),
+                    UiLang::En => format!("{boost_val:.1}× Speed Boost"),
+                };
                 el.child(
                     div()
                         .absolute()
@@ -7843,43 +8120,79 @@ impl Render for PlayerView {
                         .justify_center()
                         .child(
                             div()
-                                .h(px(36.0))
-                                .px(px(16.0))
+                                .h(px(34.0))
+                                .px(px(15.0))
                                 .rounded(px(999.0))
-                                .bg(rgba(GLASS_OBSIDIAN))
+                                .bg(rgba(0x0E12_1BE8))
                                 .border_1()
-                                .border_color(rgba(GLASS_BORDER))
+                                .border_color(rgba(0xFFB5_47B8))
                                 .shadow(subtle_shadow())
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .child(icon(msg.icon_path, 14.0, rgb(ACCENT_AMBER)))
+                                .gap(px(7.0))
+                                .child(icon(icons::FORWARD, 13.0, rgb(ACCENT_AMBER)))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .child(SharedString::from(msg.text)),
-                                )
-                                .when_some(msg.bar_ratio, |pill, ratio| {
-                                    pill.child(
-                                        div()
-                                            .w(px(56.0))
-                                            .h(px(3.0))
-                                            .rounded(px(2.0))
-                                            .bg(rgba(0xFFFF_FF33))
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(gpui::relative(ratio))
-                                                    .rounded(px(2.0))
-                                                    .bg(rgb(ACCENT_AMBER)),
-                                            ),
-                                    )
-                                }),
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(ACCENT_AMBER))
+                                        .child(SharedString::from(boost_txt)),
+                                ),
                         ),
                 )
             })
+            // Centered Top Glass OSD Pill
+            .when_some(
+                osd.filter(|_| self.hold_boost_prev_speed.is_none()),
+                |el, msg| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(48.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .h(px(36.0))
+                                    .px(px(16.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgba(GLASS_OBSIDIAN))
+                                    .border_1()
+                                    .border_color(rgba(GLASS_BORDER))
+                                    .shadow(subtle_shadow())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(msg.icon_path, 14.0, rgb(ACCENT_AMBER)))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(SharedString::from(msg.text)),
+                                    )
+                                    .when_some(msg.bar_ratio, |pill, ratio| {
+                                        pill.child(
+                                            div()
+                                                .w(px(56.0))
+                                                .h(px(3.0))
+                                                .rounded(px(2.0))
+                                                .bg(rgba(0xFFFF_FF33))
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(gpui::relative(ratio))
+                                                        .rounded(px(2.0))
+                                                        .bg(rgb(ACCENT_AMBER)),
+                                                ),
+                                        )
+                                    }),
+                            ),
+                    )
+                },
+            )
     }
 }
 

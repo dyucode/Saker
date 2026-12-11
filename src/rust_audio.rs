@@ -411,7 +411,7 @@ impl RustAudioEngine {
     }
 
     pub fn set_speed(&self, speed: f64) {
-        let clamped = speed.clamp(0.25, 4.0);
+        let clamped = speed.clamp(0.20, 8.0);
         self.hot
             .speed_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
@@ -1453,7 +1453,7 @@ impl WsolaStretcher {
         }
         Self {
             hann,
-            in_buf: Vec::with_capacity(4096),
+            in_buf: Vec::with_capacity(6144),
             overlap_tail: Box::new([[0.0; 2]; WSOLA_HOP]),
             natural_cont: Box::new([[0.0; 2]; WSOLA_HOP]),
             out_hop: Box::new([[0.0; 2]; WSOLA_HOP]),
@@ -1531,9 +1531,9 @@ impl WsolaStretcher {
             return Some(self.out_hop[0]);
         }
 
-        // Advance input buffer by `round(512 * speed)` frames with zero cumulative tempo drift
+        // Advance input buffer by `round(512 * speed)` frames (`0.20x ..= 8.0x`) with zero cumulative tempo drift
         let exact_adv = (WSOLA_HOP as f64).mul_add(speed, self.ana_frac);
-        let step_int = (exact_adv.round() as usize).clamp(64, 2560);
+        let step_int = (exact_adv.round() as usize).clamp(64, 5120);
         self.ana_frac = exact_adv - (step_int as f64);
 
         if step_int <= self.in_buf.len() {
@@ -1784,7 +1784,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
         } else {
             (hot.volume() / 100.0).clamp(0.0, 1.5) as f32
         };
-        let speed = hot.speed().clamp(0.25, 4.0);
+        let speed = hot.speed().clamp(0.20, 8.0);
         let use_wsola = (speed - 1.0).abs() >= 1e-3;
         if use_wsola != was_stretching {
             was_stretching = use_wsola;

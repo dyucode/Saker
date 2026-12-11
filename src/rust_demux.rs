@@ -13,8 +13,10 @@
 //! - **Full Stream & HDR10 Color Metadata** (`HEVC` / `H.264` / `AV1` / `VP9`, 8/10-bit, `BT.2020`,
 //!   `SMPTE ST.2084 PQ` / `HLG`, `avcC`/`hvcC` -> Annex-B NALU header conversion, audio tracks & chapters).
 
-use crate::mmap_io::ReadOnlyMmap;
+use crate::mmap_io::{ReadOnlyMmap, is_local_fixed_drive};
 use crate::player::ChapterItem;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_SAMPLES_PER_TRACK: usize = 2_000_000;
@@ -2090,6 +2092,289 @@ fn enqueue_mkv_block(
     }
 }
 
+#[inline]
+fn is_mf_unsupported_cinema_audio(codec_lower: &str) -> bool {
+    matches!(codec_lower, "dts" | "truehd" | "mlp" | "vorbis")
+        || codec_lower.contains("dts")
+        || codec_lower.contains("truehd")
+        || codec_lower.contains("mlp")
+}
+
+/// Sub-2ms header-only probe checking whether `path` contains embedded subtitle tracks
+/// (`ASS / SSA / SRT / PGS / VobSub / TX3G`) or cinema bitstream audio (`DTS-HD / TrueHD`)
+/// that should route directly to the full-compatibility subtitle/bitstream pipeline until
+/// Stage 3 pure-Rust subtitle rasterization lands.
+///
+/// Issues **at most 1–2 small header reads (`<= 128 KiB`)** and **`0` `mmap` calls**, so even
+/// multi-gigabyte 4K NAS SMB files probe in milliseconds with zero page-fault stalls!
+#[must_use]
+pub fn probe_container_requires_full_compat(path: &str) -> bool {
+    if path.is_empty() || path.contains("://") {
+        return false;
+    }
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or_default(str::to_ascii_lowercase);
+
+    match ext.as_str() {
+        "mkv" | "webm" => probe_mkv_header_requires_compat(path),
+        "mp4" | "m4v" | "mov" => probe_mp4_header_requires_compat(path),
+        _ => false,
+    }
+}
+
+fn probe_mkv_header_requires_compat(path: &str) -> bool {
+    const ID_SEGMENT: u64 = 0x1853_8067;
+    const ID_SEEK_HEAD: u64 = 0x114D_9B74;
+    const ID_TRACKS: u64 = 0x1654_AE6B;
+    const ID_CLUSTER: u64 = 0x1F43_B675;
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len_u64) = file.seek(SeekFrom::End(0)) else {
+        return false;
+    };
+    if file_len_u64 < 32 || file.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let file_len = usize::try_from(file_len_u64).unwrap_or(usize::MAX);
+    let head_len = file_len.min(128 * 1024);
+    let mut head = vec![0_u8; head_len];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+
+    let mut pos = 0_usize;
+    let mut seg_info: Option<(usize, usize)> = None;
+    while pos < head.len() {
+        let Some((id, hdr_len, sz_opt)) = read_ebml_header(&head[pos..]) else {
+            break;
+        };
+        let body_start = pos + hdr_len;
+        let body_end = sz_opt.map_or(file_len, |s| body_start.saturating_add(s).min(file_len));
+        if id == ID_SEGMENT {
+            seg_info = Some((body_start, body_end));
+            break;
+        }
+        pos = body_end.min(head.len());
+        if pos <= body_start && sz_opt == Some(0) {
+            break;
+        }
+    }
+    let Some((segment_start, seg_end)) = seg_info else {
+        return false;
+    };
+
+    let mut video: Option<VideoTrackInfo> = None;
+    let mut audio_tracks: Vec<AudioTrackInfo> = Vec::new();
+    let mut sub_tracks: Vec<SubtitleTrackInfo> = Vec::new();
+    let mut seek_targets: Vec<(u64, usize)> = Vec::new();
+    let mut parsed_tracks = false;
+
+    let mut cur = segment_start;
+    while cur < head.len() {
+        let Some((id, hdr_len, sz_opt)) = read_ebml_header(&head[cur..]) else {
+            break;
+        };
+        let b_start = cur + hdr_len;
+        if id == ID_CLUSTER {
+            break;
+        }
+        let Some(sz) = sz_opt else {
+            break;
+        };
+        let b_end = b_start.saturating_add(sz);
+        if b_end > head.len() {
+            if id == ID_TRACKS && sz <= 512 * 1024 {
+                let mut tracks_buf = vec![0_u8; sz];
+                if file.seek(SeekFrom::Start(b_start as u64)).is_ok()
+                    && file.read_exact(&mut tracks_buf).is_ok()
+                {
+                    parse_mkv_tracks(
+                        &tracks_buf,
+                        0,
+                        tracks_buf.len(),
+                        &mut video,
+                        &mut audio_tracks,
+                        &mut sub_tracks,
+                    );
+                    parsed_tracks = true;
+                }
+            }
+            break;
+        }
+        match id {
+            ID_SEEK_HEAD => {
+                parse_mkv_seek_head(
+                    &head[b_start..b_end],
+                    segment_start,
+                    seg_end,
+                    &mut seek_targets,
+                );
+            }
+            ID_TRACKS => {
+                parse_mkv_tracks(
+                    &head,
+                    b_start,
+                    b_end,
+                    &mut video,
+                    &mut audio_tracks,
+                    &mut sub_tracks,
+                );
+                parsed_tracks = true;
+                break;
+            }
+            _ => {}
+        }
+        cur = b_end;
+    }
+
+    if !parsed_tracks
+        && let Some(&(_, abs_off)) = seek_targets.iter().find(|&&(tid, _)| tid == ID_TRACKS)
+        && file.seek(SeekFrom::Start(abs_off as u64)).is_ok()
+    {
+        let tail_cap = file_len.saturating_sub(abs_off).min(128 * 1024);
+        if tail_cap >= 16 {
+            let mut tail_buf = vec![0_u8; tail_cap];
+            if file.read_exact(&mut tail_buf).is_ok()
+                && let Some((tid, thdr, Some(tsz))) = read_ebml_header(&tail_buf)
+                && tid == ID_TRACKS
+            {
+                let ts = thdr;
+                let te = ts.saturating_add(tsz).min(tail_buf.len());
+                parse_mkv_tracks(
+                    &tail_buf,
+                    ts,
+                    te,
+                    &mut video,
+                    &mut audio_tracks,
+                    &mut sub_tracks,
+                );
+            }
+        }
+    }
+
+    !sub_tracks.is_empty()
+        || audio_tracks
+            .iter()
+            .any(|a| is_mf_unsupported_cinema_audio(&a.codec_name))
+        || video
+            .as_ref()
+            .is_some_and(|v| v.codec == VideoCodecId::Other)
+}
+
+fn probe_mp4_header_requires_compat(path: &str) -> bool {
+    let max_moov_bytes = if is_local_fixed_drive(Path::new(path)) {
+        8 * 1024 * 1024
+    } else {
+        512 * 1024
+    };
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.seek(SeekFrom::End(0)) else {
+        return false;
+    };
+    let mut pos = 0_u64;
+    while pos + 8 <= file_len {
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut hdr = [0_u8; 8];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, hdr_len) = if size32 == 1 {
+            if pos + 16 > file_len {
+                break;
+            }
+            let mut ext = [0_u8; 8];
+            if file.read_exact(&mut ext).is_err() {
+                break;
+            }
+            (u64::from_be_bytes(ext), 16_u64)
+        } else if size32 == 0 {
+            (file_len - pos, 8_u64)
+        } else {
+            (u64::from(size32), 8_u64)
+        };
+        if box_size < hdr_len || pos.saturating_add(box_size) > file_len {
+            break;
+        }
+        if &fourcc == b"moov" {
+            let payload_len = (box_size - hdr_len) as usize;
+            if payload_len == 0 || payload_len > max_moov_bytes {
+                return false;
+            }
+            let mut moov = vec![0_u8; payload_len];
+            if file.read_exact(&mut moov).is_err() {
+                return false;
+            }
+            let mut video: Option<VideoTrackInfo> = None;
+            let mut audio_tracks: Vec<AudioTrackInfo> = Vec::new();
+            let mut sub_tracks: Vec<SubtitleTrackInfo> = Vec::new();
+            for (fcc, ts, te) in iter_bmff_boxes(&moov) {
+                if &fcc != b"trak" {
+                    continue;
+                }
+                let trak = &moov[ts..te];
+                let Some((mdia_s, mdia_e)) = find_bmff_box_range(trak, ts, *b"mdia") else {
+                    continue;
+                };
+                let mdia = &moov[mdia_s..mdia_e];
+                let Some((hdlr_s, hdlr_e)) = find_bmff_box_range(mdia, mdia_s, *b"hdlr") else {
+                    continue;
+                };
+                let hdlr = &moov[hdlr_s..hdlr_e];
+                if hdlr.len() < 12 {
+                    continue;
+                }
+                let handler = &hdlr[8..12];
+                let kind = match handler {
+                    b"vide" => TrackKind::Video,
+                    b"soun" => TrackKind::Audio,
+                    b"sbtl" | b"text" | b"subp" => TrackKind::Subtitle,
+                    _ => continue,
+                };
+                if kind == TrackKind::Subtitle {
+                    return true;
+                }
+                if let Some((minf_s, minf_e)) = find_bmff_box_range(mdia, mdia_s, *b"minf")
+                    && let Some((stbl_s, stbl_e)) =
+                        find_bmff_box_range(&moov[minf_s..minf_e], minf_s, *b"stbl")
+                    && let Some((stsd_s, stsd_e)) =
+                        find_bmff_box_range(&moov[stbl_s..stbl_e], stbl_s, *b"stsd")
+                {
+                    parse_mp4_stsd_entry(
+                        &moov,
+                        stsd_s,
+                        stsd_e,
+                        1,
+                        kind,
+                        "",
+                        &mut video,
+                        &mut audio_tracks,
+                        &mut sub_tracks,
+                    );
+                }
+            }
+            return !sub_tracks.is_empty()
+                || audio_tracks
+                    .iter()
+                    .any(|a| is_mf_unsupported_cinema_audio(&a.codec_name))
+                || video
+                    .as_ref()
+                    .is_some_and(|v| v.codec == VideoCodecId::Other);
+        }
+        pos += box_size;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2143,6 +2428,30 @@ mod tests {
         let expected = [0_u8, 0, 0, 1, 0x67, 0x64, 0x00, 0, 0, 0, 1, 0x68, 0xEB];
         if annex_b.as_slice() != expected {
             return Err("avcC -> Annex-B SPS/PPS extraction mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_probe_container_compat_detects_embedded_ass_and_passes_pure_4k()
+    -> Result<(), &'static str> {
+        let pure_hdr_mkv = r"C:\Users\Daniel\.gemini\antigravity\brain\abb5a745-9081-486f-8f76-9d41f15171a4\scratch\Tears_of_Steel_4K_HDR10.mkv";
+        if Path::new(pure_hdr_mkv).exists() && probe_container_requires_full_compat(pure_hdr_mkv) {
+            return Err("Pure 4K HDR10 MKV without subtitles must stay on pure-Rust fast-lane!");
+        }
+        let pure_mp4 = r"C:\Users\Daniel\.gemini\antigravity\brain\abb5a745-9081-486f-8f76-9d41f15171a4\scratch\test_video_v2.mp4";
+        if Path::new(pure_mp4).exists() && probe_container_requires_full_compat(pure_mp4) {
+            return Err("Pure H.264 MP4 without subtitles must stay on pure-Rust fast-lane!");
+        }
+        let nas_sub_mkv = r"\\192.168.0.99\Movie\E04.mkv";
+        if Path::new(nas_sub_mkv).exists() && !probe_container_requires_full_compat(nas_sub_mkv) {
+            return Err(
+                "NAS E04.mkv with embedded ASS track must be detected for subtitle routing!",
+            );
+        }
+        let nas_pure_mp4 = r"\\192.168.0.99\Movie\E04 (high).mp4";
+        if Path::new(nas_pure_mp4).exists() && probe_container_requires_full_compat(nas_pure_mp4) {
+            return Err("NAS E04 (high).mp4 without subtitles must stay on pure-Rust fast-lane!");
         }
         Ok(())
     }

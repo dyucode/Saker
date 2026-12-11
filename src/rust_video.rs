@@ -319,6 +319,27 @@ impl RustVideoEngine {
         RustDemuxer::supports_path(path)
     }
 
+    /// Smart Stage 1 Dual-Engine Fast-Lane Selector:
+    /// Runs 100% Pure-Rust (`0` `libmpv-2.dll`!) for standard MP4/MOV/MKV/WebM videos, while
+    /// seamlessly routing files with embedded ASS/PGS subtitles, sibling external subtitles, or
+    /// `DTS-HD / TrueHD` bitstream audio to the full-compatibility subtitle engine until Stage 3
+    /// pure-Rust subtitle rasterization lands!
+    #[must_use]
+    pub fn can_play_pure_rust_now(path: &str) -> bool {
+        if !Self::supports_path(path) {
+            return false;
+        }
+        if crate::rust_demux::probe_container_requires_full_compat(path) {
+            return false;
+        }
+        if crate::mmap_io::is_local_fixed_drive(Path::new(path))
+            && !crate::player::find_matching_external_subtitles(path).is_empty()
+        {
+            return false;
+        }
+        true
+    }
+
     #[must_use]
     pub fn take_mpv_fallback_path(&self) -> Option<String> {
         if self.needs_mpv_fallback.swap(false, Ordering::AcqRel) {
@@ -595,7 +616,7 @@ impl RustVideoEngine {
     }
 
     pub fn set_speed(&self, speed: f64) {
-        let clamped = speed.clamp(0.25, 4.0);
+        let clamped = speed.clamp(0.20, 8.0);
         self.hot
             .speed_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
@@ -2739,7 +2760,7 @@ fn video_decode_present_loop(
                         break;
                     }
 
-                    let speed = hot.speed().clamp(0.25, 4.0);
+                    let speed = hot.speed().clamp(0.20, 8.0);
                     let ref_clock = if master_clock.has_audio.load(Ordering::Acquire)
                         && master_clock.hw_active.load(Ordering::Acquire)
                         && !hot.current_ao_is_null.load(Ordering::Acquire)

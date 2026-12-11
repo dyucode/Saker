@@ -52,7 +52,7 @@ fn main() {
     }
     if initial_file.as_deref().is_some_and(|p| {
         !rust_audio::RustAudioEngine::supports_path(p)
-            && !rust_video::RustVideoEngine::supports_path(p)
+            && !rust_video::RustVideoEngine::can_play_pure_rust_now(p)
     }) {
         mpv_ffi::spawn_parallel_cold_start(initial_file.as_deref());
     }

@@ -77,6 +77,7 @@ pub struct HotPlaybackState {
     pub video_height: AtomicU32,
     pub audio_samplerate: AtomicU32,
     pub current_chapter: AtomicI64,
+    pub sub_delay_ms: AtomicI64,
     pub hq_mode: AtomicBool,
     pub audio_exclusive: AtomicBool,
     pub display_resample: AtomicBool,
@@ -107,6 +108,7 @@ impl HotPlaybackState {
             video_height: AtomicU32::new(0),
             audio_samplerate: AtomicU32::new(0),
             current_chapter: AtomicI64::new(-1),
+            sub_delay_ms: AtomicI64::new(0),
             hq_mode: AtomicBool::new(cfg.hq_mode),
             audio_exclusive: AtomicBool::new(cfg.audio_exclusive),
             display_resample: AtomicBool::new(cfg.display_resample),
@@ -585,6 +587,11 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"hr-seek", c"default");
             lib.set_option_cstr(handle, c"audio-pitch-correction", c"yes");
             lib.set_option_cstr(handle, c"sub-auto", c"fuzzy");
+            lib.set_option_cstr(
+                handle,
+                c"sub-file-paths",
+                c"Subs;Sub;subs;sub;Subtitles;subtitles",
+            );
             lib.set_option_cstr(handle, c"sub-font", c"Noto Sans SC");
             lib.set_option_cstr(handle, c"sub-font-size", c"46");
             lib.set_option_cstr(handle, c"sub-border-size", c"2.2");
@@ -1360,6 +1367,7 @@ impl MpvEngine {
         self.hot.is_paused.store(false, Ordering::Release);
         self.hot.eof_reached.store(false, Ordering::Relaxed);
         self.hot.current_chapter.store(-1, Ordering::Relaxed);
+        self.hot.sub_delay_ms.store(0, Ordering::Relaxed);
         self.hot
             .position_bits
             .store(0.0f64.to_bits(), Ordering::Relaxed);
@@ -1404,6 +1412,8 @@ impl MpvEngine {
                 .set_prop_cstr(self.handle.0, c"ytdl", if is_http { c"yes" } else { c"no" });
             self.lib
                 .command(self.handle.0, &["loadfile", path, "replace"]);
+            self.lib
+                .set_prop_double_async(self.handle.0, c"sub-delay", 0.0);
             self.lib.set_prop_flag_async(self.handle.0, c"pause", false);
         }
         set_display_keep_awake(!audio_only);
@@ -1482,6 +1492,35 @@ impl MpvEngine {
         unsafe {
             self.lib
                 .command(self.handle.0, &["sub-add", path, "select"]);
+        }
+    }
+
+    pub fn add_subtitle_auto(&self, path: &str) {
+        // SAFETY: Valid `mpv_handle`; registers external subtitle track (`auto` selects if none active).
+        unsafe {
+            self.lib.command(self.handle.0, &["sub-add", path, "auto"]);
+        }
+    }
+
+    pub fn adjust_sub_delay_ms(&self, delta_ms: i64) -> f64 {
+        let next_ms =
+            (self.hot.sub_delay_ms.load(Ordering::Relaxed) + delta_ms).clamp(-60_000, 60_000);
+        self.hot.sub_delay_ms.store(next_ms, Ordering::Relaxed);
+        let secs = (next_ms as f64) / 1000.0;
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"sub-delay", secs);
+        }
+        secs
+    }
+
+    pub fn reset_sub_delay(&self) {
+        self.hot.sub_delay_ms.store(0, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"sub-delay", 0.0);
         }
     }
 
@@ -1599,7 +1638,7 @@ impl MpvEngine {
     }
 
     pub fn set_speed(&self, speed: f64) {
-        let clamped = speed.clamp(0.25, 4.0);
+        let clamped = speed.clamp(0.20, 8.0);
         // SAFETY: Valid `mpv_handle`; zero-alloc async write.
         unsafe {
             self.lib
@@ -1926,6 +1965,30 @@ impl MediaBackend {
         }
     }
 
+    pub fn add_subtitle_auto(&self, path: &str) {
+        if let Self::Mpv(e) = self {
+            e.add_subtitle_auto(path);
+        }
+    }
+
+    #[must_use]
+    pub fn adjust_sub_delay_ms(&self, delta_ms: i64) -> Option<f64> {
+        match self {
+            Self::Mpv(e) => Some(e.adjust_sub_delay_ms(delta_ms)),
+            Self::RustAudio(_) | Self::RustVideo(_) => None,
+        }
+    }
+
+    pub fn reset_sub_delay(&self) -> bool {
+        match self {
+            Self::Mpv(e) => {
+                e.reset_sub_delay();
+                true
+            }
+            Self::RustAudio(_) | Self::RustVideo(_) => false,
+        }
+    }
+
     pub fn cycle_audio(&self, lang: UiLang) -> String {
         match self {
             Self::Mpv(e) => e.cycle_audio(lang),
@@ -1996,6 +2059,132 @@ pub fn scan_sibling_media(current_path: &str) -> Vec<String> {
         list.push(current_path.to_string());
     }
     list
+}
+
+const AUTO_SUB_EXTS: &[&str] = &["ass", "ssa", "srt", "vtt", "sub", "sup"];
+const SUB_SUBFOLDERS: &[&str] = &["Subs", "Sub", "subs", "sub", "Subtitles", "subtitles"];
+
+#[inline]
+fn is_matching_subtitle_stem(video_stem_lower: &str, candidate_stem_lower: &str) -> bool {
+    if video_stem_lower.is_empty() {
+        return false;
+    }
+    if candidate_stem_lower == video_stem_lower {
+        return true;
+    }
+    let Some(rest) = candidate_stem_lower.strip_prefix(video_stem_lower) else {
+        return false;
+    };
+    // Require an explicit delimiter (`E04.chs`, `E04_zh`, `E04-sc`, `E04 [SC]`) so `E04` never matches `E040`!
+    rest.bytes()
+        .next()
+        .is_some_and(|b| matches!(b, b'.' | b'_' | b'-' | b' ' | b'[' | b'('))
+}
+
+fn subtitle_priority_rank(path_str: &str) -> u8 {
+    let is_ass = Path::new(path_str)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ass") || e.eq_ignore_ascii_case("ssa"));
+    let lower = path_str.to_ascii_lowercase();
+    let is_zh = lower.contains("zh")
+        || lower.contains("chs")
+        || lower.contains("sc")
+        || lower.contains("chi");
+    match (is_zh, is_ass) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+/// Discovers matching external subtitle files in `<video_dir>` and `<video_dir>/Subs` (`Sub`, `Subtitles`)
+/// using `DirEntry::file_type()` (`0` per-file `stat` round-trips!), sorted with `.ass`/Chinese tracks first.
+#[must_use]
+pub fn find_matching_external_subtitles(video_path: &str) -> Vec<String> {
+    if video_path.is_empty() || video_path.contains("://") || is_audio_path(video_path) {
+        return Vec::new();
+    }
+    let p = Path::new(video_path);
+    let Some(dir) = p.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let stem_lower = stem.to_ascii_lowercase();
+    if stem_lower.is_empty() {
+        return Vec::new();
+    }
+
+    let mut found: Vec<String> = Vec::new();
+    let mut subdirs_to_scan: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if let Some(dname) = e.file_name().to_str()
+                    && SUB_SUBFOLDERS
+                        .iter()
+                        .any(|&sf| sf.eq_ignore_ascii_case(dname))
+                {
+                    subdirs_to_scan.push(e.path());
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let ep = e.path();
+            let Some(ext) = ep.extension().and_then(|x| x.to_str()) else {
+                continue;
+            };
+            if !AUTO_SUB_EXTS.iter().any(|&se| se.eq_ignore_ascii_case(ext)) {
+                continue;
+            }
+            let Some(c_stem) = ep.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_matching_subtitle_stem(&stem_lower, &c_stem.to_ascii_lowercase()) {
+                found.push(ep.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    for subdir in subdirs_to_scan {
+        if let Ok(entries) = std::fs::read_dir(&subdir) {
+            for e in entries.flatten() {
+                if !e.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let ep = e.path();
+                let Some(ext) = ep.extension().and_then(|x| x.to_str()) else {
+                    continue;
+                };
+                if !AUTO_SUB_EXTS.iter().any(|&se| se.eq_ignore_ascii_case(ext)) {
+                    continue;
+                }
+                let Some(c_stem) = ep.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if is_matching_subtitle_stem(&stem_lower, &c_stem.to_ascii_lowercase()) {
+                    found.push(ep.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    found.sort_by(|a, b| {
+        subtitle_priority_rank(a)
+            .cmp(&subtitle_priority_rank(b))
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+    found.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    found
 }
 
 /// # Safety
@@ -2073,6 +2262,21 @@ mod tests {
             query_optimal_demuxer_cache_for_path(Some(r"\\NAS01\Cinema\clip.mkv"));
         if remote_fwd == c"48MiB" {
             return Err("remote NAS tier must expand beyond 48MiB local cache");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_fuzzy_external_subtitle_discovery_and_boundary_safety() -> Result<(), &'static str> {
+        if !is_matching_subtitle_stem("e04", "e04")
+            || !is_matching_subtitle_stem("e04", "e04.zh-hans")
+            || !is_matching_subtitle_stem("e04", "e04_chs")
+            || !is_matching_subtitle_stem("e04", "e04 [sc]")
+        {
+            return Err("expected valid language-suffixed subtitle stems to match");
+        }
+        if is_matching_subtitle_stem("e04", "e040") || is_matching_subtitle_stem("e04", "e04b") {
+            return Err("E04 must NEVER falsely match E040 or E04b!");
         }
         Ok(())
     }
