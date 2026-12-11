@@ -79,8 +79,16 @@ impl<T, const N: usize> SpscRing<T, N> {
 
     #[inline]
     #[must_use]
+    pub fn len(&self) -> usize {
+        self.head
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.tail.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+        self.len() == 0
     }
 
     /// Enqueues `value` without locks or heap allocation. Returns `Err(value)` if the ring is full.

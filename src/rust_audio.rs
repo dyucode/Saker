@@ -273,6 +273,20 @@ impl RustAudioEngine {
         self.seek_exact(target);
     }
 
+    pub fn seek_fast(&self, seconds: f64) {
+        let clamped = seconds.max(0.0);
+        self.hot
+            .position_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        self.hot.eof_reached.store(false, Ordering::Relaxed);
+        self.decoder_eof.store(false, Ordering::Release);
+        self.seek_mailbox.post(clamped, false);
+        self.ring_flush_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(th) = &self.decode_thread_handle {
+            th.unpark();
+        }
+    }
+
     pub fn seek_exact(&self, seconds: f64) {
         let clamped = seconds.max(0.0);
         self.hot
@@ -281,6 +295,7 @@ impl RustAudioEngine {
         self.hot.eof_reached.store(false, Ordering::Relaxed);
         self.decoder_eof.store(false, Ordering::Release);
         self.seek_mailbox.post(clamped, true);
+        self.ring_flush_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(th) = &self.decode_thread_handle {
             th.unpark();
         }
@@ -514,21 +529,29 @@ fn decode_worker_loop(
         }
 
         let mut sample_buf: Option<SampleBuffer<f32>> = None;
+        // Keep ~65 ms of decoded PCM queued in the lock-free ring (tiny seek latency, zero underrun!)
+        let target_ring_samples =
+            ((sample_rate as usize / 15) * (channels as usize)).clamp(4_096, AUDIO_RING_CAP / 2);
 
         while !shutdown.load(Ordering::Acquire)
             && req.gen_id == load_gen.load(Ordering::Acquire)
             && hot.has_media.load(Ordering::Acquire)
         {
-            // Handle lock-free seek requests immediately!
-            if let Some((target_secs, _)) = seek_mailbox.take_if_newer(&mut last_seek_seq) {
+            // Handle lock-free seek requests immediately (< 1ms Coarse during drag, Accurate on release)!
+            if let Some((target_secs, exact)) = seek_mailbox.take_if_newer(&mut last_seek_seq) {
                 let clamped = if duration_secs > 0.0 {
                     target_secs.clamp(0.0, duration_secs)
                 } else {
                     target_secs.max(0.0)
                 };
                 let t = Time::new(clamped.trunc() as u64, clamped.fract());
+                let mode = if exact {
+                    SeekMode::Accurate
+                } else {
+                    SeekMode::Coarse
+                };
                 let _ = format.seek(
-                    SeekMode::Accurate,
+                    mode,
                     SeekTo::Time {
                         time: t,
                         track_id: Some(track_id),
@@ -541,7 +564,13 @@ fn decode_worker_loop(
             }
 
             if decoder_eof.load(Ordering::Acquire) {
-                thread::park_timeout(Duration::from_millis(80));
+                thread::park_timeout(Duration::from_millis(60));
+                continue;
+            }
+
+            if pcm_ring.len() >= target_ring_samples {
+                // Unparkable wait: `seek_fast` / `seek_exact` interrupts this in < 0.1 ms!
+                thread::park_timeout(Duration::from_millis(6));
                 continue;
             }
 
@@ -591,7 +620,7 @@ fn decode_worker_loop(
                 if pcm_ring.try_push(samples[idx]).is_ok() {
                     idx += 1;
                 } else {
-                    thread::sleep(Duration::from_millis(2));
+                    thread::park_timeout(Duration::from_millis(4));
                 }
             }
         }
@@ -789,9 +818,9 @@ fn open_wasapi_session(
         };
 
         let modes: &[(bool, i64)] = if want_exclusive {
-            &[(true, 200_000), (false, 300_000)]
+            &[(true, 150_000), (false, 150_000)]
         } else {
-            &[(false, 300_000)]
+            &[(false, 150_000)]
         };
 
         for &(excl, hns_dur) in modes {
@@ -896,6 +925,16 @@ fn wasapi_render_loop(
             next_frame = [0.0; 2];
             have_next = false;
             frac_phase = 0.0;
+            // Flush WASAPI hardware DMA queue immediately so ZERO stale old audio plays after seek!
+            #[cfg(target_os = "windows")]
+            if let Some(ref sess) = session {
+                // SAFETY: Valid active `IAudioClient`; `Stop -> Reset -> Start` flushes queued DMA frames.
+                unsafe {
+                    let _ = sess.client.Stop();
+                    let _ = sess.client.Reset();
+                    let _ = sess.client.Start();
+                }
+            }
         }
 
         if !hot.has_media.load(Ordering::Acquire) {

@@ -2156,11 +2156,7 @@ impl PlayerView {
                     eng.hot()
                         .position_bits
                         .store(target.to_bits(), Ordering::Relaxed);
-                    if self.snapshot.is_audio_only {
-                        eng.seek_exact(target);
-                    } else {
-                        eng.seek_fast(target);
-                    }
+                    eng.seek_fast(target);
                 }
             }
         }

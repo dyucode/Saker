@@ -1772,7 +1772,7 @@ impl MediaBackend {
     pub fn seek_fast(&self, seconds: f64) {
         match self {
             Self::Mpv(e) => e.seek_fast(seconds),
-            Self::RustAudio(e) => e.seek_exact(seconds),
+            Self::RustAudio(e) => e.seek_fast(seconds),
         }
     }
 
