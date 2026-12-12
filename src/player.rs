@@ -1964,20 +1964,34 @@ impl MediaBackend {
     }
 
     pub fn select_sub_track(&self, id: i64) {
-        if let Self::Mpv(e) = self {
-            e.select_sub_track(id);
+        match self {
+            Self::Mpv(e) => e.select_sub_track(id),
+            Self::RustVideo(e) => e.select_sub_track(id),
+            Self::RustAudio(_) => {}
         }
     }
 
-    pub fn add_subtitle(&self, path: &str) {
-        if let Self::Mpv(e) = self {
-            e.add_subtitle(path);
+    /// Loads and selects an external subtitle. Returns `true` if handled natively; `false` if
+    /// the subtitle format (e.g. `.sup`/`.sub` bitmap) requires switching to `MpvEngine`.
+    pub fn add_subtitle(&self, path: &str) -> bool {
+        match self {
+            Self::Mpv(e) => {
+                e.add_subtitle(path);
+                true
+            }
+            Self::RustVideo(e) => e.add_subtitle(path),
+            Self::RustAudio(_) => false,
         }
     }
 
-    pub fn add_subtitle_auto(&self, path: &str) {
-        if let Self::Mpv(e) = self {
-            e.add_subtitle_auto(path);
+    pub fn add_subtitle_auto(&self, path: &str) -> bool {
+        match self {
+            Self::Mpv(e) => {
+                e.add_subtitle_auto(path);
+                true
+            }
+            Self::RustVideo(e) => e.add_subtitle_auto(path),
+            Self::RustAudio(_) => false,
         }
     }
 
@@ -1991,7 +2005,8 @@ impl MediaBackend {
     pub fn adjust_sub_delay_ms(&self, delta_ms: i64) -> Option<f64> {
         match self {
             Self::Mpv(e) => Some(e.adjust_sub_delay_ms(delta_ms)),
-            Self::RustAudio(_) | Self::RustVideo(_) => None,
+            Self::RustVideo(e) => Some(e.adjust_sub_delay_ms(delta_ms)),
+            Self::RustAudio(_) => None,
         }
     }
 
@@ -2001,7 +2016,11 @@ impl MediaBackend {
                 e.reset_sub_delay();
                 true
             }
-            Self::RustAudio(_) | Self::RustVideo(_) => false,
+            Self::RustVideo(e) => {
+                e.reset_sub_delay();
+                true
+            }
+            Self::RustAudio(_) => false,
         }
     }
 
@@ -2018,9 +2037,24 @@ impl MediaBackend {
     pub fn cycle_subtitle(&self, lang: UiLang) -> String {
         match self {
             Self::Mpv(e) => e.cycle_subtitle(lang),
-            Self::RustAudio(_) | Self::RustVideo(_) => {
-                lang.tr("字幕：关闭", "Subtitles: Off").into()
-            }
+            Self::RustVideo(e) => e.cycle_subtitle(lang),
+            Self::RustAudio(_) => lang.tr("字幕：关闭", "Subtitles: Off").into(),
+        }
+    }
+
+    #[must_use]
+    pub fn subtitle_state_gens(&self) -> (u64, u64) {
+        match self {
+            Self::RustVideo(e) => (e.subtitle_cue_gen(), e.subtitle_tracks_gen()),
+            Self::Mpv(_) | Self::RustAudio(_) => (0, 0),
+        }
+    }
+
+    #[must_use]
+    pub fn active_subtitle_cues(&self) -> Vec<crate::rust_subtitle::ActiveSubtitleCue> {
+        match self {
+            Self::RustVideo(e) => e.active_subtitle_cues(),
+            Self::Mpv(_) | Self::RustAudio(_) => Vec::new(),
         }
     }
 

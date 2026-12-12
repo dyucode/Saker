@@ -33,6 +33,7 @@ use crate::rust_audio::{
     AUDIO_RING_CAP, MasterAudioClock, TaggedAudioFrame, wasapi_render_loop_shared,
 };
 use crate::rust_demux::RustDemuxer;
+use crate::rust_subtitle::{ActiveSubtitleCue, RustSubtitleManager, is_native_text_subtitle_path};
 use crate::storage::{SakerConfig, UiLang};
 use crate::video_host::{
     MmcssGuard, ProcessMetricsSampler, ThreadQoS, WakeSignal, set_current_thread_qos,
@@ -312,6 +313,7 @@ pub struct RustVideoEngine {
     dropped_frames: Arc<AtomicI64>,
     av_sync_bits: Arc<AtomicU64>,
     needs_mpv_fallback: Arc<AtomicBool>,
+    subtitles: Arc<RustSubtitleManager>,
     metrics: Mutex<ProcessMetricsSampler>,
     video_thread_handle: Option<Thread>,
     video_thread: Option<JoinHandle<()>>,
@@ -324,11 +326,12 @@ impl RustVideoEngine {
         RustDemuxer::supports_path(path)
     }
 
-    /// Smart Stage 1 Dual-Engine Fast-Lane Selector:
-    /// Runs 100% Pure-Rust (`0` `libmpv-2.dll`!) for standard MP4/MOV/MKV/WebM videos, while
-    /// seamlessly routing files with embedded ASS/PGS subtitles, sibling external subtitles, or
-    /// `DTS-HD / TrueHD` bitstream audio to the full-compatibility subtitle engine until Stage 3
-    /// pure-Rust subtitle rasterization lands!
+    /// Smart Stage 3 Dual-Engine Fast-Lane Selector:
+    /// Runs 100% Pure-Rust (`0` `libmpv-2.dll`!) for standard MP4/MOV/MKV/WebM videos INCLUDING
+    /// embedded MKV text subtitles (`S_TEXT/ASS`, `S_TEXT/SSA`, `S_TEXT/UTF8`, `S_TEXT/WEBVTT`)
+    /// AND external text subtitles (`.srt`, `.vtt`, `.ass`, `.ssa`)!
+    /// Routes seamlessly to `MpvEngine` only for bitmap subtitles (`PGS / VobSub / .sup / .sub`)
+    /// or cinema bitstream audio (`DTS-HD / TrueHD`).
     #[must_use]
     pub fn can_play_pure_rust_now(path: &str) -> bool {
         if !Self::supports_path(path) {
@@ -338,7 +341,9 @@ impl RustVideoEngine {
             return false;
         }
         if crate::mmap_io::is_local_fixed_drive(Path::new(path))
-            && !crate::player::find_matching_external_subtitles(path).is_empty()
+            && crate::player::find_matching_external_subtitles(path)
+                .iter()
+                .any(|sp| !is_native_text_subtitle_path(sp))
         {
             return false;
         }
@@ -382,6 +387,7 @@ impl RustVideoEngine {
         let dropped_frames = Arc::new(AtomicI64::new(0));
         let av_sync_bits = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
         let needs_mpv_fallback = Arc::new(AtomicBool::new(false));
+        let subtitles = Arc::new(RustSubtitleManager::new(wake_tx.clone()));
 
         // Thread 1: Unified Single-Stream D3D11 Hardware Video + Interleaved Audio Demux/Decode/Flip Presenter
         let v_hot = hot.clone();
@@ -402,6 +408,7 @@ impl RustVideoEngine {
         let v_dropped = dropped_frames.clone();
         let v_avsync = av_sync_bits.clone();
         let v_fallback = needs_mpv_fallback.clone();
+        let v_subs = subtitles.clone();
         let v_wake = wake_tx.clone();
         let video_thread = thread::Builder::new()
             .name("saker-rust-vdec".into())
@@ -427,6 +434,7 @@ impl RustVideoEngine {
                     &v_dropped,
                     &v_avsync,
                     &v_fallback,
+                    &v_subs,
                     &v_wake,
                 );
             })
@@ -481,6 +489,7 @@ impl RustVideoEngine {
             dropped_frames,
             av_sync_bits,
             needs_mpv_fallback,
+            subtitles,
             metrics: Mutex::new(ProcessMetricsSampler::new()),
             video_thread_handle,
             video_thread,
@@ -494,8 +503,8 @@ impl RustVideoEngine {
         self.video_seek_mailbox.reset();
         self.rendered_frames.store(0, Ordering::Relaxed);
         self.dropped_frames.store(0, Ordering::Relaxed);
-
         let resume = start_secs.filter(|&p| p >= 5.0);
+        self.subtitles.reset_for_video(path, resume.unwrap_or(0.0));
         self.hot.has_media.store(true, Ordering::Release);
         self.hot.is_audio_only.store(false, Ordering::Release);
         self.hot.is_paused.store(false, Ordering::Release);
@@ -535,6 +544,7 @@ impl RustVideoEngine {
     pub fn stop_playback(&self) {
         self.load_gen.fetch_add(1, Ordering::AcqRel);
         self.video_seek_mailbox.reset();
+        self.subtitles.clear();
         *self.video_load_req.lock() = None;
         self.hot.has_media.store(false, Ordering::SeqCst);
         self.hot.is_paused.store(true, Ordering::SeqCst);
@@ -548,6 +558,7 @@ impl RustVideoEngine {
     pub fn stop_for_exit(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.load_gen.fetch_add(1, Ordering::AcqRel);
+        self.subtitles.clear();
         self.hot.is_paused.store(true, Ordering::SeqCst);
         self.active_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(th) = &self.video_thread_handle {
@@ -660,7 +671,53 @@ impl RustVideoEngine {
 
     #[must_use]
     pub fn query_tracks(&self) -> Vec<MediaTrack> {
-        self.cold.lock().tracks.clone()
+        let mut out = self.cold.lock().tracks.clone();
+        out.extend(self.subtitles.query_media_tracks());
+        out
+    }
+
+    pub fn select_sub_track(&self, id: i64) {
+        self.subtitles.select_track(id);
+    }
+
+    #[must_use]
+    pub fn add_subtitle(&self, path: &str) -> bool {
+        self.subtitles.add_external_file(path, true).is_ok()
+    }
+
+    #[must_use]
+    pub fn add_subtitle_auto(&self, path: &str) -> bool {
+        self.subtitles.add_external_file(path, false).is_ok()
+    }
+
+    pub fn cycle_subtitle(&self, lang: UiLang) -> String {
+        self.subtitles.cycle_track(lang)
+    }
+
+    #[must_use]
+    pub fn adjust_sub_delay_ms(&self, delta_ms: i64) -> f64 {
+        self.subtitles.adjust_delay_ms(delta_ms)
+    }
+
+    pub fn reset_sub_delay(&self) {
+        self.subtitles.reset_delay();
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn subtitle_cue_gen(&self) -> u64 {
+        self.subtitles.cue_gen()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn subtitle_tracks_gen(&self) -> u64 {
+        self.subtitles.tracks_gen()
+    }
+
+    #[must_use]
+    pub fn active_subtitle_cues(&self) -> Vec<ActiveSubtitleCue> {
+        self.subtitles.snapshot_active_cues()
     }
 
     #[must_use]
@@ -2399,6 +2456,7 @@ fn video_decode_present_loop(
     dropped_frames: &Arc<AtomicI64>,
     av_sync_bits: &Arc<AtomicU64>,
     needs_mpv_fallback: &Arc<AtomicBool>,
+    subtitles: &Arc<RustSubtitleManager>,
     wake_tx: &Sender<WakeSignal>,
 ) {
     #[cfg(not(target_os = "windows"))]
@@ -2423,6 +2481,7 @@ fn video_decode_present_loop(
             dropped_frames,
             av_sync_bits,
             needs_mpv_fallback,
+            subtitles,
             wake_tx,
         );
     }
@@ -2762,6 +2821,7 @@ fn video_decode_present_loop(
                                 active_epoch.store(cur_epoch, Ordering::Release);
                                 pending_epoch_publish = false;
                             }
+                            subtitles.notify_seek(last_valid_video_pts);
                             post_seek_grace_frames = 4;
                         }
                     } else {
@@ -2793,6 +2853,7 @@ fn video_decode_present_loop(
                             silent_base_pts = landed_s;
                             silent_wall_origin = Instant::now();
                             last_sample = Some(s);
+                            subtitles.sync_for_time(landed_s);
                             post_seek_grace_frames = 4;
                         }
                     }
@@ -2815,6 +2876,7 @@ fn video_decode_present_loop(
                                 silent_base_pts = pts_s;
                                 silent_wall_origin = Instant::now();
                                 last_sample = Some(s);
+                                subtitles.sync_for_time(pts_s);
                                 let _ = wake_tx.try_send(WakeSignal::StateChanged);
                             }
                         }
@@ -3039,6 +3101,7 @@ fn video_decode_present_loop(
                 post_seek_grace_frames = post_seek_grace_frames.saturating_sub(1);
                 hot.position_bits
                     .store(frame_pts.to_bits(), Ordering::Relaxed);
+                let _ = subtitles.sync_for_time(frame_pts);
                 last_sample = Some(sample);
             }
         }

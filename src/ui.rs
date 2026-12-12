@@ -316,6 +316,11 @@ pub struct PlayerView {
     last_default_audio_endpoint: Option<String>,
     pending_audio_reprobe: Option<(Instant, u8)>,
 
+    // Stage 3: Pure-Rust DirectWrite native subtitle overlay state (`0` wakeups when unchanged!)
+    active_sub_cues: Vec<crate::rust_subtitle::ActiveSubtitleCue>,
+    last_sub_cue_gen: u64,
+    last_sub_tracks_gen: u64,
+
     // Draggable Stats for Nerds state + lock-free cache-padded telemetry rings + right-click anchor
     stats_pos: (f32, f32),
     is_dragging_stats: bool,
@@ -464,6 +469,9 @@ impl PlayerView {
             last_default_audio_endpoint: crate::video_host::query_default_audio_render_endpoint_id(
             ),
             pending_audio_reprobe: None,
+            active_sub_cues: Vec::new(),
+            last_sub_cue_gen: 0,
+            last_sub_tracks_gen: 0,
             stats_pos: (14.0, 44.0),
             is_dragging_stats: false,
             stats_drag_anchor: (0.0, 0.0),
@@ -694,6 +702,23 @@ impl PlayerView {
                                     // Flash HW+ / HDR10 / HQ top badges for 2.6s once video stream metadata is live!
                                     view.flash_top_badges();
                                 }
+                            }
+
+                            if !hot_audio {
+                                let (sub_cue_g, sub_tr_g) = eng.subtitle_state_gens();
+                                if sub_cue_g != view.last_sub_cue_gen {
+                                    view.last_sub_cue_gen = sub_cue_g;
+                                    view.active_sub_cues = eng.active_subtitle_cues();
+                                    changed = true;
+                                }
+                                if sub_tr_g != view.last_sub_tracks_gen {
+                                    view.last_sub_tracks_gen = sub_tr_g;
+                                    view.tracks = eng.query_tracks();
+                                    changed = true;
+                                }
+                            } else if !view.active_sub_cues.is_empty() {
+                                view.active_sub_cues.clear();
+                                changed = true;
                             }
 
                             if !hot_audio
@@ -1173,9 +1198,13 @@ impl PlayerView {
                                 .eq_ignore_ascii_case(&expected_path)
                             && let Some(cur_eng) = view.engine()
                         {
-                            let target_eng = if matches!(cur_eng, MediaBackend::RustVideo(_)) {
-                                // NAS SMB video had external subtitles in folder / `Subs/`:
-                                // seamlessly hot-switch to full subtitle pipeline at live position!
+                            let needs_bitmap_mpv = matches!(cur_eng, MediaBackend::RustVideo(_))
+                                && ext_subs.iter().any(|sp| {
+                                    !crate::rust_subtitle::is_native_text_subtitle_path(sp)
+                                });
+                            let target_eng = if needs_bitmap_mpv {
+                                // Bitmap external subtitle (`.sup` / `.sub` / `.idx`): seamlessly
+                                // hand off to full-compat subtitle pipeline at live position!
                                 let live_pos = view.snapshot.position;
                                 drop(cur_eng);
                                 if let Some(mpv_eng) =
@@ -1195,12 +1224,16 @@ impl PlayerView {
                             if let Some(sub_eng) = target_eng {
                                 for (si, sp) in ext_subs.iter().enumerate() {
                                     if si == 0 {
-                                        sub_eng.add_subtitle(sp);
+                                        let _ = sub_eng.add_subtitle(sp);
                                     } else {
-                                        sub_eng.add_subtitle_auto(sp);
+                                        let _ = sub_eng.add_subtitle_auto(sp);
                                     }
                                 }
                                 view.tracks = sub_eng.query_tracks();
+                                let (cg, tg) = sub_eng.subtitle_state_gens();
+                                view.last_sub_cue_gen = cg;
+                                view.last_sub_tracks_gen = tg;
+                                view.active_sub_cues = sub_eng.active_subtitle_cues();
                                 cx.notify();
                             }
                         }
@@ -1213,6 +1246,9 @@ impl PlayerView {
 
         self.chapters.clear();
         self.tracks.clear();
+        self.active_sub_cues.clear();
+        self.last_sub_cue_gen = 0;
+        self.last_sub_tracks_gen = 0;
         self.active_popover = ActivePopover::None;
         self.drawer_open = false;
         let _ = eng.sync_snapshot(&mut self.snapshot);
@@ -1664,9 +1700,10 @@ impl PlayerView {
             return;
         };
         let s = file_path.to_string_lossy().into_owned();
-        let active_engine = if matches!(engine, MediaBackend::RustVideo(_))
+        let needs_mpv_switch = matches!(engine, MediaBackend::RustVideo(_))
             && !self.snapshot.file_path.is_empty()
-        {
+            && (is_audio_track || !crate::rust_subtitle::is_native_text_subtitle_path(&s));
+        let active_engine = if needs_mpv_switch {
             let cur_media = self.snapshot.file_path.to_string();
             let cur_pos = self.snapshot.position;
             drop(engine);
@@ -1686,7 +1723,11 @@ impl PlayerView {
             if is_audio_track {
                 eng.add_audio_track(&s);
             } else {
-                eng.add_subtitle(&s);
+                let _ = eng.add_subtitle(&s);
+                let (cg, tg) = eng.subtitle_state_gens();
+                self.last_sub_cue_gen = cg;
+                self.last_sub_tracks_gen = tg;
+                self.active_sub_cues = eng.active_subtitle_cues();
             }
             self.tracks = eng.query_tracks();
             let name = file_path
@@ -5468,6 +5509,145 @@ impl PlayerView {
     }
 
     // =========================================================================
+    // Stage 3: Pure-Rust DirectWrite Crisp Vector Subtitle Overlay (`0` extra GPU passes!)
+    // =========================================================================
+    fn render_native_subtitle_overlay(
+        &self,
+        window: &Window,
+        show_video_chrome: bool,
+    ) -> impl IntoElement {
+        use crate::rust_subtitle::SubtitleAlign;
+
+        let vp = window.viewport_size();
+        let win_h = f32::from(vp.height).max(240.0);
+        let win_w = f32::from(vp.width).max(320.0);
+        let base_font_px = (win_h * 0.044).clamp(16.0, 44.0);
+        let bottom_margin = if show_video_chrome {
+            if self.is_pip { 78.0 } else { 116.0 }
+        } else if self.is_pip {
+            16.0
+        } else {
+            36.0
+        };
+        let top_margin = if show_video_chrome { 54.0 } else { 24.0 };
+        let max_line_w = (win_w * 0.88).max(240.0);
+
+        let top_cues: Vec<_> = self
+            .active_sub_cues
+            .iter()
+            .filter(|c| c.align.is_top())
+            .cloned()
+            .collect();
+        let mid_cues: Vec<_> = self
+            .active_sub_cues
+            .iter()
+            .filter(|c| c.align.is_middle())
+            .cloned()
+            .collect();
+        let bot_cues: Vec<_> = self
+            .active_sub_cues
+            .iter()
+            .filter(|c| !c.align.is_top() && !c.align.is_middle())
+            .cloned()
+            .collect();
+
+        let render_cue_pill =
+            |cue: crate::rust_subtitle::ActiveSubtitleCue, fpx: f32, max_w: f32| {
+                let text_col = cue.color_rgb.map_or(rgb(0x00FA_FBFD), rgb);
+                let align_row = match cue.align {
+                    SubtitleAlign::TopLeft | SubtitleAlign::MidLeft | SubtitleAlign::BottomLeft => {
+                        div().w_full().flex().justify_start()
+                    }
+                    SubtitleAlign::TopRight
+                    | SubtitleAlign::MidRight
+                    | SubtitleAlign::BottomRight => div().w_full().flex().justify_end(),
+                    SubtitleAlign::TopCenter
+                    | SubtitleAlign::MidCenter
+                    | SubtitleAlign::BottomCenter => div().w_full().flex().justify_center(),
+                };
+                let pill_lines: Vec<String> = cue.text.lines().map(ToString::to_string).collect();
+                let mut pill = div()
+                    .max_w(px(max_w))
+                    .px(px((fpx * 0.42).clamp(8.0, 18.0)))
+                    .py(px((fpx * 0.16).clamp(3.0, 8.0)))
+                    .rounded(px(6.0))
+                    .bg(rgba(0x0608_0EB8))
+                    .shadow(subtle_shadow())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(2.0));
+                for line in pill_lines {
+                    let mut line_el = div()
+                        .text_size(px(fpx))
+                        .line_height(px(fpx * 1.28))
+                        .font_weight(if cue.bold {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::SEMIBOLD
+                        })
+                        .text_color(text_col);
+                    if cue.italic {
+                        line_el = line_el.italic();
+                    }
+                    pill = pill.child(line_el.child(SharedString::from(line)));
+                }
+                align_row.child(pill)
+            };
+
+        div()
+            .absolute()
+            .inset_0()
+            .when(!top_cues.is_empty(), |root| {
+                let mut col = div()
+                    .absolute()
+                    .top(px(top_margin))
+                    .left(px(28.0))
+                    .right(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0));
+                for c in top_cues {
+                    col = col.child(render_cue_pill(
+                        c,
+                        (base_font_px * 0.88).max(14.0),
+                        max_line_w,
+                    ));
+                }
+                root.child(col)
+            })
+            .when(!mid_cues.is_empty(), |root| {
+                let mut col = div()
+                    .absolute()
+                    .inset_0()
+                    .px(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0));
+                for c in mid_cues {
+                    col = col.child(render_cue_pill(c, base_font_px, max_line_w));
+                }
+                root.child(col)
+            })
+            .when(!bot_cues.is_empty(), |root| {
+                let mut col = div()
+                    .absolute()
+                    .bottom(px(bottom_margin))
+                    .left(px(28.0))
+                    .right(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0));
+                for c in bot_cues {
+                    col = col.child(render_cue_pill(c, base_font_px, max_line_w));
+                }
+                root.child(col)
+            })
+    }
+
+    // =========================================================================
     // Anchored Parallel Tracks & Speed Popover (Side-by-Side Subtitles | Audio + Speed)
     // =========================================================================
     fn render_tracks_popover(
@@ -5614,6 +5794,11 @@ impl PlayerView {
                                                     if let Some(eng) = this.engine() {
                                                         eng.select_sub_track(0);
                                                         this.tracks = eng.query_tracks();
+                                                        let (cg, tg) = eng.subtitle_state_gens();
+                                                        this.last_sub_cue_gen = cg;
+                                                        this.last_sub_tracks_gen = tg;
+                                                        this.active_sub_cues =
+                                                            eng.active_subtitle_cues();
                                                     }
                                                     this.active_popover = ActivePopover::None;
                                                     let msg = this
@@ -5656,6 +5841,11 @@ impl PlayerView {
                                                     if let Some(eng) = this.engine() {
                                                         eng.select_sub_track(id);
                                                         this.tracks = eng.query_tracks();
+                                                        let (cg, tg) = eng.subtitle_state_gens();
+                                                        this.last_sub_cue_gen = cg;
+                                                        this.last_sub_tracks_gen = tg;
+                                                        this.active_sub_cues =
+                                                            eng.active_subtitle_cues();
                                                     }
                                                     this.active_popover = ActivePopover::None;
                                                     cx.stop_propagation();
@@ -7971,7 +8161,8 @@ impl Render for PlayerView {
             && window.is_fullscreen()
             && !show_video_chrome
             && !self.show_stats
-            && self.osd.is_none();
+            && self.osd.is_none()
+            && self.active_sub_cues.is_empty();
 
         let move_listener = cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
             // Direct 1:1 Win32 `SetWindowPos` dragging on the video canvas (Windowed, Maximized & PiP)
@@ -8313,6 +8504,9 @@ impl Render for PlayerView {
                             }),
                         ),
                 )
+                .when(!self.active_sub_cues.is_empty(), |v| {
+                    v.child(self.render_native_subtitle_overlay(window, show_video_chrome))
+                })
                 .when(show_video_chrome || self.chrome_alpha > 0.01, |v| {
                     v.child(self.render_video_osc(window, cx))
                 })

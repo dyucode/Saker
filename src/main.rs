@@ -12,6 +12,7 @@ mod player;
 mod ring_buffer;
 mod rust_audio;
 mod rust_demux;
+mod rust_subtitle;
 mod rust_video;
 mod single_instance;
 mod storage;

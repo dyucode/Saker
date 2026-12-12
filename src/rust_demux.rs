@@ -2307,10 +2307,23 @@ fn is_mf_unsupported_cinema_audio(codec_lower: &str) -> bool {
         || codec_lower.contains("mlp")
 }
 
-/// Sub-2ms header-only probe checking whether `path` contains embedded subtitle tracks
-/// (`ASS / SSA / SRT / PGS / VobSub / TX3G`) or cinema bitstream audio (`DTS-HD / TrueHD`)
-/// that should route directly to the full-compatibility subtitle/bitstream pipeline until
-/// Stage 3 pure-Rust subtitle rasterization lands.
+#[inline]
+fn is_pure_rust_text_subtitle_codec(codec: &str) -> bool {
+    codec.eq_ignore_ascii_case("S_TEXT/UTF8")
+        || codec.eq_ignore_ascii_case("S_TEXT/ASS")
+        || codec.eq_ignore_ascii_case("S_TEXT/SSA")
+        || codec.eq_ignore_ascii_case("S_TEXT/WEBVTT")
+        || codec.eq_ignore_ascii_case("utf8")
+        || codec.eq_ignore_ascii_case("srt")
+        || codec.eq_ignore_ascii_case("ass")
+        || codec.eq_ignore_ascii_case("ssa")
+        || codec.eq_ignore_ascii_case("vtt")
+}
+
+/// Sub-2ms header-only probe checking whether `path` contains bitmap subtitle tracks
+/// (`PGS / VobSub / DVDSub`) or cinema bitstream audio (`DTS-HD / TrueHD`) that require
+/// the full-compatibility pipeline, while allowing pure-Rust text subtitles (`ASS / SSA / SRT / VTT`)
+/// to fly on `RustVideoEngine` (`0` `libmpv-2.dll`!).
 ///
 /// Issues **at most 1–2 small header reads (`<= 128 KiB`)** and **`0` `mmap` calls**, so even
 /// multi-gigabyte 4K NAS SMB files probe in milliseconds with zero page-fault stalls!
@@ -2464,7 +2477,9 @@ fn probe_mkv_header_requires_compat(path: &str) -> bool {
         }
     }
 
-    !sub_tracks.is_empty()
+    sub_tracks
+        .iter()
+        .any(|s| !is_pure_rust_text_subtitle_codec(&s.codec_name))
         || audio_tracks
             .iter()
             .any(|a| is_mf_unsupported_cinema_audio(&a.codec_name))
@@ -2653,10 +2668,8 @@ mod tests {
             return Err("Pure H.264 MP4 without subtitles must stay on pure-Rust fast-lane!");
         }
         let nas_sub_mkv = r"\\192.168.0.99\Movie\E04.mkv";
-        if Path::new(nas_sub_mkv).exists() && !probe_container_requires_full_compat(nas_sub_mkv) {
-            return Err(
-                "NAS E04.mkv with embedded ASS track must be detected for subtitle routing!",
-            );
+        if Path::new(nas_sub_mkv).exists() && probe_container_requires_full_compat(nas_sub_mkv) {
+            return Err("NAS E04.mkv with embedded S_TEXT/ASS now runs 100% pure-Rust in Stage 3!");
         }
         let nas_pure_mp4 = r"\\192.168.0.99\Movie\E04 (high).mp4";
         if Path::new(nas_pure_mp4).exists() && probe_container_requires_full_compat(nas_pure_mp4) {
