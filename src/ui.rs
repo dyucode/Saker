@@ -542,8 +542,7 @@ impl PlayerView {
             post_seek_quiet_until: None,
             is_dragging_volume: false,
             last_audio_hotplug_gen: crate::video_host::device_change_gen(),
-            last_default_audio_endpoint: crate::video_host::query_default_audio_render_endpoint_id(
-            ),
+            last_default_audio_endpoint: None,
             pending_audio_reprobe: None,
             active_sub_cues: Vec::new(),
             sub_layout_cache: CachedSubtitleLayout::default(),
@@ -591,6 +590,26 @@ impl PlayerView {
                 })
                 .await;
             }
+        })
+        .detach();
+
+        // Populate initial Windows Core Audio default endpoint asynchronously after first paint
+        // so Welcome Screen cold launch avoids synchronous COM `MMDeviceEnumerator` startup latency.
+        let ep_win = win_handle;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let ep = cx
+                .background_executor()
+                .spawn(async { crate::video_host::query_default_audio_render_endpoint_id() })
+                .await;
+            let _ = update_view_safe(ep_win, &this, cx, |view, _| {
+                if view.last_default_audio_endpoint.is_none() {
+                    view.last_default_audio_endpoint = ep;
+                }
+            })
+            .await;
         })
         .detach();
 

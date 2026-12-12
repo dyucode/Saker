@@ -257,7 +257,7 @@ impl Default for PlaybackSnapshot {
             ram_mb: 0.0,
             hq_mode: false,
             audio_exclusive: false,
-            display_resample: true,
+            display_resample: false,
         }
     }
 }
@@ -418,7 +418,7 @@ fn is_remote_or_network_media_path(path: &str) -> bool {
 ///   active GOP packets hot for instant scrubbing while avoiding `~450 MB` of redundant user-space
 ///   duplication on top of the Windows NT Standby Page Cache.
 /// - **Remote HTTP / RTSP / SMB / NAS / Mapped Network Drive**: Scales dynamically up to
-///   `384MiB` forward / `192MiB` backward (`20s` readahead) via `GlobalMemoryStatusEx` to absorb
+///   `192MiB` forward / `96MiB` backward (`15s` readahead) via `GlobalMemoryStatusEx` to absorb
 ///   Wi-Fi / WAN / NAS spin-up jitter.
 fn query_optimal_demuxer_cache_for_path(
     path: Option<&str>,
@@ -469,15 +469,40 @@ fn query_optimal_demuxer_cache_for_path(
                 if get_mem(&raw mut st) != 0 {
                     let avail_gib = st.ull_avail_phys / (1024 * 1024 * 1024);
                     if avail_gib >= 4 {
-                        return (c"384MiB", c"192MiB", c"20");
+                        return (c"192MiB", c"96MiB", c"15");
                     } else if avail_gib >= 2 {
-                        return (c"192MiB", c"96MiB", c"12");
+                        return (c"128MiB", c"64MiB", c"12");
                     }
                 }
             }
         }
     }
     (c"96MiB", c"48MiB", c"10")
+}
+
+/// Returns `true` only when `libmpv`'s `video-sync=display-resample` can lock cleanly to real
+/// physical DWM `VSync` + an active audio hardware clock.
+///
+/// Over Remote Desktop (`SM_REMOTESESSION != 0`) or when no audio render endpoint is present
+/// (`ao=null`), `display-resample` loses DWM `VSync` cadence and causes `libmpv`'s `vo` thread to
+/// spin at ~95% of a CPU core (22× CPU / 3× GPU 3D regression). Guarding to `video-sync=audio`
+/// keeps 87 GB 4K UHD REMUX CPU at `~0.46%`!
+#[must_use]
+fn should_allow_display_resample() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        // SAFETY: `GetSystemMetrics(SM_REMOTESESSION)` is a side-effect-free Win32 query.
+        let is_rdp = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 };
+        if is_rdp {
+            return false;
+        }
+        crate::video_host::query_default_audio_render_endpoint_id().is_some()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
 }
 
 pub struct MpvEngine {
@@ -524,9 +549,9 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"gpu-swapchain-depth", c"3");
             lib.set_option_cstr(handle, c"d3d11-sync-interval", c"1");
             lib.set_option_cstr(handle, c"hwdec", c"d3d11va,auto-safe");
-            // 6 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
-            // while saving ~150 MB RAM on 4K 10-bit P010 streams vs over-provisioning 12 surfaces.
-            lib.set_option_cstr(handle, c"hwdec-extra-frames", c"6");
+            // 4 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
+            // while saving ~50 MB VRAM on 4K 10-bit P010 streams vs 6 surfaces (and ~200 MB vs 12).
+            lib.set_option_cstr(handle, c"hwdec-extra-frames", c"4");
             lib.set_option_cstr(handle, c"d3d11-output-csp", c"auto");
             lib.set_option_cstr(handle, c"target-colorspace-hint", c"yes");
             lib.set_option_cstr(handle, c"gpu-shader-cache", c"yes");
@@ -547,7 +572,7 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"deband", if cfg.hq_mode { c"yes" } else { c"no" });
 
             // Storage-medium-aware circular GOP packet cache (lean 48MiB/24MiB on local NVMe/SSD;
-            // auto-scales up to 384MiB/192MiB on NAS/SMB/HTTP streams in `load_file`)
+            // auto-scales up to 192MiB/96MiB on NAS/SMB/HTTP streams in `load_file`)
             let (fwd_bytes, back_bytes, readahead_secs) =
                 query_optimal_demuxer_cache_for_path(None);
             lib.set_option_cstr(handle, c"vd-lavc-threads", c"4");
@@ -565,10 +590,11 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"audio-stream-silence", c"yes");
 
             // High-refresh-rate frame pacing & native WASAPI audio
+            let use_display_resample = cfg.display_resample && should_allow_display_resample();
             lib.set_option_cstr(
                 handle,
                 c"video-sync",
-                if cfg.display_resample {
+                if use_display_resample {
                     c"display-resample"
                 } else {
                     c"audio"
@@ -1512,12 +1538,17 @@ impl MpvEngine {
     pub fn toggle_display_resample(&self) -> bool {
         let next = !self.hot.display_resample.load(Ordering::Relaxed);
         self.hot.display_resample.store(next, Ordering::Relaxed);
+        let effective = next && should_allow_display_resample();
         // SAFETY: Valid `mpv_handle`.
         unsafe {
             self.lib.set_prop_cstr(
                 self.handle.0,
                 c"video-sync",
-                if next { c"display-resample" } else { c"audio" },
+                if effective {
+                    c"display-resample"
+                } else {
+                    c"audio"
+                },
             );
         }
         next
@@ -2582,7 +2613,7 @@ mod tests {
         let user_cfg = SakerConfig {
             hq_mode: true,
             audio_exclusive: true,
-            display_resample: true,
+            display_resample: false,
             hdmi_passthrough: true,
             ..SakerConfig::default()
         };

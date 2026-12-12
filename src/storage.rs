@@ -214,7 +214,7 @@ impl Default for SakerConfig {
             language: None,
             hq_mode: false,
             audio_exclusive: false,
-            display_resample: true,
+            display_resample: false,
             auto_resume: true,
             auto_folder_playlist: true,
             auto_hdr_switch: true,

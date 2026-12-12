@@ -47,19 +47,22 @@ fn main() {
     // Saker 1.1a Phase 1 + Phase 2: Pure-Rust local audio (`symphonia` + WASAPI), Pure-Rust local
     // MP4/MOV/MKV/WebM video (`saker-demux` + `saker-hwdec` D3D11 Flip), AND bare Welcome Screen
     // launches NEVER load `libmpv-2.dll` (`0 MB` DLL overhead!).
-    // True lazy D3D11 Video silicon init: only pre-warm when directly launching a pure-Rust video,
-    // saving ~15–20 MB RSS and speeding up cold launch on Welcome Screen & Music launches!
-    if initial_file.as_deref().is_some_and(|p| {
-        !rust_audio::RustAudioEngine::supports_path(p)
-            && rust_video::RustVideoEngine::can_play_pure_rust_now(p)
-    }) {
-        rust_video::spawn_warm_d3d11_video_silicon();
-    }
-    if initial_file.as_deref().is_some_and(|p| {
-        !rust_audio::RustAudioEngine::supports_path(p)
-            && !rust_video::RustVideoEngine::can_play_pure_rust_now(p)
-    }) {
-        mpv_ffi::spawn_parallel_cold_start(initial_file.as_deref());
+    // Run the container routing probe + silicon/`libmpv` pre-warm ONCE on a background thread so
+    // NAS SMB header reads NEVER block GPUI `Application::new()` window creation on the main thread!
+    if let Some(prewarm_path) = initial_file
+        .as_deref()
+        .filter(|p| !rust_audio::RustAudioEngine::supports_path(p))
+        .map(ToString::to_string)
+    {
+        let _ = std::thread::Builder::new()
+            .name("saker-cold-prewarm".into())
+            .spawn(move || {
+                if rust_video::RustVideoEngine::can_play_pure_rust_now(&prewarm_path) {
+                    rust_video::spawn_warm_d3d11_video_silicon();
+                } else {
+                    mpv_ffi::spawn_parallel_cold_start(Some(&prewarm_path));
+                }
+            });
     }
 
     let (ipc_tx, ipc_rx) = async_channel::bounded::<String>(8);
