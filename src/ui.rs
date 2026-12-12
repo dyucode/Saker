@@ -1,7 +1,15 @@
 use crate::artwork::extract_embedded_artwork;
 use crate::icons::{self, icon};
-use crate::player::{ChapterItem, MediaTrack, MpvEngine, PlaybackSnapshot, scan_sibling_media};
-use crate::ring_buffer::{TelemetryRing, format_timestamp_shared, format_timestamp_stack};
+use crate::player::{
+    ChapterItem, MediaBackend, MediaTrack, MpvEngine, PlaybackSnapshot,
+    find_matching_external_subtitles, scan_sibling_media,
+};
+use crate::ring_buffer::{
+    TelemetryRing, format_secs_2dp_stack, format_speed_shared, format_timestamp_shared,
+    format_timestamp_stack, format_u64_unit_stack,
+};
+use crate::rust_audio::RustAudioEngine;
+use crate::rust_video::RustVideoEngine;
 use crate::storage::{
     SakerConfig, UiLang, WatchHistoryEntry, is_audio_path, load_config, load_history,
     lookup_resume_position, record_watch_progress, save_config, save_history,
@@ -9,8 +17,9 @@ use crate::storage::{
 };
 use crate::thumbnailer::ThumbnailEngine;
 use crate::updater::{
-    APP_VERSION, RELEASES_PAGE_URL, REPO_HOME_URL, UpdateCheckResult,
-    check_github_updates_blocking, open_external_url,
+    APP_VERSION, AvailableUpdate, RELEASES_PAGE_URL, REPO_HOME_URL, UpdateCheckResult,
+    UpdateDownloadEvent, check_github_updates_blocking, download_and_verify_update_blocking,
+    launch_silent_installer, open_external_url,
 };
 use crate::video_host::{
     NativeVideoHost, WakeSignal, bring_hwnd_to_front, format_local_stats_date, hide_hwnd_and_quit,
@@ -22,10 +31,11 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, BoxShadow, ClipboardItem, Context, ExternalPaths,
     FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Image,
-    ImageFormat, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window,
-    WindowControlArea, div, hsla, img, linear_color_stop, linear_gradient, point, px, rgb, rgba,
+    ImageFormat, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, WeakEntity,
+    Window, WindowControlArea, div, hsla, img, linear_color_stop, linear_gradient, point, px, rgb,
+    rgba,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -179,6 +189,8 @@ struct CanvasDragState {
     anchor_phys_y: i32,
     active: bool,
     toggle_pause_on_click: bool,
+    press_seq: u64,
+    boost_activated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,8 +219,70 @@ enum UpdateUiState {
     Idle,
     Checking,
     UpToDate(String),
-    Available { version: String, url: String },
+    Available(AvailableUpdate),
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        version: String,
+    },
+    Installing {
+        version: String,
+    },
     Offline(String),
+}
+
+struct CachedSubtitleCue {
+    lines: Vec<SharedString>,
+    align: crate::rust_subtitle::SubtitleAlign,
+    color_rgb: Option<u32>,
+    bold: bool,
+    italic: bool,
+}
+
+#[derive(Default)]
+struct CachedSubtitleLayout {
+    top: Vec<CachedSubtitleCue>,
+    mid: Vec<CachedSubtitleCue>,
+    bot: Vec<CachedSubtitleCue>,
+}
+
+impl CachedSubtitleLayout {
+    fn clear(&mut self) {
+        self.top.clear();
+        self.mid.clear();
+        self.bot.clear();
+    }
+
+    fn rebuild_from(&mut self, cues: &[crate::rust_subtitle::ActiveSubtitleCue]) {
+        self.clear();
+        for c in cues {
+            let lines: Vec<SharedString> = c
+                .text
+                .lines()
+                .map(|line| SharedString::from(line.to_string()))
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let item = CachedSubtitleCue {
+                lines,
+                align: c.align,
+                color_rgb: c.color_rgb,
+                bold: c.bold,
+                italic: c.italic,
+            };
+            if c.align.is_top() {
+                self.top.push(item);
+            } else if c.align.is_middle() {
+                self.mid.push(item);
+            } else {
+                self.bot.push(item);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,7 +303,7 @@ struct OsdMessage {
 #[derive(Clone)]
 struct SharedEngineHandles {
     video_host: Arc<Mutex<Option<Arc<NativeVideoHost>>>>,
-    engine: Arc<Mutex<Option<Arc<MpvEngine>>>>,
+    engine: Arc<Mutex<Option<MediaBackend>>>,
 }
 
 pub struct PlayerView {
@@ -289,6 +363,10 @@ pub struct PlayerView {
     thumb_smooth_ratio: Option<f32>,
     last_fwd_tap: Option<Instant>,
     last_rew_tap: Option<Instant>,
+    hold_boost_prev_speed: Option<f64>,
+    hold_boost_active_speed: f64,
+    right_arrow_down_seq: Option<u64>,
+    press_seq_counter: u64,
 
     // Smooth seekbar & volume dragging state (zero snap-back, coalesced decoder scrub)
     is_dragging_seek: bool,
@@ -297,12 +375,26 @@ pub struct PlayerView {
     last_scrub_dispatch: Instant,
     last_scrub_secs: f64,
     seek_settle_target: Option<(f64, Instant)>,
+    post_seek_quiet_until: Option<Instant>,
     is_dragging_volume: bool,
 
     // Bluetooth / USB / HDMI audio hot-plug auto-recovery (0-polling, event-driven)
     last_audio_hotplug_gen: u64,
     last_default_audio_endpoint: Option<String>,
     pending_audio_reprobe: Option<(Instant, u8)>,
+
+    // Stage 3: Pure-Rust DirectWrite native subtitle overlay state (`0` wakeups when unchanged!)
+    active_sub_cues: Vec<crate::rust_subtitle::ActiveSubtitleCue>,
+    sub_layout_cache: CachedSubtitleLayout,
+    chapter_suffixes: Vec<SharedString>,
+    cached_music_subtitle: (SharedString, SharedString, SharedString),
+    last_sub_cue_gen: u64,
+    last_sub_tracks_gen: u64,
+
+    // Audiophile Display Controller (Auto Windows HDR + Fullscreen Auto Refresh Rate) & A-B Loop UI
+    display_ctrl: Arc<Mutex<crate::display_ctrl::DisplayController>>,
+    last_display_sync_key: (bool, bool, bool, u32, bool, bool),
+    ab_loop_ui: Option<(f64, Option<f64>)>,
 
     // Draggable Stats for Nerds state + lock-free cache-padded telemetry rings + right-click anchor
     stats_pos: (f32, f32),
@@ -437,17 +529,34 @@ impl PlayerView {
             thumb_smooth_ratio: None,
             last_fwd_tap: None,
             last_rew_tap: None,
+            hold_boost_prev_speed: None,
+            hold_boost_active_speed: 2.5,
+            right_arrow_down_seq: None,
+            press_seq_counter: 0,
             is_dragging_seek: false,
             seek_hover_ratio: None,
             seek_drag_ratio: None,
             last_scrub_dispatch: Instant::now(),
             last_scrub_secs: -1.0,
             seek_settle_target: None,
+            post_seek_quiet_until: None,
             is_dragging_volume: false,
             last_audio_hotplug_gen: crate::video_host::device_change_gen(),
-            last_default_audio_endpoint: crate::video_host::query_default_audio_render_endpoint_id(
-            ),
+            last_default_audio_endpoint: None,
             pending_audio_reprobe: None,
+            active_sub_cues: Vec::new(),
+            sub_layout_cache: CachedSubtitleLayout::default(),
+            chapter_suffixes: Vec::new(),
+            cached_music_subtitle: (
+                SharedString::new_static(""),
+                SharedString::new_static(""),
+                SharedString::new_static(""),
+            ),
+            last_sub_cue_gen: 0,
+            last_sub_tracks_gen: 0,
+            display_ctrl: Arc::new(Mutex::new(crate::display_ctrl::DisplayController::new())),
+            last_display_sync_key: (false, false, false, 0, false, false),
+            ab_loop_ui: None,
             stats_pos: (14.0, 44.0),
             is_dragging_stats: false,
             stats_drag_anchor: (0.0, 0.0),
@@ -481,6 +590,26 @@ impl PlayerView {
                 })
                 .await;
             }
+        })
+        .detach();
+
+        // Populate initial Windows Core Audio default endpoint asynchronously after first paint
+        // so Welcome Screen cold launch avoids synchronous COM `MMDeviceEnumerator` startup latency.
+        let ep_win = win_handle;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let ep = cx
+                .background_executor()
+                .spawn(async { crate::video_host::query_default_audio_render_endpoint_id() })
+                .await;
+            let _ = update_view_safe(ep_win, &this, cx, |view, _| {
+                if view.last_default_audio_endpoint.is_none() {
+                    view.last_default_audio_endpoint = ep;
+                }
+            })
+            .await;
         })
         .detach();
 
@@ -552,10 +681,10 @@ impl PlayerView {
                     let mut changed = false;
 
                     if let Some(eng) = view.engine() {
-                        let hot_has_media = eng.hot.has_media.load(Ordering::Relaxed);
-                        let hot_audio = eng.hot.is_audio_only.load(Ordering::Relaxed);
-                        let hot_paused = eng.hot.is_paused.load(Ordering::Relaxed);
-                        let eof_now = eng.hot.eof_count.load(Ordering::Acquire);
+                        let hot_has_media = eng.hot().has_media.load(Ordering::Relaxed);
+                        let hot_audio = eng.hot().is_audio_only.load(Ordering::Relaxed);
+                        let hot_paused = eng.hot().is_paused.load(Ordering::Relaxed);
+                        let eof_now = eng.hot().eof_count.load(Ordering::Acquire);
 
                         if eof_now != view.last_eof_count {
                             view.last_eof_count = eof_now;
@@ -568,7 +697,7 @@ impl PlayerView {
                         if hot_has_media {
                             // Event-driven Bluetooth / USB audio hot-plug detection (0 polling!)
                             let hp_gen = crate::video_host::device_change_gen()
-                                .wrapping_add(eng.hot.audio_hotplug_gen.load(Ordering::Acquire));
+                                .wrapping_add(eng.hot().audio_hotplug_gen.load(Ordering::Acquire));
                             if hp_gen != view.last_audio_hotplug_gen {
                                 view.last_audio_hotplug_gen = hp_gen;
                                 // Debounce 350ms for Bluetooth A2DP sink activation
@@ -604,19 +733,33 @@ impl PlayerView {
                             let _ = eng.sync_snapshot(&mut view.snapshot);
                             view.apply_seek_settle_guard();
                             if !hot_has_media {
-                                // Stream/codec load failure recovery: return cleanly to Welcome instead of black screen!
-                                view.switch_window_mode(WindowMode::Welcome, true, cx);
-                                if !view.snapshot.last_error.is_empty() {
-                                    let prefix = view
-                                        .config
-                                        .lang()
-                                        .tr("无法播放该媒体", "Failed to play media");
-                                    let err_msg =
-                                        format!("{prefix} ({})", view.snapshot.last_error);
-                                    view.show_osd(icons::CLOSE, err_msg, cx);
+                                if let Some(fb_path) = eng.take_mpv_fallback_path() {
+                                    // Exotic / software-only video codec inside MP4/MKV: fall back seamlessly to MpvEngine!
+                                    let resume = lookup_resume_position(&view.history, &fb_path);
+                                    if let Some(mpv_backend) =
+                                        view.ensure_engine_for_path_inner(&fb_path, true)
+                                    {
+                                        if let Some(host) = view.video_host() {
+                                            host.set_visible(true);
+                                        }
+                                        mpv_backend.load_file(&fb_path, resume);
+                                        let _ = mpv_backend.sync_snapshot(&mut view.snapshot);
+                                    }
+                                } else {
+                                    // Stream/codec load failure recovery: return cleanly to Welcome instead of black screen!
+                                    view.switch_window_mode(WindowMode::Welcome, true, cx);
+                                    if !view.snapshot.last_error.is_empty() {
+                                        let prefix = view
+                                            .config
+                                            .lang()
+                                            .tr("无法播放该媒体", "Failed to play media");
+                                        let err_msg =
+                                            format!("{prefix} ({})", view.snapshot.last_error);
+                                        view.show_osd(icons::CLOSE, err_msg, cx);
+                                    }
                                 }
                             } else if !hot_audio {
-                                view.chapters = eng.query_chapters();
+                                view.set_chapters(eng.query_chapters());
                                 view.tracks = eng.query_tracks();
                             }
                             changed = true;
@@ -666,12 +809,29 @@ impl PlayerView {
                                 }
                             }
 
+                            if !hot_audio {
+                                let (sub_cue_g, sub_tr_g) = eng.subtitle_state_gens();
+                                if sub_cue_g != view.last_sub_cue_gen {
+                                    view.last_sub_cue_gen = sub_cue_g;
+                                    view.set_active_sub_cues(eng.active_subtitle_cues());
+                                    changed = true;
+                                }
+                                if sub_tr_g != view.last_sub_tracks_gen {
+                                    view.last_sub_tracks_gen = sub_tr_g;
+                                    view.tracks = eng.query_tracks();
+                                    changed = true;
+                                }
+                            } else if !view.active_sub_cues.is_empty() {
+                                view.clear_active_sub_cues();
+                                changed = true;
+                            }
+
                             if !hot_audio
                                 && view.chapters.is_empty()
                                 && view.snapshot.duration > 1.0
                                 && tick_count.is_multiple_of(4)
                             {
-                                view.chapters = eng.query_chapters();
+                                view.set_chapters(eng.query_chapters());
                                 view.tracks = eng.query_tracks();
                             }
 
@@ -726,7 +886,7 @@ impl PlayerView {
         self.handles.video_host.lock().clone()
     }
 
-    fn engine(&self) -> Option<Arc<MpvEngine>> {
+    fn engine(&self) -> Option<MediaBackend> {
         self.handles.engine.lock().clone()
     }
 
@@ -735,12 +895,57 @@ impl PlayerView {
             .map_or_else(|| window.is_maximized(), is_hwnd_maximized)
     }
 
-    /// Lazily initializes `NativeVideoHost` + `MpvEngine` on first media playback.
-    /// Keeps Welcome screen at minimal RAM with zero DLL / D3D11 `SwapChain` overhead!
-    fn ensure_engine(&mut self) -> Option<Arc<MpvEngine>> {
+    /// Selects and lazily initializes the optimal playback backend for `path`:
+    /// - Local audio (`FLAC/MP3/WAV/M4A/AAC/OGG/ALAC`) -> **100% Pure-Rust `RustAudioEngine`** (`0` `libmpv-2.dll`).
+    /// - Local video (`MP4/MOV/M4V/MKV/WEBM`) -> **100% Pure-Rust `RustVideoEngine`** (`saker-demux` + `saker-hwdec`, `0` `libmpv-2.dll`).
+    /// - Remote network streams or legacy/exotic containers -> `MpvEngine` fallback.
+    fn ensure_engine_for_path(&mut self, path: &str) -> Option<MediaBackend> {
+        self.ensure_engine_for_path_inner(path, false)
+    }
+
+    fn ensure_engine_for_path_inner(
+        &mut self,
+        path: &str,
+        force_mpv: bool,
+    ) -> Option<MediaBackend> {
+        let want_rust_audio = !force_mpv && RustAudioEngine::supports_path(path);
+        // Codec-aware HDMI Bitstream Passthrough: only route actual AC-3/E-AC-3/DTS/TrueHD
+        // cinema audio tracks to `MpvEngine` for IEC-61937 AVR bitstreaming; keep AAC/Opus/FLAC
+        // videos 100% on the Pure-Rust `RustVideoEngine` (`0` `libmpv-2.dll`, `~150 MB` RAM)!
+        let want_rust_video = !force_mpv
+            && !want_rust_audio
+            && RustVideoEngine::can_play_pure_rust_with_config(path, self.config.hdmi_passthrough);
+
         if let Some(existing) = self.engine() {
-            return Some(existing);
+            let matches = match &existing {
+                MediaBackend::RustAudio(_) => want_rust_audio,
+                MediaBackend::RustVideo(_) => want_rust_video,
+                MediaBackend::Mpv(_) => !want_rust_audio && !want_rust_video,
+            };
+            if matches {
+                return Some(existing);
+            }
+            // Drop old backend BEFORE creating a new swapchain on `host.wid()` (DXGI 1-swapchain-per-HWND rule!)
+            existing.stop_for_exit();
+            *self.handles.engine.lock() = None;
+            if let MediaBackend::RustVideo(mut arc_v) = existing {
+                if let Some(v) = Arc::get_mut(&mut arc_v) {
+                    v.release_swapchain_bounded();
+                }
+                drop(arc_v);
+            } else {
+                drop(existing);
+            }
         }
+
+        if want_rust_audio {
+            let rust_eng = Arc::new(RustAudioEngine::new(self.wake_tx.clone(), &self.config));
+            let backend = MediaBackend::RustAudio(rust_eng);
+            *self.handles.engine.lock() = Some(backend.clone());
+            self.init_error = None;
+            return Some(backend);
+        }
+
         let Some(hwnd) = self.gpui_hwnd else {
             self.init_error = Some(
                 self.config
@@ -767,12 +972,25 @@ impl PlayerView {
                 }
             },
         };
+
+        if want_rust_video {
+            let rust_vid = Arc::new(RustVideoEngine::new(
+                host.wid(),
+                self.wake_tx.clone(),
+                &self.config,
+            ));
+            let backend = MediaBackend::RustVideo(rust_vid);
+            *self.handles.engine.lock() = Some(backend.clone());
+            self.init_error = None;
+            return Some(backend);
+        }
+
         match MpvEngine::new(host.wid(), self.wake_tx.clone(), &self.config) {
             Ok(eng) => {
-                let arc = Arc::new(eng);
-                *self.handles.engine.lock() = Some(arc.clone());
+                let backend = MediaBackend::Mpv(Arc::new(eng));
+                *self.handles.engine.lock() = Some(backend.clone());
                 self.init_error = None;
-                Some(arc)
+                Some(backend)
             }
             Err(e) => {
                 self.init_error = Some(e);
@@ -900,8 +1118,70 @@ impl PlayerView {
         }
     }
 
+    fn sync_display_hardware_for_window(&mut self, is_fullscreen: bool) {
+        let playing_video = self.snapshot.has_media && !self.snapshot.is_audio_only;
+        let is_hdr = playing_video
+            && (matches!(self.snapshot.color_gamma.as_ref(), "pq" | "hlg")
+                || self.snapshot.color_primaries.as_ref() == "bt.2020");
+        let fps_key = if playing_video && self.snapshot.fps.is_finite() {
+            (self.snapshot.fps * 100.0).round() as u32
+        } else {
+            0
+        };
+        let key = (
+            playing_video,
+            is_fullscreen,
+            is_hdr,
+            fps_key,
+            self.config.auto_hdr_switch,
+            self.config.auto_refresh_rate,
+        );
+        if key == self.last_display_sync_key {
+            return;
+        }
+        self.last_display_sync_key = key;
+        let hwnd = self.gpui_hwnd.unwrap_or(0);
+
+        let want_hdr = playing_video && is_fullscreen && self.config.auto_hdr_switch && is_hdr;
+        let want_fps = if playing_video
+            && is_fullscreen
+            && self.config.auto_refresh_rate
+            && self.snapshot.fps >= 15.0
+        {
+            Some(self.snapshot.fps)
+        } else {
+            None
+        };
+
+        // Run display mode / HDR switching OFF the GPUI render frame so `WM_DISPLAYCHANGE` never
+        // stalls or blacks out the mid-frame swapchain, then immediately re-sync `video_hwnd` + repaint!
+        let ctrl = self.display_ctrl.clone();
+        let host = self.video_host();
+        let eng = self.engine();
+        let _ = std::thread::Builder::new()
+            .name("saker-disp-sync".into())
+            .spawn(move || {
+                let mut g = ctrl.lock();
+                let hdr_changed = g.sync_hdr_state(hwnd, want_hdr);
+                let rr_changed = g.sync_refresh_rate(hwnd, want_fps).is_some();
+                drop(g);
+                if hdr_changed || rr_changed {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if let Some(h) = host {
+                    h.sync_now();
+                }
+                if let Some(e) = eng {
+                    e.force_repaint();
+                }
+            });
+    }
+
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.save_current_progress();
+        self.display_ctrl.lock().restore_all();
+        self.last_display_sync_key = (false, false, false, 0, false, false);
+        self.ab_loop_ui = None;
         if let Some(eng) = self.engine() {
             eng.stop_playback();
         }
@@ -920,6 +1200,8 @@ impl PlayerView {
         self.seek_drag_ratio = None;
         self.seek_hover_ratio = None;
         self.seek_settle_target = None;
+        self.hold_boost_prev_speed = None;
+        self.right_arrow_down_seq = None;
         self.album_art = None;
         self.drawer_open = false;
         self.show_stats = false;
@@ -937,6 +1219,7 @@ impl PlayerView {
         self.show_chrome = true;
         self.history = load_history();
         self.switch_window_mode(WindowMode::Welcome, true, cx);
+        crate::video_host::trim_process_working_set();
         let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
         cx.notify();
     }
@@ -964,7 +1247,11 @@ impl PlayerView {
             return;
         }
         let is_remote = is_remote_url(trimmed);
-        if !is_remote && !trimmed.starts_with("\\\\") && !Path::new(trimmed).exists() {
+        // Only run synchronous `.exists()` check on local fixed drives (`0` UI-thread SMB round-trip on NAS `\\` or mapped `Z:\`!)
+        if !is_remote
+            && crate::mmap_io::is_local_fixed_drive(Path::new(trimmed))
+            && !Path::new(trimmed).exists()
+        {
             self.history
                 .retain(|e| !e.path.eq_ignore_ascii_case(trimmed));
             save_history(&self.history);
@@ -977,7 +1264,7 @@ impl PlayerView {
         }
 
         self.save_current_progress();
-        let Some(eng) = self.ensure_engine() else {
+        let Some(eng) = self.ensure_engine_for_path(trimmed) else {
             cx.notify();
             return;
         };
@@ -1016,6 +1303,8 @@ impl PlayerView {
         self.seek_settle_target = None;
         self.last_fwd_tap = None;
         self.last_rew_tap = None;
+        self.hold_boost_prev_speed = None;
+        self.right_arrow_down_seq = None;
         self.bitrate_history.reset();
         self.read_history.reset();
         self.buffer_history.reset();
@@ -1025,27 +1314,118 @@ impl PlayerView {
 
         eng.load_file(trimmed, resume);
 
+        // Background `EcoQoS` directory scan:
+        // 1. Populates folder sibling playlist (`0.00 ms` UI thread block even on NAS SMB!);
+        // 2. Auto-discovers sibling & `Subs/` external subtitles (`E04.chs.ass`, `Subs/E04.srt`),
+        //    mounting them automatically (and seamlessly hot-switching to `MpvEngine` if needed on NAS)!
         if rebuild_playlist {
-            if self.config.auto_folder_playlist && !is_remote {
-                let siblings = scan_sibling_media(trimmed);
-                let idx = siblings
-                    .iter()
-                    .position(|p| p.eq_ignore_ascii_case(trimmed))
-                    .unwrap_or(0);
-                self.playlist = siblings;
-                self.playlist_index = idx;
-            } else {
-                self.playlist = vec![trimmed.to_string()];
-                self.playlist_index = 0;
-            }
+            self.playlist = vec![trimmed.to_string()];
+            self.playlist_index = 0;
+        }
+        if !is_remote && (rebuild_playlist || !audio_only) {
+            let scan_target = trimmed.to_string();
+            let do_playlist = rebuild_playlist && self.config.auto_folder_playlist;
+            let do_subs = !audio_only;
+            let win_handle = self.win_handle;
+            let (ptx, prx) = async_channel::bounded::<(String, Vec<String>, usize, Vec<String>)>(1);
+            let _ = std::thread::Builder::new()
+                .name("saker-playlist-scan".into())
+                .spawn(move || {
+                    crate::video_host::set_current_thread_qos(crate::video_host::ThreadQoS::Eco);
+                    let (siblings, idx) = if do_playlist {
+                        let s = scan_sibling_media(&scan_target);
+                        let i = s
+                            .iter()
+                            .position(|p| p.eq_ignore_ascii_case(&scan_target))
+                            .unwrap_or(0);
+                        (s, i)
+                    } else {
+                        (Vec::new(), 0)
+                    };
+                    let ext_subs = if do_subs {
+                        find_matching_external_subtitles(&scan_target)
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = ptx.send_blocking((scan_target, siblings, idx, ext_subs));
+                });
+            cx.spawn(async move |this, cx| {
+                if let Ok((expected_path, siblings, idx, ext_subs)) = prx.recv().await {
+                    let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                        if do_playlist
+                            && !siblings.is_empty()
+                            && view
+                                .playlist
+                                .get(view.playlist_index)
+                                .is_some_and(|cur| cur.eq_ignore_ascii_case(&expected_path))
+                        {
+                            view.playlist = siblings;
+                            view.playlist_index = idx;
+                        }
+                        if !ext_subs.is_empty()
+                            && view
+                                .snapshot
+                                .file_path
+                                .as_ref()
+                                .eq_ignore_ascii_case(&expected_path)
+                            && let Some(cur_eng) = view.engine()
+                        {
+                            let needs_bitmap_mpv = matches!(cur_eng, MediaBackend::RustVideo(_))
+                                && ext_subs.iter().any(|sp| {
+                                    !crate::rust_subtitle::is_native_text_subtitle_path(sp)
+                                });
+                            let target_eng = if needs_bitmap_mpv {
+                                // Bitmap external subtitle (`.sup` / `.sub` / `.idx`): seamlessly
+                                // hand off to full-compat subtitle pipeline at live position!
+                                let live_pos = view.snapshot.position;
+                                drop(cur_eng);
+                                if let Some(mpv_eng) =
+                                    view.ensure_engine_for_path_inner(&expected_path, true)
+                                {
+                                    if let Some(host) = view.video_host() {
+                                        host.set_visible(true);
+                                    }
+                                    mpv_eng.load_file(&expected_path, Some(live_pos));
+                                    Some(mpv_eng)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Some(cur_eng)
+                            };
+                            if let Some(sub_eng) = target_eng {
+                                for (si, sp) in ext_subs.iter().enumerate() {
+                                    if si == 0 {
+                                        let _ = sub_eng.add_subtitle(sp);
+                                    } else {
+                                        let _ = sub_eng.add_subtitle_auto(sp);
+                                    }
+                                }
+                                view.tracks = sub_eng.query_tracks();
+                                let (cg, tg) = sub_eng.subtitle_state_gens();
+                                view.last_sub_cue_gen = cg;
+                                view.last_sub_tracks_gen = tg;
+                                view.set_active_sub_cues(sub_eng.active_subtitle_cues());
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .await;
+                }
+            })
+            .detach();
         }
 
-        self.chapters.clear();
+        self.set_chapters(Vec::new());
         self.tracks.clear();
+        self.clear_active_sub_cues();
+        self.last_sub_cue_gen = 0;
+        self.last_sub_tracks_gen = 0;
+        self.ab_loop_ui = None;
         self.active_popover = ActivePopover::None;
         self.drawer_open = false;
         let _ = eng.sync_snapshot(&mut self.snapshot);
-        self.last_eof_count = eng.hot.eof_count.load(Ordering::Acquire);
+        self.last_eof_count = eng.hot().eof_count.load(Ordering::Acquire);
         if let Some(pos) = resume {
             let msg = match self.config.lang() {
                 UiLang::ZhCn => format!("已续播 {}", format_time(pos)),
@@ -1240,8 +1620,32 @@ impl PlayerView {
         cx.notify();
     }
 
+    fn set_active_sub_cues(&mut self, cues: Vec<crate::rust_subtitle::ActiveSubtitleCue>) {
+        self.active_sub_cues = cues;
+        self.sub_layout_cache.rebuild_from(&self.active_sub_cues);
+    }
+
+    fn clear_active_sub_cues(&mut self) {
+        self.active_sub_cues.clear();
+        self.sub_layout_cache.clear();
+    }
+
+    fn set_chapters(&mut self, chapters: Vec<ChapterItem>) {
+        self.chapter_suffixes = chapters
+            .iter()
+            .map(|c| SharedString::from(format!("· {}", c.title)))
+            .collect();
+        self.chapters = chapters;
+    }
+
     fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
-        if self.update_state == UpdateUiState::Checking {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying { .. }
+                | UpdateUiState::Installing { .. }
+        ) {
             return;
         }
         self.update_state = UpdateUiState::Checking;
@@ -1270,14 +1674,110 @@ impl PlayerView {
                     view.update_scan_started_at = None;
                     view.update_state = match result {
                         UpdateCheckResult::UpToDate(v) => UpdateUiState::UpToDate(v),
-                        UpdateCheckResult::Available { version, url } => {
-                            UpdateUiState::Available { version, url }
-                        }
+                        UpdateCheckResult::Available(avail) => UpdateUiState::Available(avail),
                         UpdateCheckResult::Offline(err) => UpdateUiState::Offline(err),
                     };
                     cx.notify();
                 })
                 .await;
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_update_install(&mut self, avail: AvailableUpdate, cx: &mut Context<Self>) {
+        if !avail.supports_in_app_self_update() {
+            open_external_url(&avail.release_url);
+            return;
+        }
+        if matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying { .. }
+                | UpdateUiState::Installing { .. }
+        ) {
+            return;
+        }
+        let ver = avail.version.clone();
+        self.update_state = UpdateUiState::Downloading {
+            version: ver.clone(),
+            downloaded: 0,
+            total: None,
+        };
+        self.update_scan_started_at = Some(Instant::now());
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded::<UpdateDownloadEvent>(32);
+        let spawned = std::thread::Builder::new()
+            .name("saker-update-dl".into())
+            .spawn(move || {
+                download_and_verify_update_blocking(&avail, |ev| {
+                    let _ = tx.send_blocking(ev);
+                });
+            });
+
+        if spawned.is_err() {
+            self.update_scan_started_at = None;
+            self.update_state = UpdateUiState::Offline("Download thread error".into());
+            cx.notify();
+            return;
+        }
+
+        let win_handle = self.win_handle;
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let mut should_quit = false;
+                let ver_clone = ver.clone();
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                    match ev {
+                        UpdateDownloadEvent::Downloading { downloaded, total } => {
+                            view.update_state = UpdateUiState::Downloading {
+                                version: ver_clone,
+                                downloaded,
+                                total,
+                            };
+                        }
+                        UpdateDownloadEvent::Verifying => {
+                            view.update_scan_started_at = Some(Instant::now());
+                            view.update_state = UpdateUiState::Verifying { version: ver_clone };
+                        }
+                        UpdateDownloadEvent::ReadyToInstall(path) => {
+                            view.update_scan_started_at = None;
+                            match launch_silent_installer(&path) {
+                                Ok(()) => {
+                                    view.update_state =
+                                        UpdateUiState::Installing { version: ver_clone };
+                                    should_quit = true;
+                                }
+                                Err(err) => {
+                                    view.update_state = UpdateUiState::Offline(err);
+                                }
+                            }
+                        }
+                        UpdateDownloadEvent::Failed(err) => {
+                            view.update_scan_started_at = None;
+                            view.update_state = UpdateUiState::Offline(err);
+                        }
+                    }
+                    cx.notify();
+                })
+                .await;
+
+                if should_quit {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
+                    let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                        view.save_current_progress();
+                        if let Some(hwnd) = view.gpui_hwnd {
+                            hide_hwnd_and_quit(hwnd);
+                        }
+                        cx.quit();
+                    })
+                    .await;
+                    break;
+                }
             }
         })
         .detach();
@@ -1315,7 +1815,7 @@ impl PlayerView {
         if self.drawer_open {
             self.active_popover = ActivePopover::None;
             if let Some(eng) = self.engine() {
-                self.chapters = eng.query_chapters();
+                self.set_chapters(eng.query_chapters());
             }
             self.wake_chrome(cx);
         }
@@ -1481,28 +1981,140 @@ impl PlayerView {
         self.open_url_dialog(cx);
     }
 
+    /// Attaches an external subtitle or external dubbed audio file onto the currently playing video,
+    /// seamlessly hot-switching from `RustVideo` to full-compat `MpvEngine` at the live timestamp if needed.
+    fn attach_external_track_file(
+        &mut self,
+        file_path: &Path,
+        is_audio_track: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.engine() else {
+            return;
+        };
+        let s = file_path.to_string_lossy().into_owned();
+        let needs_mpv_switch = matches!(engine, MediaBackend::RustVideo(_))
+            && !self.snapshot.file_path.is_empty()
+            && (is_audio_track || !crate::rust_subtitle::is_native_text_subtitle_path(&s));
+        let active_engine = if needs_mpv_switch {
+            let cur_media = self.snapshot.file_path.to_string();
+            let cur_pos = self.snapshot.position;
+            drop(engine);
+            if let Some(mpv_eng) = self.ensure_engine_for_path_inner(&cur_media, true) {
+                if let Some(host) = self.video_host() {
+                    host.set_visible(true);
+                }
+                mpv_eng.load_file(&cur_media, Some(cur_pos));
+                Some(mpv_eng)
+            } else {
+                None
+            }
+        } else {
+            Some(engine)
+        };
+        if let Some(eng) = active_engine {
+            if is_audio_track {
+                eng.add_audio_track(&s);
+            } else {
+                let _ = eng.add_subtitle(&s);
+                let (cg, tg) = eng.subtitle_state_gens();
+                self.last_sub_cue_gen = cg;
+                self.last_sub_tracks_gen = tg;
+                self.set_active_sub_cues(eng.active_subtitle_cues());
+            }
+            self.tracks = eng.query_tracks();
+            let name = file_path
+                .file_name()
+                .map_or_else(|| s.clone(), |n| n.to_string_lossy().into_owned());
+            let (ic, prefix) = if is_audio_track {
+                (
+                    icons::AUDIO_LINES,
+                    self.config.lang().tr("已加载音轨：", "Loaded audio: "),
+                )
+            } else {
+                (
+                    icons::SUBTITLES,
+                    self.config.lang().tr("已加载字幕：", "Loaded subtitle: "),
+                )
+            };
+            self.show_osd(ic, format!("{prefix}{name}"), cx);
+        }
+    }
+
+    /// Opens a dedicated OS STA file picker to load an external subtitle (`.srt/.ass/...`) or
+    /// external dubbed audio track (`.mka/.ac3/.dts/.flac/...`) into the active video session.
+    fn open_external_track_dialog(
+        win_handle: AnyWindowHandle,
+        lang: UiLang,
+        is_audio_track: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if FILE_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let title = if is_audio_track {
+            lang.tr("加载外挂音轨 — Saker", "Load External Audio Track — Saker")
+        } else {
+            lang.tr("加载外挂字幕 — Saker", "Load External Subtitle — Saker")
+        };
+        let filter_lbl = if is_audio_track {
+            lang.tr("音轨文件", "Audio Track Files")
+        } else {
+            lang.tr("字幕文件", "Subtitle Files")
+        };
+        let filter_all = lang.tr("所有文件", "All Files");
+        let (tx, rx) = async_channel::bounded::<Option<PathBuf>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("saker-sta-track-dialog".into())
+            .spawn(move || {
+                let exts: &[&str] = if is_audio_track {
+                    &[
+                        "mka", "ac3", "eac3", "dts", "thd", "flac", "aac", "m4a", "mp3", "opus",
+                        "ogg", "wav",
+                    ]
+                } else {
+                    &["ass", "ssa", "srt", "vtt", "sub", "idx", "sup"]
+                };
+                let picked = rfd::FileDialog::new()
+                    .set_title(title)
+                    .add_filter(filter_lbl, exts)
+                    .add_filter(filter_all, &["*"])
+                    .pick_file();
+                FILE_DIALOG_OPEN.store(false, Ordering::SeqCst);
+                let _ = tx.send_blocking(picked);
+            });
+        if spawned.is_err() {
+            FILE_DIALOG_OPEN.store(false, Ordering::SeqCst);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(picked)) = rx.recv().await {
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                    view.attach_external_track_file(&picked, is_audio_track, cx);
+                })
+                .await;
+            }
+        })
+        .detach();
+    }
+
     fn handle_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        const EXT_DUB_AUDIO_EXTS: &[&str] = &["mka", "dts", "ac3", "eac3", "thd"];
         let mut dropped_media: Vec<String> = Vec::new();
         for p in paths.paths() {
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
                 .map_or_default(str::to_ascii_lowercase);
-            let s = p.to_string_lossy().into_owned();
             if SUB_EXTS.contains(&ext.as_str()) {
-                if let Some(engine) = self.engine() {
-                    engine.add_subtitle(&s);
-                    let name = p
-                        .file_name()
-                        .map_or_else(|| s.clone(), |n| n.to_string_lossy().into_owned());
-                    let msg = format!(
-                        "{}{name}",
-                        self.config.lang().tr("已加载字幕：", "Loaded subtitle: ")
-                    );
-                    self.show_osd(icons::SUBTITLES, msg, cx);
-                }
+                self.attach_external_track_file(p, false, cx);
+            } else if self.snapshot.has_media
+                && !self.snapshot.is_audio_only
+                && EXT_DUB_AUDIO_EXTS.contains(&ext.as_str())
+            {
+                self.attach_external_track_file(p, true, cx);
             } else {
-                dropped_media.push(s);
+                dropped_media.push(p.to_string_lossy().into_owned());
             }
         }
         if dropped_media.len() == 1 {
@@ -1631,7 +2243,10 @@ impl PlayerView {
         if self.seek_drag_vel.abs() > 0.015 {
             return true;
         }
-        if self.update_state == UpdateUiState::Checking {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Verifying { .. }
+        ) {
             return true;
         }
         if self
@@ -1725,7 +2340,10 @@ impl PlayerView {
             changed = true;
         }
 
-        if self.update_state == UpdateUiState::Checking {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Verifying { .. }
+        ) {
             changed = true;
         }
 
@@ -1875,6 +2493,7 @@ impl PlayerView {
     }
 
     fn reset_playback_speed(&mut self, cx: &mut Context<Self>) {
+        self.hold_boost_prev_speed = None;
         if (self.snapshot.speed - 1.0).abs() > 0.01
             && let Some(eng) = self.engine()
         {
@@ -1887,6 +2506,43 @@ impl PlayerView {
             self.show_osd(icons::PLAY, msg, cx);
             cx.notify();
         }
+    }
+
+    /// Engages temporary Hold-to-Boost fast-forward (`2.5×` default, or `3.5×` if base speed >= `1.9×`).
+    /// Releasing the mouse button or `→` key snaps back to the exact prior speed in `0 ms`!
+    fn engage_hold_speed_boost(&mut self, cx: &mut Context<Self>) {
+        if self.hold_boost_prev_speed.is_some()
+            || !self.snapshot.has_media
+            || self.snapshot.is_paused
+        {
+            return;
+        }
+        let Some(eng) = self.engine() else {
+            return;
+        };
+        let prev = self.snapshot.speed.clamp(0.20, 8.0);
+        let boost = if prev >= 1.9 {
+            (prev + 1.5).min(8.0)
+        } else {
+            2.5
+        };
+        self.hold_boost_prev_speed = Some(prev);
+        self.hold_boost_active_speed = boost;
+        eng.set_speed(boost);
+        self.snapshot.speed = boost;
+        cx.notify();
+    }
+
+    fn release_hold_speed_boost(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prev) = self.hold_boost_prev_speed.take() else {
+            return false;
+        };
+        if let Some(eng) = self.engine() {
+            eng.set_speed(prev);
+            self.snapshot.speed = prev;
+        }
+        cx.notify();
+        true
     }
 
     fn render_hero_play_button(
@@ -2009,11 +2665,7 @@ impl PlayerView {
                 }),
             )
             .when_some(active_speed, |el, val| {
-                let label = if ((val * 10.0).round() - val * 10.0).abs() < 0.05 {
-                    format!("{val:.1}×")
-                } else {
-                    format!("{val:.2}×")
-                };
+                let label = format_speed_shared(val);
                 el.when(!is_forward, |r| {
                     r.child(icon(icons::REWIND, 11.0, rgb(ACCENT_AMBER)))
                 })
@@ -2022,7 +2674,7 @@ impl PlayerView {
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(ACCENT_AMBER))
-                        .child(SharedString::from(label)),
+                        .child(label),
                 )
                 .when(is_forward, |r| {
                     r.child(icon(icons::FORWARD, 11.0, rgb(ACCENT_AMBER)))
@@ -2082,28 +2734,31 @@ impl PlayerView {
         );
     }
 
-    /// Starts seekbar scrubbing with instant 1:1 thumb placement and immediate preview seek.
+    /// Starts seekbar scrubbing with instant 1:1 thumb placement.
+    /// - **Video Mode**: Immediately dispatches fast IDR preview frame seek.
+    /// - **Music Mode**: Pins thumb & timecode at 240Hz without double-seeking on `MouseDown`+`MouseUp`
+    ///   or flooding Bluetooth A2DP buffers with stale intermediate drag fragments; commits a single
+    ///   `< 12 ms` cut cleanly in `finish_seek_drag` on mouse release!
     fn begin_seek_drag(&mut self, rel: f32, cx: &mut Context<Self>) {
         let clamped = rel.clamp(0.0, 1.0);
         self.is_dragging_seek = true;
         self.seek_drag_ratio = Some(clamped);
         self.seek_hover_ratio = Some(clamped);
         self.seek_settle_target = None;
+        self.thumbnailer.cancel_hover();
         let duration = self.snapshot.duration;
         if duration > 0.1 {
             let target = (f64::from(clamped) * duration).clamp(0.0, duration);
             self.snapshot.position = target;
             self.last_scrub_dispatch = Instant::now();
             self.last_scrub_secs = target;
-            if let Some(eng) = self.engine() {
-                eng.hot
+            if !self.snapshot.is_audio_only
+                && let Some(eng) = self.engine()
+            {
+                eng.hot()
                     .position_bits
                     .store(target.to_bits(), Ordering::Relaxed);
-                if self.snapshot.is_audio_only {
-                    eng.seek_exact(target);
-                } else {
-                    eng.seek_fast(target);
-                }
+                eng.seek_fast(target);
             }
         }
         self.wake_chrome(cx);
@@ -2111,8 +2766,7 @@ impl PlayerView {
     }
 
     /// Updates seekbar thumb at full 120Hz/240Hz display rate while feeding our single-slot
-    /// lock-free seek mailbox at up to ~165 Hz (`6ms`), guaranteeing `< 12 ms` latest-wins IDR
-    /// preview with zero queue buildup inside `libmpv`.
+    /// lock-free video seek mailbox at up to ~165 Hz (`6ms`) for Video Mode.
     fn update_seek_drag(&mut self, rel: f32, cx: &mut Context<Self>) {
         let clamped = rel.clamp(0.0, 1.0);
         if let Some(prev) = self.seek_drag_ratio {
@@ -2127,20 +2781,17 @@ impl PlayerView {
         if duration > 0.1 {
             let target = (f64::from(clamped) * duration).clamp(0.0, duration);
             self.snapshot.position = target;
-            if self.last_scrub_dispatch.elapsed() >= Duration::from_millis(6)
+            if !self.snapshot.is_audio_only
+                && self.last_scrub_dispatch.elapsed() >= Duration::from_millis(6)
                 && (target - self.last_scrub_secs).abs() >= 0.02
             {
                 self.last_scrub_dispatch = Instant::now();
                 self.last_scrub_secs = target;
                 if let Some(eng) = self.engine() {
-                    eng.hot
+                    eng.hot()
                         .position_bits
                         .store(target.to_bits(), Ordering::Relaxed);
-                    if self.snapshot.is_audio_only {
-                        eng.seek_exact(target);
-                    } else {
-                        eng.seek_fast(target);
-                    }
+                    eng.seek_fast(target);
                 }
             }
         }
@@ -2152,6 +2803,8 @@ impl PlayerView {
     /// the progress bar never twitches backward to an earlier GOP keyframe.
     fn finish_seek_drag(&mut self, cx: &mut Context<Self>) {
         self.is_dragging_seek = false;
+        self.thumbnailer.cancel_hover();
+        self.post_seek_quiet_until = Some(Instant::now() + Duration::from_millis(2200));
         if let Some(rel) = self.seek_drag_ratio.take() {
             let duration = self.snapshot.duration;
             if duration > 0.1 {
@@ -2160,7 +2813,7 @@ impl PlayerView {
                 self.last_scrub_secs = target;
                 self.seek_settle_target = Some((target, Instant::now()));
                 if let Some(eng) = self.engine() {
-                    eng.hot
+                    eng.hot()
                         .position_bits
                         .store(target.to_bits(), Ordering::Relaxed);
                     eng.seek_exact(target);
@@ -2341,17 +2994,96 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
-                    self.seek_settle_target = None;
-                    let delta = if shift { 30.0 } else { 10.0 };
-                    eng.seek_relative(delta);
-                    if !self.snapshot.is_audio_only {
-                        self.show_osd(
-                            icons::FORWARD,
-                            format!("{delta:+.0} {}", lang.tr("秒", "s")),
-                            cx,
-                        );
+                    if shift {
+                        self.seek_settle_target = None;
+                        eng.seek_relative(30.0);
+                        if !self.snapshot.is_audio_only {
+                            self.show_osd(
+                                icons::FORWARD,
+                                format!("+30 {}", lang.tr("秒", "s")),
+                                cx,
+                            );
+                        }
+                        self.wake_chrome(cx);
+                    } else if ev.is_held {
+                        // Windows key-repeat arrived while holding `→`: ensure Hold-to-Boost is active!
+                        self.right_arrow_down_seq = None;
+                        self.engage_hold_speed_boost(cx);
+                    } else if self.hold_boost_prev_speed.is_none() {
+                        // Initial `→` press: arm 210ms hold-to-boost timer; quick tap (<210ms) seeks +10s on KeyUp!
+                        self.press_seq_counter = self.press_seq_counter.wrapping_add(1);
+                        let seq = self.press_seq_counter;
+                        self.right_arrow_down_seq = Some(seq);
+                        let win_handle = self.win_handle;
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(210))
+                                .await;
+                            let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                                if view.right_arrow_down_seq == Some(seq) {
+                                    view.right_arrow_down_seq = None;
+                                    view.engage_hold_speed_boost(cx);
+                                }
+                            })
+                            .await;
+                        })
+                        .detach();
                     }
-                    self.wake_chrome(cx);
+                }
+            }
+            "up" if alt => {
+                if self.snapshot.has_media && !self.snapshot.is_audio_only {
+                    let next = (self.config.sub_scale + 0.10).clamp(0.50, 2.00);
+                    self.config.sub_scale = (next * 100.0).round() / 100.0;
+                    save_config(&self.config);
+                    if let Some(eng) = self.engine() {
+                        eng.set_sub_scale(self.config.sub_scale);
+                    }
+                    self.show_osd(
+                        icons::SUBTITLES,
+                        format!(
+                            "{}: {:.0}%",
+                            lang.tr("字幕字号", "Subtitle Size"),
+                            self.config.sub_scale * 100.0
+                        ),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+            "down" if alt => {
+                if self.snapshot.has_media && !self.snapshot.is_audio_only {
+                    let next = (self.config.sub_scale - 0.10).clamp(0.50, 2.00);
+                    self.config.sub_scale = (next * 100.0).round() / 100.0;
+                    save_config(&self.config);
+                    if let Some(eng) = self.engine() {
+                        eng.set_sub_scale(self.config.sub_scale);
+                    }
+                    self.show_osd(
+                        icons::SUBTITLES,
+                        format!(
+                            "{}: {:.0}%",
+                            lang.tr("字幕字号", "Subtitle Size"),
+                            self.config.sub_scale * 100.0
+                        ),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+            "0" if alt => {
+                if self.snapshot.has_media && !self.snapshot.is_audio_only {
+                    self.config.sub_scale = 1.0;
+                    save_config(&self.config);
+                    if let Some(eng) = self.engine() {
+                        eng.set_sub_scale(1.0);
+                    }
+                    self.show_osd(
+                        icons::SUBTITLES,
+                        lang.tr("字幕字号已重置 (100%)", "Subtitle Size Reset (100%)"),
+                        cx,
+                    );
+                    cx.notify();
                 }
             }
             "up" => {
@@ -2359,7 +3091,7 @@ impl PlayerView {
                     && self.snapshot.has_media
                 {
                     eng.adjust_volume(5.0);
-                    let v = eng.hot.volume();
+                    let v = eng.hot().volume();
                     self.snapshot.volume = v;
                     self.snapshot.is_muted = false;
                     if !self.snapshot.is_audio_only {
@@ -2378,7 +3110,7 @@ impl PlayerView {
                     && self.snapshot.has_media
                 {
                     eng.adjust_volume(-5.0);
-                    let v = eng.hot.volume();
+                    let v = eng.hot().volume();
                     self.snapshot.volume = v;
                     if !self.snapshot.is_audio_only {
                         self.show_osd_bar(
@@ -2451,12 +3183,73 @@ impl PlayerView {
                     }
                 }
             }
+            "[" if ctrl => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && let Some(secs) = eng.adjust_audio_delay_ms(-50)
+                {
+                    self.show_osd(
+                        icons::AUDIO_LINES,
+                        format!(
+                            "{}: {:+.0} ms",
+                            lang.tr("音频延迟", "Audio Delay"),
+                            secs * 1000.0
+                        ),
+                        cx,
+                    );
+                }
+            }
+            "]" if ctrl => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && let Some(secs) = eng.adjust_audio_delay_ms(50)
+                {
+                    self.show_osd(
+                        icons::AUDIO_LINES,
+                        format!(
+                            "{}: {:+.0} ms",
+                            lang.tr("音频延迟", "Audio Delay"),
+                            secs * 1000.0
+                        ),
+                        cx,
+                    );
+                }
+            }
+            "\\" if ctrl => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && eng.reset_audio_delay()
+                {
+                    self.show_osd(
+                        icons::AUDIO_LINES,
+                        lang.tr("音频延迟已重置 (0 ms)", "Audio Delay Reset (0 ms)"),
+                        cx,
+                    );
+                }
+            }
             "[" => {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
-                    let next = (self.snapshot.speed - 0.25).clamp(0.25, 4.0);
+                    self.hold_boost_prev_speed = None;
+                    let cur = self.snapshot.speed;
+                    let step = if cur > 3.01 {
+                        0.50
+                    } else if cur > 0.51 {
+                        0.25
+                    } else {
+                        0.10
+                    };
+                    let mut next = ((cur - step) * 100.0).round() / 100.0;
+                    if (next - 1.0).abs() < 0.06 {
+                        next = 1.0;
+                    }
+                    let next = next.clamp(0.20, 8.0);
                     eng.set_speed(next);
+                    self.snapshot.speed = next;
                     self.show_osd(
                         icons::GAUGE,
                         format!("{} {next:.2}×", lang.tr("倍速", "Speed")),
@@ -2468,8 +3261,22 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
-                    let next = (self.snapshot.speed + 0.25).clamp(0.25, 4.0);
+                    self.hold_boost_prev_speed = None;
+                    let cur = self.snapshot.speed;
+                    let step = if cur >= 3.00 {
+                        0.50
+                    } else if cur >= 0.50 {
+                        0.25
+                    } else {
+                        0.10
+                    };
+                    let mut next = ((cur + step) * 100.0).round() / 100.0;
+                    if (next - 1.0).abs() < 0.06 {
+                        next = 1.0;
+                    }
+                    let next = next.clamp(0.20, 8.0);
                     eng.set_speed(next);
+                    self.snapshot.speed = next;
                     self.show_osd(
                         icons::GAUGE,
                         format!("{} {next:.2}×", lang.tr("倍速", "Speed")),
@@ -2481,8 +3288,58 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
+                    self.hold_boost_prev_speed = None;
                     eng.set_speed(1.0);
+                    self.snapshot.speed = 1.0;
                     self.show_osd(icons::GAUGE, lang.tr("倍速 1.00×", "Speed 1.00×"), cx);
+                }
+            }
+            "z" => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                {
+                    if shift {
+                        if eng.reset_sub_delay() {
+                            self.show_osd(
+                                icons::SUBTITLES,
+                                lang.tr("字幕延迟已重置 (0.0s)", "Sub Delay Reset (0.0s)"),
+                                cx,
+                            );
+                        }
+                    } else if let Some(secs) = eng.adjust_sub_delay_ms(-100) {
+                        self.show_osd(
+                            icons::SUBTITLES,
+                            format!("{}: {secs:+.1}s", lang.tr("字幕延迟", "Sub Delay")),
+                            cx,
+                        );
+                    } else {
+                        self.show_osd(
+                            icons::SUBTITLES,
+                            lang.tr("当前无活动字幕轨", "No active subtitle track"),
+                            cx,
+                        );
+                    }
+                }
+            }
+            "x" => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                {
+                    if let Some(secs) = eng.adjust_sub_delay_ms(100) {
+                        self.show_osd(
+                            icons::SUBTITLES,
+                            format!("{}: {secs:+.1}s", lang.tr("字幕延迟", "Sub Delay")),
+                            cx,
+                        );
+                    } else {
+                        self.show_osd(
+                            icons::SUBTITLES,
+                            lang.tr("当前无活动字幕轨", "No active subtitle track"),
+                            cx,
+                        );
+                    }
                 }
             }
             "," => {
@@ -2507,8 +3364,71 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
-                    let msg = eng.cycle_audio(lang);
-                    self.show_osd(icons::AUDIO_LINES, msg, cx);
+                    if ctrl && !self.snapshot.is_audio_only {
+                        if eng.reset_audio_delay() {
+                            self.show_osd(
+                                icons::AUDIO_LINES,
+                                lang.tr("音频延迟已重置 (0 ms)", "Audio Delay Reset (0 ms)"),
+                                cx,
+                            );
+                        }
+                    } else if (shift || alt) && !self.snapshot.is_audio_only {
+                        let delta = if shift { 50 } else { -50 };
+                        if let Some(secs) = eng.adjust_audio_delay_ms(delta) {
+                            self.show_osd(
+                                icons::AUDIO_LINES,
+                                format!(
+                                    "{}: {:+.0} ms",
+                                    lang.tr("音频延迟", "Audio Delay"),
+                                    secs * 1000.0
+                                ),
+                                cx,
+                            );
+                        }
+                    } else {
+                        let msg = eng.cycle_audio(lang);
+                        self.show_osd(icons::AUDIO_LINES, msg, cx);
+                    }
+                }
+            }
+            "c" => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && let Some(mode) = eng.cycle_aspect_mode()
+                {
+                    let label = match mode {
+                        1 => lang.tr("画面比例：16:9", "Aspect: 16:9"),
+                        2 => lang.tr("画面比例：铺满去黑边", "Aspect: Fill / Crop"),
+                        3 => lang.tr("画面比例：4:3", "Aspect: 4:3"),
+                        _ => lang.tr("画面比例：原始自动", "Aspect: Auto"),
+                    };
+                    self.show_osd(icons::FS_ENTER, label, cx);
+                }
+            }
+            "b" => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                {
+                    let state = eng.cycle_ab_loop();
+                    self.ab_loop_ui = state;
+                    let msg = match state {
+                        Some((a, None)) => format!(
+                            "{} {}",
+                            lang.tr("A-B 循环起点 A =", "A-B Loop A ="),
+                            format_time(a)
+                        ),
+                        Some((a, Some(b))) => format!(
+                            "{} {} → {}",
+                            lang.tr("A-B 循环已开启：", "A-B Loop Active:"),
+                            format_time(a),
+                            format_time(b)
+                        ),
+                        None => lang.tr("已关闭 A-B 循环", "A-B Loop Cleared").to_string(),
+                    };
+                    self.show_osd(icons::REPEAT, msg, cx);
+                    cx.notify();
                 }
             }
             "v" => {
@@ -2568,6 +3488,19 @@ impl PlayerView {
                     );
                 }
             }
+            "r" if shift => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && let Some(deg) = eng.rotate_90_cw()
+                {
+                    self.show_osd(
+                        icons::REPEAT,
+                        format!("{} {deg}°", lang.tr("画面旋转", "Rotation")),
+                        cx,
+                    );
+                }
+            }
             "r" => {
                 if let Some(eng) = self.engine() {
                     let dr = eng.toggle_display_resample();
@@ -2586,6 +3519,31 @@ impl PlayerView {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_key_up(&mut self, ev: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_popover == ActivePopover::OpenUrl {
+            return;
+        }
+        if ev.keystroke.key.as_str() == "right" {
+            let was_quick_tap = self.right_arrow_down_seq.take().is_some();
+            if self.release_hold_speed_boost(cx) {
+                return;
+            }
+            if was_quick_tap
+                && !ev.keystroke.modifiers.shift
+                && let Some(eng) = self.engine()
+                && self.snapshot.has_media
+            {
+                self.seek_settle_target = None;
+                eng.seek_relative(10.0);
+                if !self.snapshot.is_audio_only {
+                    let lang = self.config.lang();
+                    self.show_osd(icons::FORWARD, format!("+10 {}", lang.tr("秒", "s")), cx);
+                }
+                self.wake_chrome(cx);
+            }
         }
     }
 
@@ -3208,9 +4166,9 @@ impl PlayerView {
             s.title.clone()
         };
         let chapter_suffix = if s.current_chapter >= 0 {
-            self.chapters
+            self.chapter_suffixes
                 .get(s.current_chapter as usize)
-                .map(|c| format!("· {}", c.title))
+                .cloned()
         } else {
             None
         };
@@ -3287,7 +4245,7 @@ impl PlayerView {
                                         .text_size(px(12.0))
                                         .text_color(rgb(TEXT_MUTED))
                                         .truncate()
-                                        .child(SharedString::from(ch)),
+                                        .child(ch),
                                 )
                             })
                             // Transient 2.6s Optical Telemetry Toast Badges (HW+ · HDR10 · HQ)
@@ -3437,18 +4395,6 @@ impl PlayerView {
         let hover_ratio = self.seek_hover_ratio;
         let track_thick = self.is_dragging_seek || hover_ratio.is_some();
 
-        let chapters_for_ticks: Vec<f32> = if duration > 1.0 {
-            self.chapters
-                .iter()
-                .filter_map(|c| {
-                    let r = (c.time_secs / duration) as f32;
-                    if r > 0.01 && r < 0.99 { Some(r) } else { None }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         let has_active_sub = self.tracks.iter().any(|t| t.kind == "sub" && t.selected);
         let seek_track_w =
             (dock_w - 2.0 * (1.0 + VIDEO_OSC_PAD_X + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP)).max(80.0);
@@ -3515,7 +4461,8 @@ impl PlayerView {
                     .gap(px(6.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(self.active_popover == ActivePopover::Tracks, |el| {
-                        el.child(self.render_tracks_popover(cx))
+                        let win_h = f32::from(window.viewport_size().height);
+                        el.child(self.render_tracks_popover(dock_w, win_h, cx))
                     })
                     // Row 1: Volume | Rewind · Play/Pause · Forward | Subs · Chapters · PiP · FS
                     .child(
@@ -3790,13 +4737,22 @@ impl PlayerView {
                                         hover_ratio.filter(|_| duration > 1.0 && !self.is_pip),
                                         |bar, hr| {
                                             let hover_secs = f64::from(hr) * duration;
-                                            let t_str = format_time(hover_secs);
+                                            let t_str =
+                                                format_timestamp_shared(hover_secs, false, false);
                                             let ch = self
                                                 .chapter_title_at(hover_secs)
                                                 .map(ToString::to_string);
-                                            let thumb = self
-                                                .thumbnailer
-                                                .request_and_get(hover_secs, duration);
+                                            let suppress_thumb_decode = self.is_dragging_seek
+                                                || self
+                                                    .post_seek_quiet_until
+                                                    .is_some_and(|t| Instant::now() < t);
+                                            let thumb = if suppress_thumb_decode {
+                                                self.thumbnailer
+                                                    .lookup_cached_only(hover_secs, duration)
+                                            } else {
+                                                self.thumbnailer
+                                                    .request_and_get(hover_secs, duration)
+                                            };
 
                                             if let Some(frame_img) = thumb {
                                                 let smooth_hr =
@@ -3852,9 +4808,7 @@ impl PlayerView {
                                                                         .text_color(rgb(
                                                                             ACCENT_AMBER,
                                                                         ))
-                                                                        .child(SharedString::from(
-                                                                            t_str,
-                                                                        )),
+                                                                        .child(t_str),
                                                                 )
                                                                 .when_some(ch, |row, title| {
                                                                     row.child(
@@ -3896,7 +4850,7 @@ impl PlayerView {
                                                                 .text_size(px(12.0))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(rgb(ACCENT_AMBER))
-                                                                .child(SharedString::from(t_str)),
+                                                                .child(t_str),
                                                         )
                                                         .when_some(ch, |tip, title| {
                                                             tip.child(
@@ -3963,15 +4917,73 @@ impl PlayerView {
                                                         )),
                                                 )
                                             })
-                                            .children(chapters_for_ticks.into_iter().map(|r| {
-                                                div()
-                                                    .absolute()
-                                                    .top_0()
-                                                    .bottom_0()
-                                                    .left(gpui::relative(r))
-                                                    .w(px(2.0))
-                                                    .bg(rgba(0x0000_00B3))
-                                            }))
+                                            .when(
+                                                duration > 1.0 && !self.chapters.is_empty(),
+                                                |bar| {
+                                                    bar.children(self.chapters.iter().filter_map(
+                                                        |c| {
+                                                            let r = (c.time_secs / duration) as f32;
+                                                            if r > 0.01 && r < 0.99 {
+                                                                Some(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .top_0()
+                                                                        .bottom_0()
+                                                                        .left(gpui::relative(r))
+                                                                        .w(px(2.0))
+                                                                        .bg(rgba(0x0000_00B3)),
+                                                                )
+                                                            } else {
+                                                                None
+                                                            }
+                                                        },
+                                                    ))
+                                                },
+                                            )
+                                            .when_some(
+                                                self.ab_loop_ui.filter(|_| duration > 1.0),
+                                                |bar, (a_s, b_opt)| {
+                                                    let a_pct =
+                                                        ((a_s / duration) as f32).clamp(0.0, 1.0);
+                                                    let b_pct = b_opt.map_or(a_pct, |b| {
+                                                        ((b / duration) as f32).clamp(a_pct, 1.0)
+                                                    });
+                                                    bar.when(b_pct > a_pct + 0.002, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(-1.0))
+                                                                .bottom(px(-1.0))
+                                                                .left(gpui::relative(a_pct))
+                                                                .w(gpui::relative(b_pct - a_pct))
+                                                                .rounded(px(3.0))
+                                                                .bg(rgba(0x34D3_9955)),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(-3.0))
+                                                            .bottom(px(-3.0))
+                                                            .left(gpui::relative(a_pct))
+                                                            .w(px(2.5))
+                                                            .rounded(px(1.5))
+                                                            .bg(rgb(0x0034_D399)),
+                                                    )
+                                                    .when(b_opt.is_some(), |el| {
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(-3.0))
+                                                                .bottom(px(-3.0))
+                                                                .left(gpui::relative(b_pct))
+                                                                .w(px(2.5))
+                                                                .rounded(px(1.5))
+                                                                .bg(rgb(0x0034_D399)),
+                                                        )
+                                                    })
+                                                },
+                                            )
                                             .when(track_thick, |bar| {
                                                 bar.child(
                                                     div()
@@ -4044,7 +5056,7 @@ impl PlayerView {
         };
         let lang = self.config.lang();
         let subtitle: SharedString = match (s.artist.is_empty(), s.album.is_empty()) {
-            (false, false) => SharedString::from(format!("{} · {}", s.artist, s.album)),
+            (false, false) => self.cached_music_subtitle.2.clone(),
             (false, true) => s.artist.clone(),
             (true, false) => s.album.clone(),
             (true, true) => SharedString::new_static(lang.tr("本地音频", "Local Audio")),
@@ -4117,6 +5129,8 @@ impl PlayerView {
                             anchor_phys_y: (f32::from(ev.position.y) * scale).round() as i32,
                             active: false,
                             toggle_pause_on_click: false,
+                            press_seq: 0,
+                            boost_activated: false,
                         });
                     }
                 }),
@@ -5024,9 +6038,192 @@ impl PlayerView {
     }
 
     // =========================================================================
-    // Anchored Tracks & Speed Popover (Subtitles + Audio + 1-Click Speed)
+    // Stage 3: Pure-Rust DirectWrite Crisp Vector Subtitle Overlay (`0` extra GPU passes!)
     // =========================================================================
-    fn render_tracks_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_native_subtitle_overlay(
+        &self,
+        window: &Window,
+        show_video_chrome: bool,
+    ) -> impl IntoElement {
+        use crate::rust_subtitle::SubtitleAlign;
+
+        let vp = window.viewport_size();
+        let win_h = f32::from(vp.height).max(240.0);
+        let win_w = f32::from(vp.width).max(320.0);
+        let base_font_px =
+            (win_h * 0.033 * self.config.sub_scale.clamp(0.5, 2.0)).clamp(13.0, 54.0);
+        let bottom_margin = if show_video_chrome {
+            if self.is_pip { 78.0 } else { 116.0 }
+        } else if self.is_pip {
+            16.0
+        } else {
+            36.0
+        };
+        let top_margin = if show_video_chrome { 54.0 } else { 24.0 };
+        let max_line_w = (win_w * 0.88).max(240.0);
+
+        let top_cues = &self.sub_layout_cache.top;
+        let mid_cues = &self.sub_layout_cache.mid;
+        let bot_cues = &self.sub_layout_cache.bot;
+
+        let render_cue_transparent = |cue: &CachedSubtitleCue, fpx: f32, max_w: f32| {
+            let text_col = cue.color_rgb.map_or(rgb(0x00FA_FBFD), rgb);
+            let align_row = match cue.align {
+                SubtitleAlign::TopLeft | SubtitleAlign::MidLeft | SubtitleAlign::BottomLeft => {
+                    div().w_full().flex().justify_start()
+                }
+                SubtitleAlign::TopRight | SubtitleAlign::MidRight | SubtitleAlign::BottomRight => {
+                    div().w_full().flex().justify_end()
+                }
+                SubtitleAlign::TopCenter
+                | SubtitleAlign::MidCenter
+                | SubtitleAlign::BottomCenter => div().w_full().flex().justify_center(),
+            };
+            let align_mode = match cue.align {
+                SubtitleAlign::TopLeft | SubtitleAlign::MidLeft | SubtitleAlign::BottomLeft => 0_u8,
+                SubtitleAlign::TopRight | SubtitleAlign::MidRight | SubtitleAlign::BottomRight => {
+                    2_u8
+                }
+                SubtitleAlign::TopCenter
+                | SubtitleAlign::MidCenter
+                | SubtitleAlign::BottomCenter => 1_u8,
+            };
+            let weight = if cue.bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::SEMIBOLD
+            };
+            let italic = cue.italic;
+            let make_text_layer = |line_text: SharedString, col: gpui::Rgba| {
+                let mut el = div()
+                    .text_size(px(fpx))
+                    .line_height(px(fpx * 1.28))
+                    .font_weight(weight)
+                    .text_color(col);
+                el = match align_mode {
+                    0 => el.text_left(),
+                    2 => el.text_right(),
+                    _ => el.text_center(),
+                };
+                if italic {
+                    el = el.italic();
+                }
+                el.child(line_text)
+            };
+
+            // 100% transparent background (no dark box) with crisp 4-direction cinema halo + drop shadow.
+            // Zero per-frame String/Vec allocations: borrows pre-split `SharedString` lines from cache!
+            let mut stack = div()
+                .max_w(px(max_w))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0));
+            for shared in &cue.lines {
+                let outline_col = rgba(0x0000_00B8);
+                let shadow_col = rgba(0x0000_00E6);
+                let line_box = div()
+                    .relative()
+                    .max_w(px(max_w))
+                    .child(
+                        make_text_layer(shared.clone(), shadow_col)
+                            .absolute()
+                            .top(px(1.8))
+                            .left(px(1.2))
+                            .w_full(),
+                    )
+                    .child(
+                        make_text_layer(shared.clone(), outline_col)
+                            .absolute()
+                            .top(px(-1.0))
+                            .left(px(-1.0))
+                            .w_full(),
+                    )
+                    .child(
+                        make_text_layer(shared.clone(), outline_col)
+                            .absolute()
+                            .top(px(-1.0))
+                            .left(px(1.0))
+                            .w_full(),
+                    )
+                    .child(
+                        make_text_layer(shared.clone(), outline_col)
+                            .absolute()
+                            .top(px(1.0))
+                            .left(px(-1.0))
+                            .w_full(),
+                    )
+                    .child(
+                        make_text_layer(shared.clone(), text_col)
+                            .relative()
+                            .w_full(),
+                    );
+                stack = stack.child(line_box);
+            }
+            align_row.child(stack)
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .when(!top_cues.is_empty(), |root| {
+                let mut col = div()
+                    .absolute()
+                    .top(px(top_margin))
+                    .left(px(28.0))
+                    .right(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0));
+                for c in top_cues {
+                    col = col.child(render_cue_transparent(
+                        c,
+                        (base_font_px * 0.88).max(14.0),
+                        max_line_w,
+                    ));
+                }
+                root.child(col)
+            })
+            .when(!mid_cues.is_empty(), |root| {
+                let mut col = div()
+                    .absolute()
+                    .inset_0()
+                    .px(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0));
+                for c in mid_cues {
+                    col = col.child(render_cue_transparent(c, base_font_px, max_line_w));
+                }
+                root.child(col)
+            })
+            .when(!bot_cues.is_empty(), |root| {
+                let mut col = div()
+                    .absolute()
+                    .bottom(px(bottom_margin))
+                    .left(px(28.0))
+                    .right(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0));
+                for c in bot_cues {
+                    col = col.child(render_cue_transparent(c, base_font_px, max_line_w));
+                }
+                root.child(col)
+            })
+    }
+
+    // =========================================================================
+    // Anchored Parallel Tracks & Speed Popover (Side-by-Side Subtitles | Audio + Speed)
+    // =========================================================================
+    fn render_tracks_popover(
+        &self,
+        dock_w: f32,
+        win_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let lang = self.config.lang();
         let audio: Vec<MediaTrack> = self
             .tracks
@@ -5040,9 +6237,18 @@ impl PlayerView {
             .filter(|t| t.kind == "sub")
             .cloned()
             .collect();
+        // Only show the parallel Audio Track column when the video actually has audio options!
+        let show_audio_col = !audio.is_empty();
+        let popover_w = if show_audio_col {
+            dock_w.clamp(352.0, 504.0)
+        } else {
+            dock_w.min(284.0)
+        };
+        let col_scroll_h = (win_h - 210.0).clamp(132.0, 248.0);
         let no_sub_selected = !subs.iter().any(|t| t.selected);
         let cur_speed = self.snapshot.speed;
         let speeds = [0.75_f64, 1.0, 1.25, 1.5, 2.0];
+        let win_handle = self.win_handle;
 
         div()
             .id("tracks-popover")
@@ -5050,7 +6256,7 @@ impl PlayerView {
             .absolute()
             .bottom(px(92.0))
             .right(px(0.0))
-            .w(px(284.0))
+            .w(px(popover_w))
             .p(px(10.0))
             .rounded(px(12.0))
             .bg(rgba(GLASS_OBSIDIAN))
@@ -5060,220 +6266,458 @@ impl PlayerView {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Top Row: Parallel Two-Column Layout (`字幕` Left | `音轨` Right when `show_audio_col` is true!)
             .child(
                 div()
-                    .id("tracks-scroll")
-                    .max_h(px(300.0))
-                    .overflow_y_scroll()
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .items_start()
+                    .gap(px(8.0))
+                    // Left Column: Subtitles + `+ 加载…` + Independent Scroll List
                     .child(
                         div()
-                            .px(px(10.0))
-                            .pt(px(4.0))
-                            .pb(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(lang.tr("字幕", "Subtitles")),
-                    )
-                    .child(
-                        div()
-                            .id("sub-off-item")
-                            .cursor_pointer()
-                            .h(px(32.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(13.0))
-                            .text_color(if no_sub_selected {
-                                rgb(ACCENT_AMBER)
-                            } else {
-                                rgb(TEXT_SECONDARY)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(eng) = this.engine() {
-                                        eng.select_sub_track(0);
-                                        this.tracks = eng.query_tracks();
-                                    }
-                                    this.active_popover = ActivePopover::None;
-                                    let msg = this.config.lang().tr("关闭字幕", "Subtitles: Off");
-                                    this.show_osd(icons::SUBTITLES, msg, cx);
-                                    cx.stop_propagation();
-                                }),
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .pt(px(2.0))
+                                    .pb(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(icon(icons::SUBTITLES, 12.0, rgb(TEXT_MUTED)))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child(lang.tr("字幕", "Subtitles")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("load-ext-sub-btn")
+                                            .cursor_pointer()
+                                            .h(px(22.0))
+                                            .px(px(7.0))
+                                            .rounded(px(5.0))
+                                            .bg(rgba(0xFFFF_FF0E))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF20)))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.5))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |_, _, _, cx| {
+                                                    Self::open_external_track_dialog(
+                                                        win_handle, lang, false, cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(icon(icons::PLUS, 10.0, rgb(ACCENT_AMBER)))
+                                            .child(lang.tr("加载…", "Load…")),
+                                    ),
                             )
-                            .child(lang.tr("关闭", "Off"))
-                            .when(no_sub_selected, |r| {
-                                r.child(icon(icons::CHECK, 13.0, rgb(ACCENT_AMBER)))
-                            }),
+                            .child(
+                                div()
+                                    .id("tracks-sub-scroll")
+                                    .max_h(px(col_scroll_h))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .id("sub-off-item")
+                                            .cursor_pointer()
+                                            .h(px(31.0))
+                                            .px(px(9.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(7.0))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_size(px(12.5))
+                                            .text_color(if no_sub_selected {
+                                                rgb(ACCENT_AMBER)
+                                            } else {
+                                                rgb(TEXT_SECONDARY)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if let Some(eng) = this.engine() {
+                                                        eng.select_sub_track(0);
+                                                        this.tracks = eng.query_tracks();
+                                                        let (cg, tg) = eng.subtitle_state_gens();
+                                                        this.last_sub_cue_gen = cg;
+                                                        this.last_sub_tracks_gen = tg;
+                                                        this.set_active_sub_cues(
+                                                            eng.active_subtitle_cues(),
+                                                        );
+                                                    }
+                                                    this.active_popover = ActivePopover::None;
+                                                    let msg = this
+                                                        .config
+                                                        .lang()
+                                                        .tr("关闭字幕", "Subtitles: Off");
+                                                    this.show_osd(icons::SUBTITLES, msg, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(lang.tr("关闭", "Off"))
+                                            .when(no_sub_selected, |r| {
+                                                r.child(icon(icons::CHECK, 12.5, rgb(ACCENT_AMBER)))
+                                            }),
+                                    )
+                                    .children(subs.into_iter().enumerate().map(|(i, t)| {
+                                        let id = t.id;
+                                        let sel = t.selected;
+                                        div()
+                                            .id(("sub-track", i))
+                                            .cursor_pointer()
+                                            .h(px(31.0))
+                                            .px(px(9.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(7.0))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .text_size(px(12.5))
+                                            .text_color(if sel {
+                                                rgb(ACCENT_AMBER)
+                                            } else {
+                                                rgb(TEXT_PRIMARY)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(eng) = this.engine() {
+                                                        eng.select_sub_track(id);
+                                                        this.tracks = eng.query_tracks();
+                                                        let (cg, tg) = eng.subtitle_state_gens();
+                                                        this.last_sub_cue_gen = cg;
+                                                        this.last_sub_tracks_gen = tg;
+                                                        this.set_active_sub_cues(
+                                                            eng.active_subtitle_cues(),
+                                                        );
+                                                    }
+                                                    this.active_popover = ActivePopover::None;
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(SharedString::from(t.label)),
+                                            )
+                                            .when(sel, |r| {
+                                                r.child(icon(icons::CHECK, 12.5, rgb(ACCENT_AMBER)))
+                                            })
+                                    })),
+                            ),
                     )
-                    .children(subs.into_iter().enumerate().map(|(i, t)| {
-                        let id = t.id;
-                        let sel = t.selected;
-                        div()
-                            .id(("sub-track", i))
-                            .cursor_pointer()
-                            .h(px(32.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .text_size(px(13.0))
-                            .text_color(if sel {
-                                rgb(ACCENT_AMBER)
-                            } else {
-                                rgb(TEXT_PRIMARY)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(eng) = this.engine() {
-                                        eng.select_sub_track(id);
-                                        this.tracks = eng.query_tracks();
-                                    }
-                                    this.active_popover = ActivePopover::None;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(div().flex_1().truncate().child(SharedString::from(t.label)))
-                            .when(sel, |r| {
-                                r.child(icon(icons::CHECK, 13.0, rgb(ACCENT_AMBER)))
-                            })
-                    }))
-                    .child(
-                        div()
-                            .my(px(6.0))
-                            .mx(px(8.0))
-                            .h(px(1.0))
-                            .bg(rgba(0xFFFF_FF18)),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .pb(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(lang.tr("音轨", "Audio Track")),
-                    )
-                    .children(audio.into_iter().enumerate().map(|(i, t)| {
-                        let id = t.id;
-                        let sel = t.selected;
-                        div()
-                            .id(("aud-track", i))
-                            .cursor_pointer()
-                            .h(px(32.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .text_size(px(13.0))
-                            .text_color(if sel {
-                                rgb(ACCENT_AMBER)
-                            } else {
-                                rgb(TEXT_PRIMARY)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(eng) = this.engine() {
-                                        eng.select_audio_track(id);
-                                        this.tracks = eng.query_tracks();
-                                    }
-                                    this.active_popover = ActivePopover::None;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(div().flex_1().truncate().child(SharedString::from(t.label)))
-                            .when(sel, |r| {
-                                r.child(icon(icons::CHECK, 13.0, rgb(ACCENT_AMBER)))
-                            })
-                    }))
-                    .child(
-                        div()
-                            .my(px(6.0))
-                            .mx(px(8.0))
-                            .h(px(1.0))
-                            .bg(rgba(0xFFFF_FF18)),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .pb(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(lang.tr("倍速", "Playback Speed")),
-                    )
-                    .child(div().px(px(6.0)).pb(px(2.0)).flex().gap(px(4.0)).children(
-                        speeds.into_iter().enumerate().map(|(i, sp)| {
-                            let active = (cur_speed - sp).abs() < 0.05;
-                            let label = if (sp - sp.round()).abs() < 0.01 {
-                                format!("{sp:.0}×")
-                            } else {
-                                format!("{sp:.2}×").trim_end_matches("0×").to_string()
-                                    + if (sp * 10.0 - (sp * 10.0).round()).abs() < 0.01 {
-                                        "×"
-                                    } else {
-                                        ""
-                                    }
-                            };
-                            let clean_lbl = match i {
-                                0 => "0.75×",
-                                1 => "1.0×",
-                                2 => "1.25×",
-                                3 => "1.5×",
-                                _ => "2.0×",
-                            };
-                            let _ = label;
+                    // Right Column: Parallel Audio Track Selector (ONLY rendered when `show_audio_col` is true!)
+                    .when(show_audio_col, |row| {
+                        row.child(
                             div()
-                                .id(("sp-pill", i))
                                 .flex_1()
-                                .cursor_pointer()
-                                .h(px(28.0))
-                                .rounded(px(6.0))
-                                .bg(rgba(if active { 0xFFFF_FF1F } else { 0x0000_0000 }))
-                                .hover(|s| s.bg(rgba(0xFFFF_FF16)))
+                                .min_w_0()
+                                .pl(px(8.0))
+                                .border_l_1()
+                                .border_color(rgba(0xFFFF_FF14))
                                 .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.0))
-                                .text_color(if active {
-                                    rgb(ACCENT_AMBER)
-                                } else {
-                                    rgb(TEXT_SECONDARY)
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Some(eng) = this.engine() {
-                                            eng.set_speed(sp);
-                                        }
-                                        this.snapshot.speed = sp;
-                                        this.active_popover = ActivePopover::None;
-                                        let msg = format!(
-                                            "{} {clean_lbl}",
-                                            this.config.lang().tr("倍速", "Speed")
-                                        );
-                                        this.show_osd(icons::GAUGE, msg, cx);
-                                        cx.stop_propagation();
-                                    }),
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .pt(px(2.0))
+                                        .pb(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(icon(
+                                                    icons::AUDIO_LINES,
+                                                    12.0,
+                                                    rgb(TEXT_MUTED),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .child(lang.tr("音轨", "Audio Track")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("load-ext-aud-btn")
+                                                .cursor_pointer()
+                                                .h(px(22.0))
+                                                .px(px(7.0))
+                                                .rounded(px(5.0))
+                                                .bg(rgba(0xFFFF_FF0E))
+                                                .hover(|st| st.bg(rgba(0xFFFF_FF20)))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.5))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(TEXT_SECONDARY))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        Self::open_external_track_dialog(
+                                                            win_handle, lang, true, cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(icon(icons::PLUS, 10.0, rgb(ACCENT_AMBER)))
+                                                .child(lang.tr("加载…", "Load…")),
+                                        ),
                                 )
-                                .child(clean_lbl)
-                        }),
-                    )),
+                                .child(
+                                    div()
+                                        .id("tracks-aud-scroll")
+                                        .max_h(px(col_scroll_h))
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .children(audio.into_iter().enumerate().map(|(i, t)| {
+                                            let id = t.id;
+                                            let sel = t.selected;
+                                            let label_for_osd = t.label.clone();
+                                            div()
+                                                .id(("aud-track", i))
+                                                .cursor_pointer()
+                                                .h(px(31.0))
+                                                .px(px(9.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(7.0))
+                                                .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .text_size(px(12.5))
+                                                .text_color(if sel {
+                                                    rgb(ACCENT_AMBER)
+                                                } else {
+                                                    rgb(TEXT_PRIMARY)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if let Some(eng) = this.engine() {
+                                                            eng.select_audio_track(id);
+                                                            this.tracks = eng.query_tracks();
+                                                        }
+                                                        this.active_popover = ActivePopover::None;
+                                                        let msg = format!(
+                                                            "{}: {label_for_osd}",
+                                                            this.config.lang().tr("音轨", "Audio")
+                                                        );
+                                                        this.show_osd(icons::AUDIO_LINES, msg, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(SharedString::from(t.label)),
+                                                )
+                                                .when(sel, |r| {
+                                                    r.child(icon(
+                                                        icons::CHECK,
+                                                        12.5,
+                                                        rgb(ACCENT_AMBER),
+                                                    ))
+                                                })
+                                        })),
+                                ),
+                        )
+                    }),
             )
+            // Subtitle Size Preset Row: Small / Medium / Large (synced with `sub_scale` + persisted!)
+            .child(
+                div()
+                    .my(px(7.0))
+                    .mx(px(6.0))
+                    .h(px(1.0))
+                    .bg(rgba(0xFFFF_FF14)),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(lang.tr("字幕大小", "Subtitle Size")),
+                    )
+                    .child(
+                        div().flex().items_center().gap(px(4.0)).children(
+                            [
+                                (0_usize, 0.78_f32, lang.tr("小", "Small")),
+                                (1_usize, 1.00_f32, lang.tr("中", "Medium")),
+                                (2_usize, 1.30_f32, lang.tr("大", "Large")),
+                            ]
+                            .into_iter()
+                            .map(|(idx, preset_scale, label)| {
+                                let cur_s = self.config.sub_scale;
+                                let active = match idx {
+                                    0 => cur_s < 0.89,
+                                    1 => (0.89..=1.14).contains(&cur_s),
+                                    _ => cur_s > 1.14,
+                                };
+                                div()
+                                    .id(("sub-size-preset", idx))
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(if active {
+                                        rgba(0xFFFF_FF1F)
+                                    } else {
+                                        rgba(0xFFFF_FF0C)
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        rgba(0xFFB5_4766)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        rgb(ACCENT_AMBER)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.config.sub_scale = preset_scale;
+                                            save_config(&this.config);
+                                            if let Some(eng) = this.engine() {
+                                                eng.set_sub_scale(preset_scale);
+                                            }
+                                            let msg = format!(
+                                                "{}: {label}",
+                                                this.config.lang().tr("字幕大小", "Subtitle")
+                                            );
+                                            this.show_osd(icons::SUBTITLES, msg, cx);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(label)
+                            }),
+                        ),
+                    ),
+            )
+            // Bottom Footer: Playback Speed Quick Pills
+            .child(
+                div()
+                    .my(px(7.0))
+                    .mx(px(6.0))
+                    .h(px(1.0))
+                    .bg(rgba(0xFFFF_FF14)),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(lang.tr("倍速", "Playback Speed")),
+            )
+            .child(div().px(px(4.0)).pb(px(2.0)).flex().gap(px(4.0)).children(
+                speeds.into_iter().enumerate().map(|(i, sp)| {
+                    let active = (cur_speed - sp).abs() < 0.05;
+                    let clean_lbl = match i {
+                        0 => "0.75×",
+                        1 => "1.0×",
+                        2 => "1.25×",
+                        3 => "1.5×",
+                        _ => "2.0×",
+                    };
+                    div()
+                        .id(("sp-pill", i))
+                        .flex_1()
+                        .cursor_pointer()
+                        .h(px(28.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(if active { 0xFFFF_FF1F } else { 0x0000_0000 }))
+                        .hover(|s| s.bg(rgba(0xFFFF_FF16)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .text_color(if active {
+                            rgb(ACCENT_AMBER)
+                        } else {
+                            rgb(TEXT_SECONDARY)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.hold_boost_prev_speed = None;
+                                if let Some(eng) = this.engine() {
+                                    eng.set_speed(sp);
+                                }
+                                this.snapshot.speed = sp;
+                                this.active_popover = ActivePopover::None;
+                                let msg = format!(
+                                    "{} {clean_lbl}",
+                                    this.config.lang().tr("倍速", "Speed")
+                                );
+                                this.show_osd(icons::GAUGE, msg, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(clean_lbl)
+                }),
+            ))
     }
 
     // =========================================================================
@@ -5419,7 +6863,7 @@ impl PlayerView {
                                         this.snapshot.position = target_t;
                                         this.seek_settle_target = Some((target_t, Instant::now()));
                                         if let Some(eng) = this.engine() {
-                                            eng.hot
+                                            eng.hot()
                                                 .position_bits
                                                 .store(target_t.to_bits(), Ordering::Relaxed);
                                             eng.seek_exact(target_t);
@@ -5775,6 +7219,9 @@ impl PlayerView {
                     .when(tab == SettingsTab::General, |card| {
                         card.child(
                             div()
+                                .id("settings-general-scroll")
+                                .max_h(px(396.0))
+                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
@@ -6059,6 +7506,74 @@ impl PlayerView {
                                     }),
                                 ))
                                 .child(self.setting_toggle_row(
+                                    "sw-hdmi-atmos",
+                                    icons::AUDIO_LINES,
+                                    lang.tr(
+                                        "HDMI 源码直通（Dolby Atmos / DTS:X）",
+                                        "HDMI Bitstream Passthrough (Atmos / DTS:X)",
+                                    ),
+                                    lang.tr(
+                                        "未解码直出 TrueHD / DTS-HD / EAC3 点亮功放与回音壁",
+                                        "Bitstreams raw TrueHD / DTS-HD / EAC3 to AVR or Soundbar",
+                                    ),
+                                    cfg.hdmi_passthrough,
+                                    cx.listener(|this, _, _, cx| {
+                                        let next = !this.config.hdmi_passthrough;
+                                        this.config.hdmi_passthrough = next;
+                                        save_config(&this.config);
+                                        if let Some(eng) = this.engine() {
+                                            eng.set_hdmi_passthrough(next);
+                                        }
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
+                                    "sw-auto-hdr",
+                                    icons::HQ_OPTICAL_ON,
+                                    lang.tr(
+                                        "全屏自动开关 Windows HDR",
+                                        "Auto Windows HDR Switch in Fullscreen",
+                                    ),
+                                    lang.tr(
+                                        "HDR 影片全屏自动点亮系统 HDR，退出自动还原 SDR",
+                                        "Enables Windows HDR for fullscreen HDR video and restores SDR on exit",
+                                    ),
+                                    cfg.auto_hdr_switch,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.auto_hdr_switch = !this.config.auto_hdr_switch;
+                                        if !this.config.auto_hdr_switch {
+                                            let _ = this.display_ctrl.lock().restore_hdr();
+                                        }
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
+                                    "sw-auto-rr",
+                                    icons::GAUGE,
+                                    lang.tr(
+                                        "全屏自动匹配显示器刷新率",
+                                        "Auto Fullscreen Refresh-Rate Match",
+                                    ),
+                                    lang.tr(
+                                        "24p/50p 电影全屏自动切整数倍 Hz，消除 3:2 顿挫",
+                                        "Matches monitor Hz to exact video FPS multiples (24/50/60/120Hz)",
+                                    ),
+                                    cfg.auto_refresh_rate,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.auto_refresh_rate =
+                                            !this.config.auto_refresh_rate;
+                                        if !this.config.auto_refresh_rate {
+                                            this.display_ctrl.lock().restore_refresh_rate();
+                                        }
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
                                     "sw-resume",
                                     icons::CLOCK,
                                     lang.tr(
@@ -6285,13 +7800,55 @@ impl PlayerView {
                     format!("{} · v{v}", lang.tr("已是最新版本", "Up to date")),
                     rgb(0x34D399),
                 ),
-                UpdateUiState::Available { version, .. } => (
-                    format!(
-                        "{} v{version} · {}",
-                        lang.tr("发现新版本", "Update available"),
+                UpdateUiState::Available(avail) => {
+                    let action = if avail.supports_in_app_self_update() {
+                        lang.tr("一键更新", "Install Now")
+                    } else {
                         lang.tr("点击下载", "Download")
+                    };
+                    (
+                        format!(
+                            "{} v{} · {action}",
+                            lang.tr("发现新版本", "Update available"),
+                            avail.version
+                        ),
+                        rgb(ACCENT_INK),
+                    )
+                }
+                UpdateUiState::Downloading {
+                    version,
+                    downloaded,
+                    total,
+                } => {
+                    let dl_mb = (*downloaded as f64) / (1024.0 * 1024.0);
+                    let txt = if let Some(tot) = total.filter(|&t| t > 0) {
+                        let tot_mb = (tot as f64) / (1024.0 * 1024.0);
+                        let pct = ((*downloaded as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+                        format!(
+                            "{} v{version} · {pct:.0}% ({dl_mb:.1} / {tot_mb:.1} MB)",
+                            lang.tr("正在下载", "Downloading")
+                        )
+                    } else {
+                        format!(
+                            "{} v{version} · {dl_mb:.1} MB",
+                            lang.tr("正在下载", "Downloading")
+                        )
+                    };
+                    (txt, rgb(ACCENT_AMBER))
+                }
+                UpdateUiState::Verifying { version } => (
+                    format!(
+                        "{} v{version} (SHA-256)…",
+                        lang.tr("正在校验签名", "Verifying")
                     ),
-                    rgb(ACCENT_INK),
+                    rgb(ACCENT_AMBER),
+                ),
+                UpdateUiState::Installing { version } => (
+                    format!(
+                        "{} v{version}…",
+                        lang.tr("校验通过 · 正在安装并重启", "Verified · Installing")
+                    ),
+                    rgb(0x34D399),
                 ),
                 UpdateUiState::Offline(err) => (
                     format!(
@@ -6423,14 +7980,28 @@ impl PlayerView {
                         .child(icon(icons::UPDATE_ARROW, 14.0, status_color))
                         .child(SharedString::from(status_text))
                 } else {
-                    let is_checking = upd == UpdateUiState::Checking;
-                    let is_uptodate = matches!(upd, UpdateUiState::UpToDate(_));
-                    let avail_url = match &upd {
-                        UpdateUiState::Available { url, .. } => Some(url.clone()),
+                    let is_scanning = matches!(
+                        upd,
+                        UpdateUiState::Checking | UpdateUiState::Verifying { .. }
+                    );
+                    let is_uptodate = matches!(
+                        upd,
+                        UpdateUiState::UpToDate(_) | UpdateUiState::Installing { .. }
+                    );
+                    let dl_progress: Option<f32> = match &upd {
+                        UpdateUiState::Downloading {
+                            downloaded, total, ..
+                        } => Some(total.filter(|&t| t > 0).map_or(0.15, |t| {
+                            (*downloaded as f64 / t as f64).clamp(0.02, 1.0) as f32
+                        })),
                         _ => None,
                     };
-                    let has_avail = avail_url.is_some();
-                    // Oscillating 2px amber laser-scan position (0.0 ..= 0.65) while Checking
+                    let avail_update = match &upd {
+                        UpdateUiState::Available(avail) => Some(avail.clone()),
+                        _ => None,
+                    };
+                    let has_avail = avail_update.is_some();
+                    // Oscillating 2px amber laser-scan position (0.0 ..= 0.65) while Checking/Verifying
                     let laser_left = self.update_scan_started_at.map_or(0.0_f32, |t| {
                         let phase = (t.elapsed().as_secs_f32() / 0.68) % 2.0;
                         let tri = if phase <= 1.0 { phase } else { 2.0 - phase };
@@ -6457,7 +8028,7 @@ impl PlayerView {
                             rgba(0xFFE4_ACFF)
                         } else if is_uptodate {
                             rgba(0x34D3_997A)
-                        } else if is_checking {
+                        } else if is_scanning || dl_progress.is_some() {
                             rgba(0xFFB5_4773)
                         } else {
                             rgba(0xFFFF_FF21)
@@ -6473,8 +8044,8 @@ impl PlayerView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(ref dl) = avail_url {
-                                    open_external_url(dl);
+                                if let Some(ref avail) = avail_update {
+                                    this.trigger_update_install(avail.clone(), cx);
                                 } else {
                                     this.trigger_update_check(cx);
                                 }
@@ -6483,7 +8054,18 @@ impl PlayerView {
                         )
                         .child(icon(icons::UPDATE_ARROW, 14.0, status_color))
                         .child(SharedString::from(status_text))
-                        .when(is_checking, |btn| {
+                        .when_some(dl_progress, |btn, pct| {
+                            btn.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(gpui::relative(pct))
+                                    .h(px(2.5))
+                                    .bg(rgb(ACCENT_AMBER)),
+                            )
+                        })
+                        .when(is_scanning, |btn| {
                             btn.child(
                                 div()
                                     .absolute()
@@ -6524,7 +8106,7 @@ impl PlayerView {
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
                         lang.tr("媒体内核", "Media Core"),
-                        "libmpv (vo=gpu-next · d3d11va Zero-Copy)",
+                        "Pure-Rust MF/D3D11 Optical + libmpv Fallback",
                     ))
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
@@ -7107,7 +8689,7 @@ impl PlayerView {
                               ceil_floor: f32,
                               base_hex: u32,
                               crest_hex: u32,
-                              text: String| {
+                              text: SharedString| {
             let mut raw = [0.0_f32; 64];
             let count = ring.copy_chronological(&mut raw);
             let window_start = count.saturating_sub(GRAPH_SAMPLES);
@@ -7174,75 +8756,82 @@ impl PlayerView {
                         .flex_1()
                         .truncate()
                         .text_color(rgb(0xF1F5F9))
-                        .child(SharedString::from(text)),
+                        .child(text),
                 )
         };
 
         // Contiguous 0-gap dark activity pulse strip (`Network / Disk Activity`) — 100% stack-allocated!
-        let activity_strip_row = |label: &'static str, ring: &TelemetryRing<64>, text: String| {
-            let mut raw = [0.0_f32; 64];
-            let count = ring.copy_chronological(&mut raw);
-            let window_start = count.saturating_sub(GRAPH_SAMPLES);
-            let slice = &raw[window_start..count];
-            let peak = slice.iter().copied().fold(64.0_f32, f32::max);
-            let pad = GRAPH_SAMPLES.saturating_sub(slice.len());
-            let mut heights = [0.0_f32; GRAPH_SAMPLES];
-            for (i, &v) in slice.iter().enumerate() {
-                let h = if v <= 0.2 {
-                    0.0
-                } else {
-                    ((v / peak).clamp(0.0, 1.0).sqrt() * STRIP_H).clamp(3.0, STRIP_H)
-                };
-                heights[pad + i] = h;
-            }
+        let activity_strip_row =
+            |label: &'static str, ring: &TelemetryRing<64>, text: SharedString| {
+                let mut raw = [0.0_f32; 64];
+                let count = ring.copy_chronological(&mut raw);
+                let window_start = count.saturating_sub(GRAPH_SAMPLES);
+                let slice = &raw[window_start..count];
+                let peak = slice.iter().copied().fold(64.0_f32, f32::max);
+                let pad = GRAPH_SAMPLES.saturating_sub(slice.len());
+                let mut heights = [0.0_f32; GRAPH_SAMPLES];
+                for (i, &v) in slice.iter().enumerate() {
+                    let h = if v <= 0.2 {
+                        0.0
+                    } else {
+                        ((v / peak).clamp(0.0, 1.0).sqrt() * STRIP_H).clamp(3.0, STRIP_H)
+                    };
+                    heights[pad + i] = h;
+                }
 
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .text_size(px(11.5))
-                .line_height(px(15.5))
-                .child(
-                    div()
-                        .w(px(LABEL_W))
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xF1F5F9))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .w(px(STRIP_W))
-                        .h(px(STRIP_H))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .bg(rgb(0x030508))
-                        .flex()
-                        .items_end()
-                        .children(
-                            heights
-                                .into_iter()
-                                .map(|bh| div().w(px(4.0)).h(px(bh)).bg(rgb(0x5EC2B7))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .text_color(rgb(0xF1F5F9))
-                        .child(SharedString::from(text)),
-                )
-        };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .text_size(px(11.5))
+                    .line_height(px(15.5))
+                    .child(
+                        div()
+                            .w(px(LABEL_W))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF1F5F9))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .w(px(STRIP_W))
+                            .h(px(STRIP_H))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .bg(rgb(0x030508))
+                            .flex()
+                            .items_end()
+                            .children(
+                                heights
+                                    .into_iter()
+                                    .map(|bh| div().w(px(4.0)).h(px(bh)).bg(rgb(0x5EC2B7))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgb(0xF1F5F9))
+                            .child(text),
+                    )
+            };
 
         let bitrate_text = if s.total_bitrate_kbps > 0.5 {
-            format!("{:.0} Kbps", s.total_bitrate_kbps)
+            SharedString::from(format_u64_unit_stack(
+                s.total_bitrate_kbps.round() as u64,
+                " Kbps",
+            ))
         } else {
-            "0 Kbps".into()
+            SharedString::new_static("0 Kbps")
         };
-        let read_text = format!("{:.0} KB/s", s.read_speed_kbs);
-        let buf_text = format!("{:.2} s", s.cache_ahead_secs);
+        let read_text = SharedString::from(format_u64_unit_stack(
+            s.read_speed_kbs.max(0.0).round() as u64,
+            " KB/s",
+        ));
+        let buf_text = SharedString::from(format_secs_2dp_stack(s.cache_ahead_secs));
 
         div()
             .id("stats-overlay")
@@ -7364,6 +8953,26 @@ impl Render for PlayerView {
             let _ = window.drop_image(evicted_tex);
         }
 
+        // Synchronize Auto Windows HDR & Fullscreen Refresh Rate (`0` syscalls unless state changed!)
+        self.sync_display_hardware_for_window(window.is_fullscreen());
+
+        // Cache Music Mode `"Artist · Album"` line once per track change (`0` allocs on 165Hz render!)
+        if self.snapshot.is_audio_only
+            && !self.snapshot.artist.is_empty()
+            && !self.snapshot.album.is_empty()
+            && (self.cached_music_subtitle.0 != self.snapshot.artist
+                || self.cached_music_subtitle.1 != self.snapshot.album)
+        {
+            self.cached_music_subtitle = (
+                self.snapshot.artist.clone(),
+                self.snapshot.album.clone(),
+                SharedString::from(format!(
+                    "{} · {}",
+                    self.snapshot.artist, self.snapshot.album
+                )),
+            );
+        }
+
         let has_media = self.snapshot.has_media;
         let is_audio = self.snapshot.is_audio_only;
         let show_video_chrome = self.show_chrome
@@ -7377,12 +8986,18 @@ impl Render for PlayerView {
             && window.is_fullscreen()
             && !show_video_chrome
             && !self.show_stats
-            && self.osd.is_none();
+            && self.osd.is_none()
+            && self.active_sub_cues.is_empty();
 
         let move_listener = cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
             // Direct 1:1 Win32 `SetWindowPos` dragging on the video canvas (Windowed, Maximized & PiP)
             if let Some(mut drag) = this.canvas_drag {
                 if ev.pressed_button == Some(MouseButton::Left) && !window.is_fullscreen() {
+                    if drag.boost_activated {
+                        // Ignore slight hand tremor while holding Left-Button Speed Boost!
+                        this.last_activity = Instant::now();
+                        return;
+                    }
                     let scale = window.scale_factor();
                     let cx_phys = (f32::from(ev.position.x) * scale).round() as i32;
                     let cy_phys = (f32::from(ev.position.y) * scale).round() as i32;
@@ -7474,10 +9089,13 @@ impl Render for PlayerView {
             }
         });
         let up_listener = cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            let boost_released = this.release_hold_speed_boost(cx);
             if let Some(drag) = this.canvas_drag.take()
                 && !drag.active
+                && !drag.boost_activated
+                && !boost_released
             {
-                // Released in place without dragging => plain click
+                // Released in place before hold-boost threshold without dragging => plain click
                 if drag.toggle_pause_on_click {
                     this.toggle_play_or_replay(cx);
                 } else {
@@ -7509,6 +9127,7 @@ impl Render for PlayerView {
                 rgba(0x080A_0FFF)
             })
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.handle_drop(paths, cx);
             }))
@@ -7575,7 +9194,7 @@ impl Render for PlayerView {
                 if let Some(eng) = this.engine() {
                     let delta = if dy > 0.0 { 5.0 } else { -5.0 };
                     eng.adjust_volume(delta);
-                    let v = eng.hot.volume();
+                    let v = eng.hot().volume();
                     this.snapshot.volume = v;
                     if delta > 0.0 {
                         this.snapshot.is_muted = false;
@@ -7646,6 +9265,7 @@ impl Render for PlayerView {
                                     return;
                                 }
                                 if ev.click_count >= 2 {
+                                    let _ = this.release_hold_speed_boost(cx);
                                     this.canvas_drag = None;
                                     if this.is_pip {
                                         this.toggle_pip(window, cx);
@@ -7659,6 +9279,8 @@ impl Render for PlayerView {
                                     }
                                     return;
                                 }
+                                this.press_seq_counter = this.press_seq_counter.wrapping_add(1);
+                                let seq = this.press_seq_counter;
                                 let scale = window.scale_factor();
                                 this.canvas_drag = Some(CanvasDragState {
                                     anchor_phys_x: (f32::from(ev.position.x) * scale).round()
@@ -7667,7 +9289,31 @@ impl Render for PlayerView {
                                         as i32,
                                     active: false,
                                     toggle_pause_on_click: !this.is_pip,
+                                    press_seq: seq,
+                                    boost_activated: false,
                                 });
+                                if !this.is_pip && !this.snapshot.is_paused {
+                                    let win_handle = this.win_handle;
+                                    cx.spawn(async move |weak, cx| {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(230))
+                                            .await;
+                                        let _ =
+                                            update_view_safe(win_handle, &weak, cx, |view, cx| {
+                                                if let Some(mut d) = view.canvas_drag
+                                                    && d.press_seq == seq
+                                                    && !d.active
+                                                    && !view.snapshot.is_paused
+                                                {
+                                                    d.boost_activated = true;
+                                                    view.canvas_drag = Some(d);
+                                                    view.engage_hold_speed_boost(cx);
+                                                }
+                                            })
+                                            .await;
+                                    })
+                                    .detach();
+                                }
                                 this.wake_chrome(cx);
                             }),
                         )
@@ -7683,6 +9329,9 @@ impl Render for PlayerView {
                             }),
                         ),
                 )
+                .when(!self.active_sub_cues.is_empty(), |v| {
+                    v.child(self.render_native_subtitle_overlay(window, show_video_chrome))
+                })
                 .when(show_video_chrome || self.chrome_alpha > 0.01, |v| {
                     v.child(self.render_video_osc(window, cx))
                 })
@@ -7708,8 +9357,25 @@ impl Render for PlayerView {
             .when(self.active_popover == ActivePopover::OpenUrl, |el| {
                 el.child(self.render_open_url_modal(cx))
             })
-            // Centered Top Glass OSD Pill
-            .when_some(osd, |el, msg| {
+            // Pinned Top-Center Amber Hold-to-Boost Capsule (`长按左键 / →` 瞬时倍速快进)
+            .when(self.hold_boost_prev_speed.is_some(), |el| {
+                let boost_tenths = (self.hold_boost_active_speed * 10.0).round() as i32;
+                let boost_txt: SharedString = match (self.config.lang(), boost_tenths) {
+                    (UiLang::ZhCn, 20) => SharedString::new_static("2.0× 倍速快进中"),
+                    (UiLang::ZhCn, 25) => SharedString::new_static("2.5× 倍速快进中"),
+                    (UiLang::ZhCn, 30) => SharedString::new_static("3.0× 倍速快进中"),
+                    (UiLang::En, 20) => SharedString::new_static("2.0× Speed Boost"),
+                    (UiLang::En, 25) => SharedString::new_static("2.5× Speed Boost"),
+                    (UiLang::En, 30) => SharedString::new_static("3.0× Speed Boost"),
+                    (UiLang::ZhCn, _) => SharedString::from(format!(
+                        "{:.1}× 倍速快进中",
+                        self.hold_boost_active_speed
+                    )),
+                    (UiLang::En, _) => SharedString::from(format!(
+                        "{:.1}× Speed Boost",
+                        self.hold_boost_active_speed
+                    )),
+                };
                 el.child(
                     div()
                         .absolute()
@@ -7720,43 +9386,79 @@ impl Render for PlayerView {
                         .justify_center()
                         .child(
                             div()
-                                .h(px(36.0))
-                                .px(px(16.0))
+                                .h(px(34.0))
+                                .px(px(15.0))
                                 .rounded(px(999.0))
-                                .bg(rgba(GLASS_OBSIDIAN))
+                                .bg(rgba(0x0E12_1BE8))
                                 .border_1()
-                                .border_color(rgba(GLASS_BORDER))
+                                .border_color(rgba(0xFFB5_47B8))
                                 .shadow(subtle_shadow())
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .child(icon(msg.icon_path, 14.0, rgb(ACCENT_AMBER)))
+                                .gap(px(7.0))
+                                .child(icon(icons::FORWARD, 13.0, rgb(ACCENT_AMBER)))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .child(SharedString::from(msg.text)),
-                                )
-                                .when_some(msg.bar_ratio, |pill, ratio| {
-                                    pill.child(
-                                        div()
-                                            .w(px(56.0))
-                                            .h(px(3.0))
-                                            .rounded(px(2.0))
-                                            .bg(rgba(0xFFFF_FF33))
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(gpui::relative(ratio))
-                                                    .rounded(px(2.0))
-                                                    .bg(rgb(ACCENT_AMBER)),
-                                            ),
-                                    )
-                                }),
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(ACCENT_AMBER))
+                                        .child(boost_txt),
+                                ),
                         ),
                 )
             })
+            // Centered Top Glass OSD Pill
+            .when_some(
+                osd.filter(|_| self.hold_boost_prev_speed.is_none()),
+                |el, msg| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(48.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .h(px(36.0))
+                                    .px(px(16.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgba(GLASS_OBSIDIAN))
+                                    .border_1()
+                                    .border_color(rgba(GLASS_BORDER))
+                                    .shadow(subtle_shadow())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(msg.icon_path, 14.0, rgb(ACCENT_AMBER)))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(SharedString::from(msg.text)),
+                                    )
+                                    .when_some(msg.bar_ratio, |pill, ratio| {
+                                        pill.child(
+                                            div()
+                                                .w(px(56.0))
+                                                .h(px(3.0))
+                                                .rounded(px(2.0))
+                                                .bg(rgba(0xFFFF_FF33))
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(gpui::relative(ratio))
+                                                        .rounded(px(2.0))
+                                                        .bg(rgb(ACCENT_AMBER)),
+                                                ),
+                                        )
+                                    }),
+                            ),
+                    )
+                },
+            )
     }
 }
 
@@ -7991,8 +9693,8 @@ mod tests {
 
     #[test]
     fn test_seek_settle_guard_prevents_backward_keyframe_snap() -> Result<(), &'static str> {
-        if APP_VERSION != "1.0.0" {
-            return Err("Expected Saker release version to be 1.0.0");
+        if APP_VERSION != "1.1.0" {
+            return Err("Expected Saker release version to be 1.1.0");
         }
         let t0 = Instant::now();
         let mut guard = Some((84.2_f64, t0));

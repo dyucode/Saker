@@ -760,6 +760,21 @@ unsafe extern "system" fn caption_drag_subclass_proc(
             // SAFETY: Own window; diagnostic counter only, message continues down the chain.
             unsafe { bump_window_prop_counter(hwnd, PROP_SC_MOVE) };
         }
+        0x0219 => {
+            // `WM_DEVICECHANGE`: Bluetooth A2DP / USB DAC / HDMI audio endpoint arrival/removal!
+            const DBT_DEVNODES_CHANGED: usize = 0x0007;
+            const DBT_DEVICEARRIVAL: usize = 0x8000;
+            const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+            if wparam == DBT_DEVNODES_CHANGED
+                || wparam == DBT_DEVICEARRIVAL
+                || wparam == DBT_DEVICEREMOVECOMPLETE
+            {
+                DEVICE_CHANGE_GEN.fetch_add(1, Ordering::Release);
+                if let Some(tx) = DEVICE_CHANGE_WAKER.get() {
+                    let _ = tx.try_send(WakeSignal::StateChanged);
+                }
+            }
+        }
         WM_NCDESTROY => {
             // SAFETY: Unhook & drop diagnostic properties before the window is destroyed.
             unsafe {
@@ -966,6 +981,12 @@ impl MmcssGuard {
         Self::register_profile(&["Pro Audio\0", "Playback\0"])
     }
 
+    #[must_use]
+    pub fn register_playback() -> Self {
+        set_current_thread_qos(ThreadQoS::HighPerformance);
+        Self::register_profile(&["Playback\0"])
+    }
+
     #[cfg(target_os = "windows")]
     fn register_profile(profiles: &[&str]) -> Self {
         // SAFETY: Dynamically loads standard Windows `avrt.dll` and invokes documented MMCSS APIs.
@@ -1148,21 +1169,6 @@ unsafe extern "system" fn gpui_resize_subclass_proc(
                 // SAFETY: Hide child plane immediately when main window is destroyed.
                 unsafe { ShowWindow(state.video_hwnd, SW_HIDE) };
             }
-            0x0219 => {
-                // `WM_DEVICECHANGE`: Bluetooth A2DP / USB DAC / HDMI audio endpoint arrival/removal!
-                const DBT_DEVNODES_CHANGED: usize = 0x0007;
-                const DBT_DEVICEARRIVAL: usize = 0x8000;
-                const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
-                if wparam == DBT_DEVNODES_CHANGED
-                    || wparam == DBT_DEVICEARRIVAL
-                    || wparam == DBT_DEVICEREMOVECOMPLETE
-                {
-                    DEVICE_CHANGE_GEN.fetch_add(1, Ordering::Release);
-                    if let Some(tx) = DEVICE_CHANGE_WAKER.get() {
-                        let _ = tx.try_send(WakeSignal::StateChanged);
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -1343,4 +1349,19 @@ pub fn format_local_stats_date() -> String {
         }
     }
     "—".into()
+}
+
+/// Requests Windows to trim unused pages from the process working set (`K32EmptyWorkingSet`)
+/// when returning to the idle Welcome screen, minimizing idle RSS without freeing live objects.
+pub fn trim_process_working_set() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: `GetCurrentProcess()` returns the valid pseudo-handle `-1`; `K32EmptyWorkingSet`
+        // safely hints the OS memory manager to trim cold pages from the current process.
+        unsafe {
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
 }

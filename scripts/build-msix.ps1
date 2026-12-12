@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.0.0",
+    [string]$Version = "1.1.0.0",
     [string]$IdentityName = "dyuuuu.SakerPlayer",
     [string]$Publisher = "CN=3D65C6DD-FB8E-4CFF-9CD5-6D7B45B8165B",
     [string]$DisplayName = "Saker Player",

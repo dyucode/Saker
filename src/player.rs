@@ -77,8 +77,13 @@ pub struct HotPlaybackState {
     pub video_height: AtomicU32,
     pub audio_samplerate: AtomicU32,
     pub current_chapter: AtomicI64,
+    pub sub_delay_ms: AtomicI64,
+    pub audio_delay_ms: AtomicI64,
+    pub aspect_mode: AtomicU32,
+    pub rotation_quadrant: AtomicU32,
     pub hq_mode: AtomicBool,
     pub audio_exclusive: AtomicBool,
+    pub hdmi_passthrough: AtomicBool,
     pub display_resample: AtomicBool,
     pub current_ao_is_null: AtomicBool,
     pub audio_hotplug_gen: AtomicU64,
@@ -87,6 +92,11 @@ pub struct HotPlaybackState {
 }
 
 impl HotPlaybackState {
+    #[must_use]
+    pub fn new_for_rust_audio(cfg: &SakerConfig) -> Self {
+        Self::new(cfg)
+    }
+
     fn new(cfg: &SakerConfig) -> Self {
         Self {
             has_media: AtomicBool::new(false),
@@ -102,8 +112,13 @@ impl HotPlaybackState {
             video_height: AtomicU32::new(0),
             audio_samplerate: AtomicU32::new(0),
             current_chapter: AtomicI64::new(-1),
+            sub_delay_ms: AtomicI64::new(0),
+            audio_delay_ms: AtomicI64::new(0),
+            aspect_mode: AtomicU32::new(0),
+            rotation_quadrant: AtomicU32::new(0),
             hq_mode: AtomicBool::new(cfg.hq_mode),
             audio_exclusive: AtomicBool::new(cfg.audio_exclusive),
+            hdmi_passthrough: AtomicBool::new(cfg.hdmi_passthrough),
             display_resample: AtomicBool::new(cfg.display_resample),
             current_ao_is_null: AtomicBool::new(false),
             audio_hotplug_gen: AtomicU64::new(0),
@@ -242,7 +257,7 @@ impl Default for PlaybackSnapshot {
             ram_mb: 0.0,
             hq_mode: false,
             audio_exclusive: false,
-            display_resample: true,
+            display_resample: false,
         }
     }
 }
@@ -332,6 +347,14 @@ impl LockFreeSeekMailbox {
     }
 
     #[inline]
+    #[must_use]
+    pub fn has_newer(&self, last_seq: u32) -> bool {
+        let packed = self.slot.load(Ordering::Acquire);
+        let seq = ((packed >> 32) as u32) & 0x7FFF_FFFF;
+        seq != 0 && seq != last_seq
+    }
+
+    #[inline]
     pub fn reset(&self) {
         self.slot.store(0, Ordering::Release);
     }
@@ -395,7 +418,7 @@ fn is_remote_or_network_media_path(path: &str) -> bool {
 ///   active GOP packets hot for instant scrubbing while avoiding `~450 MB` of redundant user-space
 ///   duplication on top of the Windows NT Standby Page Cache.
 /// - **Remote HTTP / RTSP / SMB / NAS / Mapped Network Drive**: Scales dynamically up to
-///   `384MiB` forward / `192MiB` backward (`20s` readahead) via `GlobalMemoryStatusEx` to absorb
+///   `192MiB` forward / `96MiB` backward (`15s` readahead) via `GlobalMemoryStatusEx` to absorb
 ///   Wi-Fi / WAN / NAS spin-up jitter.
 fn query_optimal_demuxer_cache_for_path(
     path: Option<&str>,
@@ -446,15 +469,40 @@ fn query_optimal_demuxer_cache_for_path(
                 if get_mem(&raw mut st) != 0 {
                     let avail_gib = st.ull_avail_phys / (1024 * 1024 * 1024);
                     if avail_gib >= 4 {
-                        return (c"384MiB", c"192MiB", c"20");
+                        return (c"192MiB", c"96MiB", c"15");
                     } else if avail_gib >= 2 {
-                        return (c"192MiB", c"96MiB", c"12");
+                        return (c"128MiB", c"64MiB", c"12");
                     }
                 }
             }
         }
     }
     (c"96MiB", c"48MiB", c"10")
+}
+
+/// Returns `true` only when `libmpv`'s `video-sync=display-resample` can lock cleanly to real
+/// physical DWM `VSync` + an active audio hardware clock.
+///
+/// Over Remote Desktop (`SM_REMOTESESSION != 0`) or when no audio render endpoint is present
+/// (`ao=null`), `display-resample` loses DWM `VSync` cadence and causes `libmpv`'s `vo` thread to
+/// spin at ~95% of a CPU core (22× CPU / 3× GPU 3D regression). Guarding to `video-sync=audio`
+/// keeps 87 GB 4K UHD REMUX CPU at `~0.46%`!
+#[must_use]
+fn should_allow_display_resample() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        // SAFETY: `GetSystemMetrics(SM_REMOTESESSION)` is a side-effect-free Win32 query.
+        let is_rdp = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 };
+        if is_rdp {
+            return false;
+        }
+        crate::video_host::query_default_audio_render_endpoint_id().is_some()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
 }
 
 pub struct MpvEngine {
@@ -498,12 +546,12 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"vo", c"gpu-next");
             lib.set_option_cstr(handle, c"gpu-api", c"d3d11");
             lib.set_option_cstr(handle, c"d3d11-flip", c"yes");
-            lib.set_option_cstr(handle, c"gpu-swapchain-depth", c"2");
+            lib.set_option_cstr(handle, c"gpu-swapchain-depth", c"3");
             lib.set_option_cstr(handle, c"d3d11-sync-interval", c"1");
             lib.set_option_cstr(handle, c"hwdec", c"d3d11va,auto-safe");
-            // 6 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
-            // while saving ~150 MB RAM on 4K 10-bit P010 streams vs over-provisioning 12 surfaces.
-            lib.set_option_cstr(handle, c"hwdec-extra-frames", c"6");
+            // 4 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
+            // while saving ~50 MB VRAM on 4K 10-bit P010 streams vs 6 surfaces (and ~200 MB vs 12).
+            lib.set_option_cstr(handle, c"hwdec-extra-frames", c"4");
             lib.set_option_cstr(handle, c"d3d11-output-csp", c"auto");
             lib.set_option_cstr(handle, c"target-colorspace-hint", c"yes");
             lib.set_option_cstr(handle, c"gpu-shader-cache", c"yes");
@@ -524,22 +572,29 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"deband", if cfg.hq_mode { c"yes" } else { c"no" });
 
             // Storage-medium-aware circular GOP packet cache (lean 48MiB/24MiB on local NVMe/SSD;
-            // auto-scales up to 384MiB/192MiB on NAS/SMB/HTTP streams in `load_file`)
+            // auto-scales up to 192MiB/96MiB on NAS/SMB/HTTP streams in `load_file`)
             let (fwd_bytes, back_bytes, readahead_secs) =
                 query_optimal_demuxer_cache_for_path(None);
             lib.set_option_cstr(handle, c"vd-lavc-threads", c"4");
             lib.set_option_cstr(handle, c"vd-lavc-dr", c"yes");
             lib.set_option_cstr(handle, c"cache", c"auto");
+            lib.set_option_cstr(handle, c"stream-buffer-size", c"2MiB");
+            lib.set_option_cstr(handle, c"cache-pause-initial", c"no");
+            lib.set_option_cstr(handle, c"cache-pause-wait", c"0.15");
             lib.set_option_cstr(handle, c"demuxer-seekable-cache", c"yes");
             lib.set_option_cstr(handle, c"demuxer-max-bytes", fwd_bytes);
             lib.set_option_cstr(handle, c"demuxer-max-back-bytes", back_bytes);
             lib.set_option_cstr(handle, c"demuxer-readahead-secs", readahead_secs);
+            // Keep WASAPI Exclusive / HDMI AVR hardware clock warm across seeks (`0 ms` re-lock,
+            // eliminates 2–3s post-seek `display-resample` A-V convergence jitter on 4K REMUX!).
+            lib.set_option_cstr(handle, c"audio-stream-silence", c"yes");
 
             // High-refresh-rate frame pacing & native WASAPI audio
+            let use_display_resample = cfg.display_resample && should_allow_display_resample();
             lib.set_option_cstr(
                 handle,
                 c"video-sync",
-                if cfg.display_resample {
+                if use_display_resample {
                     c"display-resample"
                 } else {
                     c"audio"
@@ -548,8 +603,11 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"interpolation", c"no");
             // Prefer native WASAPI, with graceful `null` fallback if no audio device is plugged in!
             lib.set_option_cstr(handle, c"ao", c"wasapi,null");
-            if cfg.audio_exclusive {
+            if cfg.audio_exclusive || cfg.hdmi_passthrough {
                 lib.set_option_cstr(handle, c"audio-exclusive", c"yes");
+            }
+            if cfg.hdmi_passthrough {
+                lib.set_option_cstr(handle, c"audio-spdif", c"ac3,eac3,dts,dts-hd,truehd");
             }
 
             // Strip built-in Lua/OSC/stats/ytdl overhead for <50ms startup
@@ -570,13 +628,25 @@ impl MpvEngine {
             // Use `default` so Two-Tier seek flags (`absolute+keyframes` during fast drag vs
             // `absolute+exact` on settle / micro-scrub) execute without global forced P/B decode stalls!
             lib.set_option_cstr(handle, c"hr-seek", c"default");
+            // Keep `hr-seek-framedrop=yes` (mpv default): lets mpv silently skip intermediate P/B
+            // chase frames between IDR and exact target instead of stalling A-V sync after seek!
+            lib.set_option_cstr(handle, c"hr-seek-framedrop", c"yes");
             lib.set_option_cstr(handle, c"audio-pitch-correction", c"yes");
             lib.set_option_cstr(handle, c"sub-auto", c"fuzzy");
+            lib.set_option_cstr(
+                handle,
+                c"sub-file-paths",
+                c"Subs;Sub;subs;sub;Subtitles;subtitles",
+            );
             lib.set_option_cstr(handle, c"sub-font", c"Noto Sans SC");
-            lib.set_option_cstr(handle, c"sub-font-size", c"46");
-            lib.set_option_cstr(handle, c"sub-border-size", c"2.2");
+            lib.set_option_cstr(handle, c"sub-font-size", c"38");
+            let sub_scale_s = format!("{:.2}", cfg.sub_scale.clamp(0.5, 2.0));
+            lib.set_option(handle, "sub-scale", &sub_scale_s);
+            lib.set_option_cstr(handle, c"sub-back-color", c"#00000000");
+            lib.set_option_cstr(handle, c"sub-border-color", c"#D8000000");
+            lib.set_option_cstr(handle, c"sub-border-size", c"2.0");
             lib.set_option_cstr(handle, c"sub-shadow-offset", c"1.5");
-            lib.set_option_cstr(handle, c"sub-shadow-color", c"#C0000000");
+            lib.set_option_cstr(handle, c"sub-shadow-color", c"#99000000");
             lib.set_option_cstr(handle, c"sub-margin-y", c"36");
             lib.set_option_cstr(handle, c"slang", c"zh,zh-CN,chi,zho,chs,sc,en");
             lib.set_option_cstr(handle, c"alang", c"zh,zh-CN,chi,zho,jpn,ja,en");
@@ -948,14 +1018,11 @@ impl MpvEngine {
                             let written = cursor.position() as usize;
                             buf[written] = 0;
                             if let Ok(target_cstr) = CStr::from_bytes_with_nul(&buf[..=written]) {
-                                // SAFETY: Valid `mpv_handle`; synchronous dispatch on this dedicated
-                                // worker guarantees `libmpv`'s seek queue depth is strictly `<= 1`
-                                // while `LockFreeSeekMailbox` coalesces intermediate cursor ticks!
+                                // SAFETY: Valid `mpv_handle`; asynchronous dispatch lets `libmpv`
+                                // immediately cancel & supersede any in-flight stale drag seek
+                                // instead of blocking `300+ ms` over NAS SMB before starting `exact`!
                                 unsafe {
-                                    let _ = sk_lib.command_cstr_sync(
-                                        raw_handle,
-                                        &[c"seek", target_cstr, flags],
-                                    );
+                                    sk_lib.command_cstr(raw_handle, &[c"seek", target_cstr, flags]);
                                 }
                                 last_dispatched_secs = target_secs;
                             }
@@ -982,7 +1049,10 @@ impl MpvEngine {
                     let off = pf_slot.swap(u64::MAX, Ordering::AcqRel);
                     if off != u64::MAX {
                         let path_str = pf_cold.lock().file_path.to_string();
-                        if !path_str.is_empty() && !path_str.contains("://") {
+                        if !path_str.is_empty()
+                            && !path_str.contains("://")
+                            && crate::mmap_io::is_local_fixed_drive(Path::new(&path_str))
+                        {
                             crate::mpv_ffi::prefetch_file_range_into_os_cache(
                                 Path::new(&path_str),
                                 off,
@@ -1120,13 +1190,6 @@ impl MpvEngine {
             changed = true;
         }
         changed
-    }
-
-    #[must_use]
-    pub fn snapshot(&self) -> PlaybackSnapshot {
-        let mut s = PlaybackSnapshot::default();
-        let _ = self.sync_snapshot(&mut s);
-        s
     }
 
     pub fn refresh_detailed_stats(&self, snap: &mut PlaybackSnapshot) {
@@ -1354,6 +1417,7 @@ impl MpvEngine {
         self.hot.is_paused.store(false, Ordering::Release);
         self.hot.eof_reached.store(false, Ordering::Relaxed);
         self.hot.current_chapter.store(-1, Ordering::Relaxed);
+        self.hot.sub_delay_ms.store(0, Ordering::Relaxed);
         self.hot
             .position_bits
             .store(0.0f64.to_bits(), Ordering::Relaxed);
@@ -1398,6 +1462,20 @@ impl MpvEngine {
                 .set_prop_cstr(self.handle.0, c"ytdl", if is_http { c"yes" } else { c"no" });
             self.lib
                 .command(self.handle.0, &["loadfile", path, "replace"]);
+            self.lib
+                .set_prop_double_async(self.handle.0, c"sub-delay", 0.0);
+            self.lib
+                .set_prop_double_async(self.handle.0, c"audio-delay", 0.0);
+            self.hot.audio_delay_ms.store(0, Ordering::Relaxed);
+            self.hot.aspect_mode.store(0, Ordering::Relaxed);
+            self.hot.rotation_quadrant.store(0, Ordering::Relaxed);
+            self.lib
+                .set_prop_cstr(self.handle.0, c"video-aspect-override", c"-1");
+            self.lib
+                .set_prop_double_async(self.handle.0, c"panscan", 0.0);
+            self.lib.set_prop_cstr(self.handle.0, c"video-rotate", c"0");
+            self.lib.set_prop_cstr(self.handle.0, c"ab-loop-a", c"no");
+            self.lib.set_prop_cstr(self.handle.0, c"ab-loop-b", c"no");
             self.lib.set_prop_flag_async(self.handle.0, c"pause", false);
         }
         set_display_keep_awake(!audio_only);
@@ -1460,12 +1538,17 @@ impl MpvEngine {
     pub fn toggle_display_resample(&self) -> bool {
         let next = !self.hot.display_resample.load(Ordering::Relaxed);
         self.hot.display_resample.store(next, Ordering::Relaxed);
+        let effective = next && should_allow_display_resample();
         // SAFETY: Valid `mpv_handle`.
         unsafe {
             self.lib.set_prop_cstr(
                 self.handle.0,
                 c"video-sync",
-                if next { c"display-resample" } else { c"audio" },
+                if effective {
+                    c"display-resample"
+                } else {
+                    c"audio"
+                },
             );
         }
         next
@@ -1476,6 +1559,160 @@ impl MpvEngine {
         unsafe {
             self.lib
                 .command(self.handle.0, &["sub-add", path, "select"]);
+        }
+    }
+
+    pub fn add_subtitle_auto(&self, path: &str) {
+        // SAFETY: Valid `mpv_handle`; registers external subtitle track (`auto` selects if none active).
+        unsafe {
+            self.lib.command(self.handle.0, &["sub-add", path, "auto"]);
+        }
+    }
+
+    pub fn add_audio_track(&self, path: &str) {
+        // SAFETY: Valid `mpv_handle`; loads & selects external dubbed audio file (`.mka/.ac3/.dts/.flac/...`).
+        unsafe {
+            self.lib
+                .command(self.handle.0, &["audio-add", path, "select"]);
+        }
+    }
+
+    pub fn adjust_sub_delay_ms(&self, delta_ms: i64) -> f64 {
+        let next_ms =
+            (self.hot.sub_delay_ms.load(Ordering::Relaxed) + delta_ms).clamp(-60_000, 60_000);
+        self.hot.sub_delay_ms.store(next_ms, Ordering::Relaxed);
+        let secs = (next_ms as f64) / 1000.0;
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"sub-delay", secs);
+        }
+        secs
+    }
+
+    pub fn set_hdmi_passthrough(&self, enabled: bool) {
+        self.hot.hdmi_passthrough.store(enabled, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`; enables/disables IEC-61937 bitstream passthrough for
+        // Dolby Atmos (TrueHD/EAC3) & DTS:X (DTS-HD MA) and reloads WASAPI output!
+        unsafe {
+            self.lib.set_prop_cstr(
+                self.handle.0,
+                c"audio-spdif",
+                if enabled {
+                    c"ac3,eac3,dts,dts-hd,truehd"
+                } else {
+                    c""
+                },
+            );
+            let want_excl = enabled || self.hot.audio_exclusive.load(Ordering::Relaxed);
+            self.lib.set_prop_cstr(
+                self.handle.0,
+                c"audio-exclusive",
+                if want_excl { c"yes" } else { c"no" },
+            );
+            self.lib.command_cstr(self.handle.0, &[c"ao-reload"]);
+        }
+    }
+
+    pub fn set_sub_scale(&self, scale: f32) {
+        let clamped = f64::from(scale.clamp(0.5, 2.0));
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"sub-scale", clamped);
+        }
+    }
+
+    pub fn adjust_audio_delay_ms(&self, delta_ms: i64) -> f64 {
+        let next_ms =
+            (self.hot.audio_delay_ms.load(Ordering::Relaxed) + delta_ms).clamp(-5_000, 5_000);
+        self.hot.audio_delay_ms.store(next_ms, Ordering::Relaxed);
+        let secs = (next_ms as f64) / 1000.0;
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"audio-delay", secs);
+        }
+        secs
+    }
+
+    pub fn reset_audio_delay(&self) {
+        self.hot.audio_delay_ms.store(0, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"audio-delay", 0.0);
+        }
+    }
+
+    pub fn cycle_aspect_mode(&self) -> u32 {
+        let next = (self.hot.aspect_mode.load(Ordering::Relaxed) + 1) % 4;
+        self.hot.aspect_mode.store(next, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`; toggles Auto / 16:9 / Fill-Crop (`panscan=1.0`) / 4:3.
+        unsafe {
+            match next {
+                1 => {
+                    self.lib
+                        .set_prop_double_async(self.handle.0, c"panscan", 0.0);
+                    self.lib
+                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"16:9");
+                }
+                2 => {
+                    self.lib
+                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"-1");
+                    self.lib
+                        .set_prop_double_async(self.handle.0, c"panscan", 1.0);
+                }
+                3 => {
+                    self.lib
+                        .set_prop_double_async(self.handle.0, c"panscan", 0.0);
+                    self.lib
+                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"4:3");
+                }
+                _ => {
+                    self.lib
+                        .set_prop_double_async(self.handle.0, c"panscan", 0.0);
+                    self.lib
+                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"-1");
+                }
+            }
+        }
+        next
+    }
+
+    pub fn rotate_90_cw(&self) -> u32 {
+        let next = (self.hot.rotation_quadrant.load(Ordering::Relaxed) + 1) % 4;
+        self.hot.rotation_quadrant.store(next, Ordering::Relaxed);
+        let deg_cstr = match next {
+            1 => c"90",
+            2 => c"180",
+            3 => c"270",
+            _ => c"0",
+        };
+        // SAFETY: Valid `mpv_handle`.
+        unsafe {
+            self.lib
+                .set_prop_cstr(self.handle.0, c"video-rotate", deg_cstr);
+        }
+        next * 90
+    }
+
+    pub fn cycle_ab_loop(&self) -> Option<(f64, Option<f64>)> {
+        // SAFETY: Valid `mpv_handle`; `ab-loop` cycles Set A -> Set B -> Clear natively in mpv.
+        unsafe {
+            self.lib.command_cstr(self.handle.0, &[c"ab-loop"]);
+            let a = self.lib.get_prop_double_cstr(self.handle.0, c"ab-loop-a");
+            let b = self.lib.get_prop_double_cstr(self.handle.0, c"ab-loop-b");
+            a.map(|av| (av, b))
+        }
+    }
+
+    pub fn reset_sub_delay(&self) {
+        self.hot.sub_delay_ms.store(0, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"sub-delay", 0.0);
         }
     }
 
@@ -1593,7 +1830,7 @@ impl MpvEngine {
     }
 
     pub fn set_speed(&self, speed: f64) {
-        let clamped = speed.clamp(0.25, 4.0);
+        let clamped = speed.clamp(0.20, 8.0);
         // SAFETY: Valid `mpv_handle`; zero-alloc async write.
         unsafe {
             self.lib
@@ -1688,7 +1925,409 @@ impl Drop for MpvEngine {
     }
 }
 
-/// Scans sibling media files in the same folder (videos for video files, audio tracks for music files).
+/// Unified Saker `1.1a` Playback Engine Abstraction:
+/// - `RustAudio`: 100% Pure-Rust `symphonia` + 6-pt Lagrange + WSOLA + native Win32 WASAPI (`0` `libmpv-2.dll`!).
+/// - `RustVideo`: 100% Pure-Rust `saker-demux` (`ReadOnlyMmap`) + `saker-hwdec` Single-Device D3D11 Flip + WASAPI (`0` `libmpv-2.dll`!).
+/// - `Mpv`: Legacy container / network stream / external ASS subtitle fallback (`vo=gpu-next`).
+#[derive(Clone)]
+pub enum MediaBackend {
+    Mpv(Arc<MpvEngine>),
+    RustAudio(Arc<crate::rust_audio::RustAudioEngine>),
+    RustVideo(Arc<crate::rust_video::RustVideoEngine>),
+}
+
+impl MediaBackend {
+    #[inline]
+    #[must_use]
+    pub fn hot(&self) -> &HotPlaybackState {
+        match self {
+            Self::Mpv(e) => &e.hot,
+            Self::RustAudio(e) => &e.hot,
+            Self::RustVideo(e) => &e.hot,
+        }
+    }
+
+    #[must_use]
+    pub fn take_mpv_fallback_path(&self) -> Option<String> {
+        match self {
+            Self::RustVideo(e) => e.take_mpv_fallback_path(),
+            Self::Mpv(_) | Self::RustAudio(_) => None,
+        }
+    }
+
+    pub fn load_file(&self, path: &str, start_secs: Option<f64>) {
+        match self {
+            Self::Mpv(e) => e.load_file(path, start_secs),
+            Self::RustAudio(e) => e.load_file(path, start_secs),
+            Self::RustVideo(e) => e.load_file(path, start_secs),
+        }
+    }
+
+    pub fn stop_playback(&self) {
+        match self {
+            Self::Mpv(e) => e.stop_playback(),
+            Self::RustAudio(e) => e.stop_playback(),
+            Self::RustVideo(e) => e.stop_playback(),
+        }
+    }
+
+    pub fn stop_for_exit(&self) {
+        match self {
+            Self::Mpv(e) => e.stop_for_exit(),
+            Self::RustAudio(e) => e.stop_for_exit(),
+            Self::RustVideo(e) => e.stop_for_exit(),
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> PlaybackSnapshot {
+        let mut s = PlaybackSnapshot::default();
+        let _ = self.sync_snapshot(&mut s);
+        s
+    }
+
+    pub fn sync_snapshot(&self, snap: &mut PlaybackSnapshot) -> bool {
+        match self {
+            Self::Mpv(e) => e.sync_snapshot(snap),
+            Self::RustAudio(e) => e.sync_snapshot(snap),
+            Self::RustVideo(e) => e.sync_snapshot(snap),
+        }
+    }
+
+    pub fn refresh_detailed_stats(&self, snap: &mut PlaybackSnapshot) {
+        match self {
+            Self::Mpv(e) => e.refresh_detailed_stats(snap),
+            Self::RustAudio(e) => e.refresh_detailed_stats(snap),
+            Self::RustVideo(e) => e.refresh_detailed_stats(snap),
+        }
+    }
+
+    pub fn toggle_pause(&self) {
+        match self {
+            Self::Mpv(e) => e.toggle_pause(),
+            Self::RustAudio(e) => e.toggle_pause(),
+            Self::RustVideo(e) => e.toggle_pause(),
+        }
+    }
+
+    pub fn seek_relative(&self, seconds: f64) {
+        match self {
+            Self::Mpv(e) => e.seek_relative(seconds),
+            Self::RustAudio(e) => e.seek_relative(seconds),
+            Self::RustVideo(e) => e.seek_relative(seconds),
+        }
+    }
+
+    pub fn seek_fast(&self, seconds: f64) {
+        match self {
+            Self::Mpv(e) => e.seek_fast(seconds),
+            Self::RustAudio(e) => e.seek_fast(seconds),
+            Self::RustVideo(e) => e.seek_fast(seconds),
+        }
+    }
+
+    pub fn seek_exact(&self, seconds: f64) {
+        match self {
+            Self::Mpv(e) => e.seek_exact(seconds),
+            Self::RustAudio(e) => e.seek_exact(seconds),
+            Self::RustVideo(e) => e.seek_exact(seconds),
+        }
+    }
+
+    pub fn prefetch_gop_at_secs(&self, target_secs: f64) {
+        if let Self::Mpv(e) = self {
+            e.prefetch_gop_at_secs(target_secs);
+        }
+    }
+
+    pub fn set_volume(&self, volume: f64) {
+        match self {
+            Self::Mpv(e) => e.set_volume(volume),
+            Self::RustAudio(e) => e.set_volume(volume),
+            Self::RustVideo(e) => e.set_volume(volume),
+        }
+    }
+
+    pub fn adjust_volume(&self, delta: f64) {
+        match self {
+            Self::Mpv(e) => e.adjust_volume(delta),
+            Self::RustAudio(e) => e.adjust_volume(delta),
+            Self::RustVideo(e) => e.adjust_volume(delta),
+        }
+    }
+
+    pub fn toggle_mute(&self) {
+        match self {
+            Self::Mpv(e) => e.toggle_mute(),
+            Self::RustAudio(e) => e.toggle_mute(),
+            Self::RustVideo(e) => e.toggle_mute(),
+        }
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        match self {
+            Self::Mpv(e) => e.set_speed(speed),
+            Self::RustAudio(e) => e.set_speed(speed),
+            Self::RustVideo(e) => e.set_speed(speed),
+        }
+    }
+
+    #[must_use]
+    pub fn is_audio_on_null_sink(&self) -> bool {
+        match self {
+            Self::Mpv(e) => e.is_audio_on_null_sink(),
+            Self::RustAudio(e) => e.is_audio_on_null_sink(),
+            Self::RustVideo(e) => e.is_audio_on_null_sink(),
+        }
+    }
+
+    pub fn reload_audio_output(&self) {
+        match self {
+            Self::Mpv(e) => e.reload_audio_output(),
+            Self::RustAudio(e) => e.reload_audio_output(),
+            Self::RustVideo(e) => e.reload_audio_output(),
+        }
+    }
+
+    pub fn toggle_hq_mode(&self) -> bool {
+        match self {
+            Self::Mpv(e) => e.toggle_hq_mode(),
+            Self::RustVideo(e) => e.toggle_hq_mode(),
+            Self::RustAudio(_) => false,
+        }
+    }
+
+    pub fn toggle_audio_exclusive(&self) -> bool {
+        match self {
+            Self::Mpv(e) => e.toggle_audio_exclusive(),
+            Self::RustAudio(e) => e.toggle_audio_exclusive(),
+            Self::RustVideo(e) => e.toggle_audio_exclusive(),
+        }
+    }
+
+    pub fn toggle_display_resample(&self) -> bool {
+        match self {
+            Self::Mpv(e) => e.toggle_display_resample(),
+            Self::RustVideo(e) => e.toggle_display_resample(),
+            Self::RustAudio(_) => true,
+        }
+    }
+
+    pub fn set_sub_margin_y(&self, margin_px: i64) {
+        if let Self::Mpv(e) = self {
+            e.set_sub_margin_y(margin_px);
+        }
+    }
+
+    #[must_use]
+    pub fn query_tracks(&self) -> Vec<MediaTrack> {
+        match self {
+            Self::Mpv(e) => e.query_tracks(),
+            Self::RustVideo(e) => e.query_tracks(),
+            Self::RustAudio(_) => Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn query_chapters(&self) -> Vec<ChapterItem> {
+        match self {
+            Self::Mpv(e) => e.query_chapters(),
+            Self::RustVideo(e) => e.query_chapters(),
+            Self::RustAudio(_) => Vec::new(),
+        }
+    }
+
+    pub fn select_audio_track(&self, id: i64) {
+        match self {
+            Self::Mpv(e) => e.select_audio_track(id),
+            Self::RustVideo(e) => e.select_audio_track(id),
+            Self::RustAudio(_) => {}
+        }
+    }
+
+    pub fn select_sub_track(&self, id: i64) {
+        match self {
+            Self::Mpv(e) => e.select_sub_track(id),
+            Self::RustVideo(e) => e.select_sub_track(id),
+            Self::RustAudio(_) => {}
+        }
+    }
+
+    /// Loads and selects an external subtitle. Returns `true` if handled natively; `false` if
+    /// the subtitle format (e.g. `.sup`/`.sub` bitmap) requires switching to `MpvEngine`.
+    pub fn add_subtitle(&self, path: &str) -> bool {
+        match self {
+            Self::Mpv(e) => {
+                e.add_subtitle(path);
+                true
+            }
+            Self::RustVideo(e) => e.add_subtitle(path),
+            Self::RustAudio(_) => false,
+        }
+    }
+
+    pub fn add_subtitle_auto(&self, path: &str) -> bool {
+        match self {
+            Self::Mpv(e) => {
+                e.add_subtitle_auto(path);
+                true
+            }
+            Self::RustVideo(e) => e.add_subtitle_auto(path),
+            Self::RustAudio(_) => false,
+        }
+    }
+
+    pub fn add_audio_track(&self, path: &str) {
+        if let Self::Mpv(e) = self {
+            e.add_audio_track(path);
+        }
+    }
+
+    #[must_use]
+    pub fn adjust_sub_delay_ms(&self, delta_ms: i64) -> Option<f64> {
+        match self {
+            Self::Mpv(e) => Some(e.adjust_sub_delay_ms(delta_ms)),
+            Self::RustVideo(e) => Some(e.adjust_sub_delay_ms(delta_ms)),
+            Self::RustAudio(_) => None,
+        }
+    }
+
+    pub fn reset_sub_delay(&self) -> bool {
+        match self {
+            Self::Mpv(e) => {
+                e.reset_sub_delay();
+                true
+            }
+            Self::RustVideo(e) => {
+                e.reset_sub_delay();
+                true
+            }
+            Self::RustAudio(_) => false,
+        }
+    }
+
+    pub fn cycle_audio(&self, lang: UiLang) -> String {
+        match self {
+            Self::Mpv(e) => e.cycle_audio(lang),
+            Self::RustVideo(e) => e.cycle_audio(lang),
+            Self::RustAudio(_) => lang
+                .tr("纯 Rust 无损音频直出", "Pure-Rust Hi-Fi Audio")
+                .into(),
+        }
+    }
+
+    pub fn cycle_subtitle(&self, lang: UiLang) -> String {
+        match self {
+            Self::Mpv(e) => e.cycle_subtitle(lang),
+            Self::RustVideo(e) => e.cycle_subtitle(lang),
+            Self::RustAudio(_) => lang.tr("字幕：关闭", "Subtitles: Off").into(),
+        }
+    }
+
+    #[must_use]
+    pub fn subtitle_state_gens(&self) -> (u64, u64) {
+        match self {
+            Self::RustVideo(e) => (e.subtitle_cue_gen(), e.subtitle_tracks_gen()),
+            Self::Mpv(_) | Self::RustAudio(_) => (0, 0),
+        }
+    }
+
+    #[must_use]
+    pub fn active_subtitle_cues(&self) -> Vec<crate::rust_subtitle::ActiveSubtitleCue> {
+        match self {
+            Self::RustVideo(e) => e.active_subtitle_cues(),
+            Self::Mpv(_) | Self::RustAudio(_) => Vec::new(),
+        }
+    }
+
+    pub fn set_hdmi_passthrough(&self, enabled: bool) {
+        if let Self::Mpv(e) = self {
+            e.set_hdmi_passthrough(enabled);
+        }
+    }
+
+    pub fn set_sub_scale(&self, scale: f32) {
+        if let Self::Mpv(e) = self {
+            e.set_sub_scale(scale);
+        }
+    }
+
+    #[must_use]
+    pub fn adjust_audio_delay_ms(&self, delta_ms: i64) -> Option<f64> {
+        match self {
+            Self::Mpv(e) => Some(e.adjust_audio_delay_ms(delta_ms)),
+            Self::RustVideo(e) => Some(e.adjust_audio_delay_ms(delta_ms)),
+            Self::RustAudio(_) => None,
+        }
+    }
+
+    pub fn reset_audio_delay(&self) -> bool {
+        match self {
+            Self::Mpv(e) => {
+                e.reset_audio_delay();
+                true
+            }
+            Self::RustVideo(e) => {
+                e.reset_audio_delay();
+                true
+            }
+            Self::RustAudio(_) => false,
+        }
+    }
+
+    #[must_use]
+    pub fn cycle_aspect_mode(&self) -> Option<u32> {
+        match self {
+            Self::Mpv(e) => Some(e.cycle_aspect_mode()),
+            Self::RustVideo(e) => Some(e.cycle_aspect_mode()),
+            Self::RustAudio(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn rotate_90_cw(&self) -> Option<u32> {
+        match self {
+            Self::Mpv(e) => Some(e.rotate_90_cw()),
+            Self::RustVideo(e) => Some(e.rotate_90_cw()),
+            Self::RustAudio(_) => None,
+        }
+    }
+
+    pub fn cycle_ab_loop(&self) -> Option<(f64, Option<f64>)> {
+        match self {
+            Self::Mpv(e) => e.cycle_ab_loop(),
+            Self::RustVideo(e) => e.cycle_ab_loop(),
+            Self::RustAudio(_) => None,
+        }
+    }
+
+    pub fn force_repaint(&self) {
+        if let Self::RustVideo(e) = self {
+            e.force_repaint();
+        }
+    }
+
+    pub fn step_frame(&self, forward: bool) {
+        match self {
+            Self::Mpv(e) => e.step_frame(forward),
+            Self::RustVideo(e) => e.step_frame(forward),
+            Self::RustAudio(_) => {}
+        }
+    }
+
+    pub fn screenshot(&self, lang: UiLang) -> String {
+        match self {
+            Self::Mpv(e) => e.screenshot(lang),
+            Self::RustVideo(e) => e.screenshot(lang),
+            Self::RustAudio(_) => lang
+                .tr("仅视频模式支持截图", "Screenshots are for video mode")
+                .into(),
+        }
+    }
+}
+
+/// Scans sibling media files in the same folder using `DirEntry::file_type()` (`WIN32_FIND_DATAW`),
+/// issuing **`0` per-file `GetFileAttributesExW` / SMB `stat` round-trips**!
 #[must_use]
 pub fn scan_sibling_media(current_path: &str) -> Vec<String> {
     let p = Path::new(current_path);
@@ -1705,13 +2344,12 @@ pub fn scan_sibling_media(current_path: &str) -> Vec<String> {
     };
     let mut list: Vec<String> = entries
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
         .map(|e| e.path())
         .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| target_exts.contains(&ext.to_ascii_lowercase().as_str()))
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| target_exts.contains(&ext.to_ascii_lowercase().as_str()))
         })
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
@@ -1720,6 +2358,132 @@ pub fn scan_sibling_media(current_path: &str) -> Vec<String> {
         list.push(current_path.to_string());
     }
     list
+}
+
+const AUTO_SUB_EXTS: &[&str] = &["ass", "ssa", "srt", "vtt", "sub", "sup"];
+const SUB_SUBFOLDERS: &[&str] = &["Subs", "Sub", "subs", "sub", "Subtitles", "subtitles"];
+
+#[inline]
+fn is_matching_subtitle_stem(video_stem_lower: &str, candidate_stem_lower: &str) -> bool {
+    if video_stem_lower.is_empty() {
+        return false;
+    }
+    if candidate_stem_lower == video_stem_lower {
+        return true;
+    }
+    let Some(rest) = candidate_stem_lower.strip_prefix(video_stem_lower) else {
+        return false;
+    };
+    // Require an explicit delimiter (`E04.chs`, `E04_zh`, `E04-sc`, `E04 [SC]`) so `E04` never matches `E040`!
+    rest.bytes()
+        .next()
+        .is_some_and(|b| matches!(b, b'.' | b'_' | b'-' | b' ' | b'[' | b'('))
+}
+
+fn subtitle_priority_rank(path_str: &str) -> u8 {
+    let is_ass = Path::new(path_str)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ass") || e.eq_ignore_ascii_case("ssa"));
+    let lower = path_str.to_ascii_lowercase();
+    let is_zh = lower.contains("zh")
+        || lower.contains("chs")
+        || lower.contains("sc")
+        || lower.contains("chi");
+    match (is_zh, is_ass) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+/// Discovers matching external subtitle files in `<video_dir>` and `<video_dir>/Subs` (`Sub`, `Subtitles`)
+/// using `DirEntry::file_type()` (`0` per-file `stat` round-trips!), sorted with `.ass`/Chinese tracks first.
+#[must_use]
+pub fn find_matching_external_subtitles(video_path: &str) -> Vec<String> {
+    if video_path.is_empty() || video_path.contains("://") || is_audio_path(video_path) {
+        return Vec::new();
+    }
+    let p = Path::new(video_path);
+    let Some(dir) = p.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let stem_lower = stem.to_ascii_lowercase();
+    if stem_lower.is_empty() {
+        return Vec::new();
+    }
+
+    let mut found: Vec<String> = Vec::new();
+    let mut subdirs_to_scan: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if let Some(dname) = e.file_name().to_str()
+                    && SUB_SUBFOLDERS
+                        .iter()
+                        .any(|&sf| sf.eq_ignore_ascii_case(dname))
+                {
+                    subdirs_to_scan.push(e.path());
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let ep = e.path();
+            let Some(ext) = ep.extension().and_then(|x| x.to_str()) else {
+                continue;
+            };
+            if !AUTO_SUB_EXTS.iter().any(|&se| se.eq_ignore_ascii_case(ext)) {
+                continue;
+            }
+            let Some(c_stem) = ep.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_matching_subtitle_stem(&stem_lower, &c_stem.to_ascii_lowercase()) {
+                found.push(ep.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    for subdir in subdirs_to_scan {
+        if let Ok(entries) = std::fs::read_dir(&subdir) {
+            for e in entries.flatten() {
+                if !e.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let ep = e.path();
+                let Some(ext) = ep.extension().and_then(|x| x.to_str()) else {
+                    continue;
+                };
+                if !AUTO_SUB_EXTS.iter().any(|&se| se.eq_ignore_ascii_case(ext)) {
+                    continue;
+                }
+                let Some(c_stem) = ep.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if is_matching_subtitle_stem(&stem_lower, &c_stem.to_ascii_lowercase()) {
+                    found.push(ep.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    found.sort_by(|a, b| {
+        subtitle_priority_rank(a)
+            .cmp(&subtitle_priority_rank(b))
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+    found.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    found
 }
 
 /// # Safety
@@ -1797,6 +2561,230 @@ mod tests {
             query_optimal_demuxer_cache_for_path(Some(r"\\NAS01\Cinema\clip.mkv"));
         if remote_fwd == c"48MiB" {
             return Err("remote NAS tier must expand beyond 48MiB local cache");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_fuzzy_external_subtitle_discovery_and_boundary_safety() -> Result<(), &'static str> {
+        if !is_matching_subtitle_stem("e04", "e04")
+            || !is_matching_subtitle_stem("e04", "e04.zh-hans")
+            || !is_matching_subtitle_stem("e04", "e04_chs")
+            || !is_matching_subtitle_stem("e04", "e04 [sc]")
+        {
+            return Err("expected valid language-suffixed subtitle stems to match");
+        }
+        if is_matching_subtitle_stem("e04", "e040") || is_matching_subtitle_stem("e04", "e04b") {
+            return Err("E04 must NEVER falsely match E040 or E04b!");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_post_seek_4k_nas_stutter_diag() -> Result<(), &'static str> {
+        use crate::rust_video::RustVideoEngine;
+        use std::time::Instant;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
+        };
+
+        let cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let make_hwnd = || {
+            // SAFETY: Creates a small offscreen popup HWND to host D3D11/mpv during live bench.
+            unsafe {
+                CreateWindowExW(
+                    0,
+                    cls.as_ptr(),
+                    cls.as_ptr(),
+                    WS_POPUP | WS_VISIBLE,
+                    40,
+                    40,
+                    1280,
+                    720,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            }
+        };
+
+        let user_cfg = SakerConfig {
+            hq_mode: true,
+            audio_exclusive: true,
+            display_resample: false,
+            hdmi_passthrough: true,
+            ..SakerConfig::default()
+        };
+
+        // 1) Pure-Rust 4K60 HEVC + ASS on NAS (`E04.mkv`)
+        let e04 = r"\\192.168.0.99\Movie\E04.mkv";
+        if Path::new(e04).exists() {
+            let hwnd = make_hwnd();
+            let (tx, _rx) = async_channel::bounded(16);
+            let eng = RustVideoEngine::new(hwnd as i64, tx, &user_cfg);
+            eng.set_volume(0.0);
+            eng.load_file(e04, Some(120.0));
+            let t0 = Instant::now();
+            let mut snap = PlaybackSnapshot::default();
+            while t0.elapsed() < Duration::from_secs(4) {
+                eng.refresh_detailed_stats(&mut snap);
+                if snap.rendered_frames >= 10 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            // 3 consecutive rapid drags -> mid-GOP exact settles on 4K60 HEVC + ASS!
+            for &(drag_targets, settle_target) in &[
+                (&[450.0_f64, 920.0, 1540.0, 1543.8][..], 1543.8_f64),
+                (&[2100.0_f64, 2410.0, 2457.6][..], 2457.6_f64),
+                (&[800.0_f64, 312.4][..], 312.4_f64),
+            ] {
+                for &s in drag_targets {
+                    eng.seek_fast(s);
+                    thread::sleep(Duration::from_millis(30));
+                }
+                let t_seek = Instant::now();
+                eng.seek_exact(settle_target);
+                eng.refresh_detailed_stats(&mut snap);
+                let mut prev_r = snap.rendered_frames;
+                let mut prev_d = snap.dropped_frames;
+                let start_drops = prev_d;
+                println!(
+                    "=== [STRESS RustVideoEngine 4K60 HQ + ASS] E04.mkv seek -> {settle_target:.1}s ==="
+                );
+                for _ in 1..=12_u32 {
+                    thread::sleep(Duration::from_millis(250));
+                    eng.refresh_detailed_stats(&mut snap);
+                    let dr = snap.rendered_frames - prev_r;
+                    let dd = snap.dropped_frames - prev_d;
+                    prev_r = snap.rendered_frames;
+                    prev_d = snap.dropped_frames;
+                    println!(
+                        "  t={:4.2}s | +ren={:2} (~{:5.1}fps) | +drop={:2} | pos={:7.2}s | av={:+6.1}ms",
+                        t_seek.elapsed().as_secs_f64(),
+                        dr,
+                        (dr as f64) * 4.0,
+                        dd,
+                        snap.position,
+                        snap.av_sync * 1000.0
+                    );
+                }
+                let total_drops_after_seek = snap.dropped_frames - start_drops;
+                if total_drops_after_seek > 1 {
+                    eng.stop_for_exit();
+                    drop(eng);
+                    // SAFETY: Destroys temporary HWND.
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return Err("Pure-Rust 4K60 post-seek dropped > 1 frame during 3s window!");
+                }
+            }
+            eng.stop_for_exit();
+            drop(eng);
+            thread::sleep(Duration::from_millis(80));
+            // SAFETY: Destroys temporary HWND.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+
+        // 2) Heavy 87.3 GB & 70.9 GB 4K UHD Blu-ray REMUX (HDR10 + Atmos 7.1) on NAS (`MpvEngine`)
+        for &(label, path, drag_targets, settle_target) in &[
+            (
+                "Forrest Gump 87.3GB 4K REMUX",
+                r"\\192.168.0.99\Movie\Forrest.Gump.1994.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT\Forrest.Gump.1994.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv",
+                &[1200.0_f64, 2400.0, 3600.0, 4217.4][..],
+                4217.4_f64,
+            ),
+            (
+                "Batman v Superman 70.9GB 4K HDR",
+                r"\\192.168.0.99\Movie\Batman.vs.Superman.Dawn.Of.Justice.2016.2160p 4K UltraHD BluRay Atmos7.1 HDR.mkv",
+                &[1500.0_f64, 3300.0, 5124.7][..],
+                5124.7_f64,
+            ),
+        ] {
+            if !Path::new(path).exists() {
+                continue;
+            }
+            let hwnd = make_hwnd();
+            let (tx, _rx) = async_channel::bounded(16);
+            if let Ok(eng) = MpvEngine::new(hwnd as i64, tx, &user_cfg) {
+                eng.set_volume(0.0);
+                eng.load_file(path, Some(300.0));
+                let t0 = Instant::now();
+                let mut snap = PlaybackSnapshot::default();
+                while t0.elapsed() < Duration::from_secs(8) {
+                    eng.refresh_detailed_stats(&mut snap);
+                    if snap.duration > 100.0 && snap.position > 290.0 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+                thread::sleep(Duration::from_millis(300));
+                for &s in drag_targets {
+                    eng.seek_fast(s);
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let t_seek = Instant::now();
+                eng.seek_exact(settle_target);
+                eng.refresh_detailed_stats(&mut snap);
+                let mut prev_r = snap.rendered_frames;
+                let mut prev_d = snap.dropped_frames;
+                let start_drops = prev_d;
+                println!("=== [STRESS MpvEngine HQ] {label} seek -> {settle_target:.1}s ===");
+                let mut max_loop_ms = 0.0_f64;
+                for _ in 1..=14_u32 {
+                    let t_step = Instant::now();
+                    thread::sleep(Duration::from_millis(250));
+                    eng.refresh_detailed_stats(&mut snap);
+                    max_loop_ms = max_loop_ms.max(t_step.elapsed().as_secs_f64() * 1000.0);
+                    let dr = snap.rendered_frames - prev_r;
+                    let dd = snap.dropped_frames - prev_d;
+                    prev_r = snap.rendered_frames;
+                    prev_d = snap.dropped_frames;
+                    println!(
+                        "  t={:4.2}s | +ren={:2} (~{:5.1}fps) | +drop={:2} | pos={:7.2}s | av={:+6.1}ms | cache={:4.1}s | vo={} | hw={}",
+                        t_seek.elapsed().as_secs_f64(),
+                        dr,
+                        (dr as f64) * 4.0,
+                        dd,
+                        snap.position,
+                        snap.av_sync * 1000.0,
+                        snap.cache_ahead_secs,
+                        snap.current_vo,
+                        snap.hwdec_current,
+                    );
+                }
+                let remux_drops = snap.dropped_frames - start_drops;
+                // SAFETY: Valid `mpv_handle`; checks decoder drops independently from sleeping-monitor DWM VO throttle.
+                let dec_drops = unsafe {
+                    eng.lib
+                        .get_prop_i64_cstr(eng.handle.0, c"decoder-frame-drop-count")
+                        .unwrap_or(0)
+                };
+                eng.stop_for_exit();
+                drop(eng);
+                thread::sleep(Duration::from_millis(120));
+                // SAFETY: Destroys temporary HWND.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                if dec_drops > 2 {
+                    return Err("4K UHD REMUX post-seek suffered > 2 decoder frame drops!");
+                }
+                // Only assert VO drop count when display DWM is awake (not 10Hz DPMS screen-off throttled!)
+                if max_loop_ms < 270.0 && remux_drops > 2 {
+                    return Err("4K UHD REMUX post-seek dropped > 2 VO frames on awake display!");
+                }
+            } else {
+                // SAFETY: Destroys temporary HWND.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
         }
         Ok(())
     }

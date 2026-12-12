@@ -14,8 +14,10 @@ use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-/// Aligns `T` to a 64-byte CPU cache line boundary so adjacent atomic cursors never share a cache line.
-#[repr(align(64))]
+/// Aligns `T` to a CPU cache line boundary (`128` bytes on `aarch64` / Apple Silicon / Snapdragon X,
+/// `64` bytes on `x86_64`) so adjacent atomic cursors never suffer MESI false sharing.
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 #[derive(Debug, Default)]
 pub struct CachePadded<T>(pub T);
 
@@ -77,6 +79,20 @@ impl<T, const N: usize> SpscRing<T, N> {
         }
     }
 
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.head
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.tail.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Enqueues `value` without locks or heap allocation. Returns `Err(value)` if the ring is full.
     ///
     /// Contract: Must be called by at most one producer thread concurrently.
@@ -96,6 +112,38 @@ impl<T, const N: usize> SpscRing<T, N> {
         }
         self.head.store(next, Ordering::Release);
         Ok(())
+    }
+
+    /// Bulk-enqueues as many elements from `items` as fit in the ring using **1 single `Acquire` load**
+    /// of `tail` and **1 single `Release` store** of `head` (`0` per-element atomic barriers!).
+    ///
+    /// Contract: Must be called by at most one producer thread concurrently.
+    #[inline]
+    pub fn push_slice(&self, items: &[T]) -> usize
+    where
+        T: Copy,
+    {
+        if items.is_empty() {
+            return 0;
+        }
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let free = (N - 1).saturating_sub(used);
+        let count = items.len().min(free);
+        if count == 0 {
+            return 0;
+        }
+        for (i, &val) in items[..count].iter().enumerate() {
+            let slot_idx = head.wrapping_add(i) & Self::MASK;
+            // SAFETY: `count <= free` ensures `[head .. head + count)` does not overlap active consumer
+            // slots `[tail .. head)`, and `Acquire` on `tail` ensures prior reads completed.
+            unsafe {
+                (*self.buffer[slot_idx].get()).write(val);
+            }
+        }
+        self.head.store(head.wrapping_add(count), Ordering::Release);
+        count
     }
 
     /// Dequeues the oldest element without locks or heap allocation.
@@ -227,6 +275,21 @@ impl<const CAP: usize> InlineStr<CAP> {
     }
 
     #[inline]
+    pub fn push_str(&mut self, s: &str) {
+        let mut idx = self.len as usize;
+        for ch in s.chars() {
+            let mut tmp = [0_u8; 4];
+            let enc = ch.encode_utf8(&mut tmp).as_bytes();
+            if idx + enc.len() > CAP {
+                break;
+            }
+            self.buf[idx..idx + enc.len()].copy_from_slice(enc);
+            idx += enc.len();
+        }
+        self.len = idx as u8;
+    }
+
+    #[inline]
     fn push_ascii(&mut self, b: u8) {
         let idx = self.len as usize;
         if idx < CAP {
@@ -244,7 +307,7 @@ impl<const CAP: usize> InlineStr<CAP> {
     }
 
     #[inline]
-    fn push_u64(&mut self, mut v: u64) {
+    pub fn push_u64(&mut self, mut v: u64) {
         if v == 0 {
             self.push_ascii(b'0');
             return;
@@ -259,6 +322,31 @@ impl<const CAP: usize> InlineStr<CAP> {
         while n > 0 {
             n -= 1;
             self.push_ascii(tmp[n]);
+        }
+    }
+
+    /// Formats a non-negative finite number with 1 or 2 decimal places purely via integer math.
+    #[inline]
+    pub fn push_fixed(&mut self, val: f64, decimals: u8) {
+        let clamped = if val.is_finite() && val > 0.0 {
+            val
+        } else {
+            0.0
+        };
+        match decimals {
+            0 => self.push_u64(clamped.round() as u64),
+            1 => {
+                let scaled = (clamped * 10.0).round() as u64;
+                self.push_u64(scaled / 10);
+                self.push_ascii(b'.');
+                self.push_ascii(b'0' + (scaled % 10) as u8);
+            }
+            _ => {
+                let scaled = (clamped * 100.0).round() as u64;
+                self.push_u64(scaled / 100);
+                self.push_ascii(b'.');
+                self.push_2digits(scaled % 100);
+            }
         }
     }
 }
@@ -360,6 +448,59 @@ pub fn format_timestamp_shared(
         arr[slot] = (key, shared.clone());
         shared
     })
+}
+
+/// Zero-allocation static/stack formatter for playback speed badges (`0.5×`, `1.2×`, `1.5×`, `2.0×`, …).
+#[must_use]
+pub fn format_speed_shared(val: f64) -> gpui::SharedString {
+    let hundredths = (val * 100.0).round() as i32;
+    let static_hit = match hundredths {
+        25 => Some("0.25×"),
+        50 => Some("0.5×"),
+        75 => Some("0.75×"),
+        80 => Some("0.8×"),
+        100 => Some("1.0×"),
+        120 => Some("1.2×"),
+        125 => Some("1.25×"),
+        150 => Some("1.5×"),
+        175 => Some("1.75×"),
+        200 => Some("2.0×"),
+        250 => Some("2.5×"),
+        300 => Some("3.0×"),
+        400 => Some("4.0×"),
+        _ => None,
+    };
+    if let Some(s) = static_hit {
+        return gpui::SharedString::new_static(s);
+    }
+    let mut out = InlineStr::<16>::new();
+    if ((val * 10.0).round() - val * 10.0).abs() < 0.05 {
+        out.push_fixed(val, 1);
+    } else {
+        out.push_fixed(val, 2);
+    }
+    out.push_str("×");
+    gpui::SharedString::from(out)
+}
+
+/// Stack-formats an integer metric + unit suffix (e.g., `"42800 Kbps"`, `"128 KB/s"`) without `std::fmt`.
+#[inline]
+#[must_use]
+pub fn format_u64_unit_stack(val: u64, unit: &str) -> InlineStr<24> {
+    let mut out = InlineStr::<24>::new();
+    out.push_u64(val);
+    out.push_str(unit);
+    out
+}
+
+/// Stack-formats a 2-decimal-place second metric (e.g., `"12.45 s"`) without `std::fmt`.
+#[inline]
+#[must_use]
+pub fn format_secs_2dp_stack(val: f64) -> InlineStr<24> {
+    let mut out = InlineStr::<24>::new();
+    out.push_fixed(val, 2);
+    out.push_str(" s");
+    out
 }
 
 #[cfg(test)]
@@ -467,6 +608,45 @@ mod tests {
         }
         if format_timestamp_stack(295.0, true, true).as_str() != "-04:55" {
             return Err("negative remaining timestamp mismatch");
+        }
+        if format_speed_shared(1.5).as_ref() != "1.5×"
+            || format_speed_shared(1.25).as_ref() != "1.25×"
+            || format_speed_shared(1.33).as_ref() != "1.33×"
+        {
+            return Err("format_speed_shared mismatch");
+        }
+        if format_u64_unit_stack(42800, " Kbps").as_str() != "42800 Kbps"
+            || format_secs_2dp_stack(3.05).as_str() != "3.05 s"
+        {
+            return Err("stack metric formatter mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_spsc_ring_bulk_push_slice_wraparound() -> Result<(), &'static str> {
+        let ring = SpscRing::<u32, 8>::new(); // usable capacity = 7
+        let n1 = ring.push_slice(&[10, 20, 30, 40, 50]);
+        if n1 != 5 {
+            return Err("expected 5 items pushed");
+        }
+        for expected in [10, 20, 30] {
+            if ring.try_pop() != Some(expected) {
+                return Err("FIFO mismatch before wrap");
+            }
+        }
+        // 2 items remain (`40, 50`), free = 5; pushing 6 items must wrap around & enqueue 5
+        let n2 = ring.push_slice(&[60, 70, 80, 90, 100, 110]);
+        if n2 != 5 {
+            return Err("expected 5 items pushed across wraparound boundary");
+        }
+        for expected in [40, 50, 60, 70, 80, 90, 100] {
+            if ring.try_pop() != Some(expected) {
+                return Err("FIFO mismatch after wraparound push_slice");
+            }
+        }
+        if ring.try_pop().is_some() {
+            return Err("ring should be empty after draining all pushed items");
         }
         Ok(())
     }

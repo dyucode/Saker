@@ -161,28 +161,40 @@ pub struct ThumbnailEngine {
     pending_cmd: Arc<Mutex<Option<WorkerCommand>>>,
     cache: Arc<Mutex<LruThumbCache>>,
     vram_reclaim: Arc<SpscRing<Arc<RenderImage>, 512>>,
-    worker_thread: Option<Thread>,
-    join_handle: Option<JoinHandle<()>>,
+    wake_tx: Sender<WakeSignal>,
+    worker: Mutex<Option<(Thread, JoinHandle<()>)>>,
 }
 
 impl ThumbnailEngine {
     #[must_use]
     pub fn new(wake_tx: Sender<WakeSignal>) -> Self {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let active_gen = Arc::new(AtomicU64::new(0));
-        let hover_secs_bits = Arc::new(AtomicU64::new(NO_HOVER_BITS));
-        let pending_cmd: Arc<Mutex<Option<WorkerCommand>>> = Arc::new(Mutex::new(None));
-        let cache = Arc::new(Mutex::new(LruThumbCache::new()));
-        let vram_reclaim = Arc::new(SpscRing::new());
+        Self {
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active_gen: Arc::new(AtomicU64::new(0)),
+            hover_secs_bits: Arc::new(AtomicU64::new(NO_HOVER_BITS)),
+            pending_cmd: Arc::new(Mutex::new(None)),
+            cache: Arc::new(Mutex::new(LruThumbCache::new())),
+            vram_reclaim: Arc::new(SpscRing::new()),
+            wake_tx,
+            worker: Mutex::new(None),
+        }
+    }
 
-        let w_shutdown = shutdown.clone();
-        let w_gen = active_gen.clone();
-        let w_hover = hover_secs_bits.clone();
-        let w_cmd = pending_cmd.clone();
-        let w_cache = cache.clone();
-        let w_vram = vram_reclaim.clone();
-
-        let join_handle = thread::Builder::new()
+    /// Lazily spawns the `saker-thumb-ecoqos` worker ONLY on the first eligible video load
+    /// (zero extra OS threads or stacks on Welcome Screen and Lossless Music Mode!).
+    fn ensure_worker_started(&self) {
+        let mut slot = self.worker.lock();
+        if slot.is_some() || self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let w_shutdown = self.shutdown.clone();
+        let w_gen = self.active_gen.clone();
+        let w_hover = self.hover_secs_bits.clone();
+        let w_cmd = self.pending_cmd.clone();
+        let w_cache = self.cache.clone();
+        let w_vram = self.vram_reclaim.clone();
+        let w_wake = self.wake_tx.clone();
+        if let Ok(jh) = thread::Builder::new()
             .name("saker-thumb-ecoqos".into())
             .spawn(move || {
                 enable_current_thread_eco_qos();
@@ -193,22 +205,18 @@ impl ThumbnailEngine {
                     &w_cmd,
                     &w_cache,
                     &w_vram,
-                    &wake_tx,
+                    &w_wake,
                 );
             })
-            .ok();
+        {
+            let th = jh.thread().clone();
+            *slot = Some((th, jh));
+        }
+    }
 
-        let worker_thread = join_handle.as_ref().map(|h| h.thread().clone());
-
-        Self {
-            shutdown,
-            active_gen,
-            hover_secs_bits,
-            pending_cmd,
-            cache,
-            vram_reclaim,
-            worker_thread,
-            join_handle,
+    fn unpark_worker(&self) {
+        if let Some((ref th, _)) = *self.worker.lock() {
+            th.unpark();
         }
     }
 
@@ -226,6 +234,7 @@ impl ThumbnailEngine {
         self.hover_secs_bits.store(NO_HOVER_BITS, Ordering::Release);
 
         *self.pending_cmd.lock() = Some(if eligible {
+            self.ensure_worker_started();
             WorkerCommand::Load {
                 file_gen: next_gen,
                 path: path.to_string(),
@@ -235,18 +244,45 @@ impl ThumbnailEngine {
             WorkerCommand::Clear { file_gen: next_gen }
         });
 
-        if let Some(th) = &self.worker_thread {
-            th.unpark();
-        }
+        self.unpark_worker();
     }
 
     pub fn clear(&self) {
         let next_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.hover_secs_bits.store(NO_HOVER_BITS, Ordering::Release);
         *self.pending_cmd.lock() = Some(WorkerCommand::Clear { file_gen: next_gen });
-        if let Some(th) = &self.worker_thread {
-            th.unpark();
+        self.unpark_worker();
+    }
+
+    /// Immediately cancels any pending hover/speculative thumbnail decode so post-seek playback
+    /// gets 100% exclusive GPU NVDEC and NAS SMB bandwidth (`0` competing random seeks!).
+    #[inline]
+    pub fn cancel_hover(&self) {
+        self.hover_secs_bits.store(NO_HOVER_BITS, Ordering::Release);
+    }
+
+    /// Lock-light cached-only lookup (`0` background decode triggered) used during active seek drags
+    /// and the post-seek stabilization window so preview thumbs never contend with 4K playback.
+    #[must_use]
+    pub fn lookup_cached_only(
+        &self,
+        hover_secs: f64,
+        duration_secs: f64,
+    ) -> Option<Arc<RenderImage>> {
+        if !hover_secs.is_finite() || duration_secs <= 1.5 {
+            return None;
         }
+        let clamped = hover_secs.clamp(0.0, duration_secs);
+        let cur_gen = self.active_gen.load(Ordering::Acquire);
+        if cur_gen == 0 {
+            return None;
+        }
+        let c = self.cache.lock();
+        if c.file_gen != cur_gen {
+            return None;
+        }
+        let bucket = secs_to_bucket(clamped, c.step_secs);
+        c.lookup_nearest(cur_gen, bucket, 4).map(|(img, _)| img)
     }
 
     /// Single-consumer drain for evicted D3D11 atlas textures (`0` locks, `< 8 ns` when empty).
@@ -289,8 +325,8 @@ impl ThumbnailEngine {
                 let prev_s = f64::from_bits(prev_bits);
                 secs_to_bucket(prev_s, step) != secs_to_bucket(clamped, step)
             };
-            if prev_changed && let Some(th) = &self.worker_thread {
-                th.unpark();
+            if prev_changed {
+                self.unpark_worker();
             }
         }
 
@@ -302,10 +338,8 @@ impl Drop for ThumbnailEngine {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.active_gen.fetch_add(1, Ordering::SeqCst);
-        if let Some(th) = self.worker_thread.take() {
+        if let Some((th, jh)) = self.worker.lock().take() {
             th.unpark();
-        }
-        if let Some(jh) = self.join_handle.take() {
             let _ = jh.join();
         }
     }
@@ -704,12 +738,20 @@ fn thumbnail_worker_loop(
 
             let h_secs = f64::from_bits(h_bits).clamp(0.0, current_duration);
             let center_b = secs_to_bucket(h_secs, current_step).min(max_bucket);
-            let offsets: [i32; 5] = [0, 1, -1, 2, -2];
+            // On NAS/SMB/network paths, ONLY decode the exact hovered bucket `[0]` — never trigger
+            // 4 extra speculative 4K random-seek decodes `[+1, -1, +2, -2]` that fight playback I/O!
+            let is_local_ssd =
+                crate::mmap_io::is_local_fixed_drive(std::path::Path::new(&current_path));
+            let offsets: &[i32] = if is_local_ssd {
+                &[0, 1, -1, 2, -2]
+            } else {
+                &[0]
+            };
             let mut decoded_any = false;
 
-            for off in offsets {
+            for &off in offsets {
                 let latest_bits = hover_secs_bits.load(Ordering::Acquire);
-                if latest_bits != h_bits && off != 0 {
+                if latest_bits == NO_HOVER_BITS || (latest_bits != h_bits && off != 0) {
                     break;
                 }
                 let cand_i64 = i64::from(center_b) + i64::from(off);

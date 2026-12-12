@@ -1,12 +1,20 @@
 #![windows_subsystem = "windows"]
 
 mod artwork;
+#[cfg(target_os = "windows")]
+mod d3d11_optical;
+mod display_ctrl;
 mod hw_thumbnailer;
 mod icons;
 mod keyframe_index;
+mod mmap_io;
 mod mpv_ffi;
 mod player;
 mod ring_buffer;
+mod rust_audio;
+mod rust_demux;
+mod rust_subtitle;
+mod rust_video;
 mod single_instance;
 mod storage;
 mod thumbnailer;
@@ -36,9 +44,26 @@ fn main() {
         return;
     }
 
-    // P0 Parallel Cold-Start Pipeline: Immediately DMA-prefetch `libmpv-2.dll`, resolve its C ABI
-    // symbols in parallel, and warm the first 4 MiB of `initial_file` while GPUI creates its window!
-    mpv_ffi::spawn_parallel_cold_start(initial_file.as_deref());
+    // Saker 1.1a Phase 1 + Phase 2: Pure-Rust local audio (`symphonia` + WASAPI), Pure-Rust local
+    // MP4/MOV/MKV/WebM video (`saker-demux` + `saker-hwdec` D3D11 Flip), AND bare Welcome Screen
+    // launches NEVER load `libmpv-2.dll` (`0 MB` DLL overhead!).
+    // Run the container routing probe + silicon/`libmpv` pre-warm ONCE on a background thread so
+    // NAS SMB header reads NEVER block GPUI `Application::new()` window creation on the main thread!
+    if let Some(prewarm_path) = initial_file
+        .as_deref()
+        .filter(|p| !rust_audio::RustAudioEngine::supports_path(p))
+        .map(ToString::to_string)
+    {
+        let _ = std::thread::Builder::new()
+            .name("saker-cold-prewarm".into())
+            .spawn(move || {
+                if rust_video::RustVideoEngine::can_play_pure_rust_now(&prewarm_path) {
+                    rust_video::spawn_warm_d3d11_video_silicon();
+                } else {
+                    mpv_ffi::spawn_parallel_cold_start(Some(&prewarm_path));
+                }
+            });
+    }
 
     let (ipc_tx, ipc_rx) = async_channel::bounded::<String>(8);
     if !isolated_instance {
