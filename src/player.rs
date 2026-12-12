@@ -84,6 +84,7 @@ pub struct HotPlaybackState {
     pub hq_mode: AtomicBool,
     pub audio_exclusive: AtomicBool,
     pub hdmi_passthrough: AtomicBool,
+    pub spdif_active: AtomicBool,
     pub display_resample: AtomicBool,
     pub current_ao_is_null: AtomicBool,
     pub audio_hotplug_gen: AtomicU64,
@@ -119,6 +120,7 @@ impl HotPlaybackState {
             hq_mode: AtomicBool::new(cfg.hq_mode),
             audio_exclusive: AtomicBool::new(cfg.audio_exclusive),
             hdmi_passthrough: AtomicBool::new(cfg.hdmi_passthrough),
+            spdif_active: AtomicBool::new(false),
             display_resample: AtomicBool::new(cfg.display_resample),
             current_ao_is_null: AtomicBool::new(false),
             audio_hotplug_gen: AtomicU64::new(0),
@@ -537,6 +539,16 @@ impl MpvEngine {
         let shader_cache_dir = crate::storage::data_dir().join("shader-cache");
         let _ = std::fs::create_dir_all(&shader_cache_dir);
         let shader_cache_str = shader_cache_dir.to_string_lossy().into_owned();
+        // Only enable IEC-61937 bitstream passthrough for codecs the active Windows render
+        // endpoint actually advertises (`IsFormatSupported(EXCLUSIVE)`). Prevents Bluetooth
+        // speakers, headphones, USB DACs & PCM-only monitors from rejecting `spdif-truehd`
+        // / `spdif-ac3` and silently falling back to `ao=null` (zero sound)!
+        let effective_spdif = if cfg.hdmi_passthrough {
+            crate::video_host::default_audio_endpoint_spdif_codecs()
+        } else {
+            c""
+        };
+        let initial_spdif_active = !effective_spdif.is_empty();
 
         // SAFETY: `handle` is newly created and non-null; all options are configured prior to `mpv_initialize`.
         unsafe {
@@ -603,11 +615,11 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"interpolation", c"no");
             // Prefer native WASAPI, with graceful `null` fallback if no audio device is plugged in!
             lib.set_option_cstr(handle, c"ao", c"wasapi,null");
-            if cfg.audio_exclusive || cfg.hdmi_passthrough {
+            if cfg.audio_exclusive || initial_spdif_active {
                 lib.set_option_cstr(handle, c"audio-exclusive", c"yes");
             }
-            if cfg.hdmi_passthrough {
-                lib.set_option_cstr(handle, c"audio-spdif", c"ac3,eac3,dts,dts-hd,truehd");
+            if initial_spdif_active {
+                lib.set_option_cstr(handle, c"audio-spdif", effective_spdif);
             }
 
             // Strip built-in Lua/OSC/stats/ytdl overhead for <50ms startup
@@ -714,6 +726,8 @@ impl MpvEngine {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let hot = Arc::new(HotPlaybackState::new(cfg));
+        hot.spdif_active
+            .store(initial_spdif_active, Ordering::Release);
         let cold = Arc::new(Mutex::new(ColdMediaMetadata {
             current_vo: SharedString::new_static("gpu-next"),
             ..Default::default()
@@ -964,6 +978,28 @@ impl MpvEngine {
                                     let is_null = unsafe { read_cstr_prop(prop.data) }
                                         .is_none_or(|v| v.is_empty() || v == "null");
                                     ev_hot.current_ao_is_null.store(is_null, Ordering::Release);
+                                    // Belt-and-suspenders self-healing: if `wasapi` rejected an
+                                    // IEC-61937 bitstream (e.g., TrueHD 7.1 on an ARC-only TV) and
+                                    // fell through to `ao=null` while a real audio endpoint exists,
+                                    // immediately clear `audio-spdif` and reload WASAPI in PCM mode!
+                                    if is_null
+                                        && ev_hot.spdif_active.swap(false, Ordering::AcqRel)
+                                        && crate::video_host::query_default_audio_render_endpoint_id()
+                                            .is_some()
+                                    {
+                                        let want_excl =
+                                            ev_hot.audio_exclusive.load(Ordering::Relaxed);
+                                        // SAFETY: Valid `raw_handle` on the mpv event thread.
+                                        unsafe {
+                                            ev_lib.set_prop_cstr(raw_handle, c"audio-spdif", c"");
+                                            ev_lib.set_prop_cstr(
+                                                raw_handle,
+                                                c"audio-exclusive",
+                                                if want_excl { c"yes" } else { c"no" },
+                                            );
+                                            ev_lib.command_cstr(raw_handle, &[c"ao-reload"]);
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1510,10 +1546,26 @@ impl MpvEngine {
 
     /// Re-probes Windows WASAPI default render endpoint and reloads `libmpv` audio output.
     /// Fixes mid-playback Bluetooth / USB audio hot-plug recovery when playback began on `ao=null`
-    /// (zero audio devices connected) or switched default output endpoints.
+    /// (zero audio devices connected) or switched default output endpoints, and re-evaluates
+    /// IEC-61937 bitstream support for the newly active device.
     pub fn reload_audio_output(&self) {
+        let effective_spdif = if self.hot.hdmi_passthrough.load(Ordering::Relaxed) {
+            crate::video_host::default_audio_endpoint_spdif_codecs()
+        } else {
+            c""
+        };
+        let spdif_on = !effective_spdif.is_empty();
+        self.hot.spdif_active.store(spdif_on, Ordering::Release);
+        let want_excl = spdif_on || self.hot.audio_exclusive.load(Ordering::Relaxed);
         // SAFETY: Valid `mpv_handle`; async commands never block the Win32/GPUI UI thread.
         unsafe {
+            self.lib
+                .set_prop_cstr(self.handle.0, c"audio-spdif", effective_spdif);
+            self.lib.set_prop_cstr(
+                self.handle.0,
+                c"audio-exclusive",
+                if want_excl { c"yes" } else { c"no" },
+            );
             self.lib
                 .set_prop_cstr(self.handle.0, c"audio-device", c"auto");
             self.lib.command_cstr(self.handle.0, &[c"ao-reload"]);
@@ -1592,19 +1644,19 @@ impl MpvEngine {
 
     pub fn set_hdmi_passthrough(&self, enabled: bool) {
         self.hot.hdmi_passthrough.store(enabled, Ordering::Relaxed);
-        // SAFETY: Valid `mpv_handle`; enables/disables IEC-61937 bitstream passthrough for
-        // Dolby Atmos (TrueHD/EAC3) & DTS:X (DTS-HD MA) and reloads WASAPI output!
+        let effective_spdif = if enabled {
+            crate::video_host::default_audio_endpoint_spdif_codecs()
+        } else {
+            c""
+        };
+        let spdif_on = !effective_spdif.is_empty();
+        self.hot.spdif_active.store(spdif_on, Ordering::Release);
+        let want_excl = spdif_on || self.hot.audio_exclusive.load(Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`; enables/disables IEC-61937 bitstream passthrough only for
+        // codecs supported by the active Windows render endpoint, and reloads WASAPI output!
         unsafe {
-            self.lib.set_prop_cstr(
-                self.handle.0,
-                c"audio-spdif",
-                if enabled {
-                    c"ac3,eac3,dts,dts-hd,truehd"
-                } else {
-                    c""
-                },
-            );
-            let want_excl = enabled || self.hot.audio_exclusive.load(Ordering::Relaxed);
+            self.lib
+                .set_prop_cstr(self.handle.0, c"audio-spdif", effective_spdif);
             self.lib.set_prop_cstr(
                 self.handle.0,
                 c"audio-exclusive",
@@ -2785,6 +2837,82 @@ mod tests {
                     let _ = DestroyWindow(hwnd);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_bitstream_passthrough_falls_back_to_wasapi_pcm_on_non_avr() -> Result<(), &'static str>
+    {
+        use std::time::Instant;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
+        };
+
+        let spdif = crate::video_host::default_audio_endpoint_spdif_codecs();
+        // Probe must always return one of the three known static capability tiers.
+        if spdif != c"" && spdif != c"ac3,dts" && spdif != c"ac3,eac3,dts,dts-hd,truehd" {
+            return Err("unexpected IEC-61937 spdif codec capability string");
+        }
+
+        let bvs = r"\\192.168.0.99\Movie\Batman.vs.Superman.Dawn.Of.Justice.2016.2160p 4K UltraHD BluRay Atmos7.1 HDR.mkv";
+        if !std::path::Path::new(bvs).exists()
+            || crate::video_host::query_default_audio_render_endpoint_id().is_none()
+        {
+            return Ok(());
+        }
+
+        let cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: Temporary hidden Win32 HWND for live libmpv WASAPI initialization test.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                cls.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                -3000,
+                -3000,
+                640,
+                360,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let cfg = SakerConfig {
+            audio_exclusive: true,
+            hdmi_passthrough: true,
+            ..SakerConfig::default()
+        };
+        let (tx, _rx) = async_channel::bounded(8);
+        let eng = MpvEngine::new(hwnd as usize as i64, tx, &cfg)
+            .map_err(|_| "MpvEngine::new failed for TrueHD Atmos audio verification")?;
+        eng.load_file(bvs, Some(0.0));
+
+        let t0 = Instant::now();
+        let mut snap = PlaybackSnapshot::default();
+        while t0.elapsed() < Duration::from_secs(12) {
+            thread::sleep(Duration::from_millis(120));
+            eng.refresh_detailed_stats(&mut snap);
+            if snap.has_media && snap.audio_samplerate > 0 && !eng.is_audio_on_null_sink() {
+                break;
+            }
+        }
+        let on_null = eng.is_audio_on_null_sink();
+        let ao_name = snap.current_ao.clone();
+        let sr = snap.audio_samplerate;
+        eng.stop_for_exit();
+        drop(eng);
+        thread::sleep(Duration::from_millis(100));
+        // SAFETY: Destroys temporary HWND.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        if on_null || ao_name != "wasapi" || sr == 0 {
+            return Err("TrueHD Atmos playback fell back to ao=null instead of WASAPI PCM!");
         }
         Ok(())
     }

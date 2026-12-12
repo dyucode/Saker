@@ -133,6 +133,116 @@ pub fn query_default_audio_render_endpoint_id() -> Option<String> {
     }
 }
 
+/// Probes the active Windows Core Audio default render endpoint via
+/// `IAudioClient::IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE)` to determine which IEC-61937
+/// bitstream passthrough codecs it genuinely supports:
+/// - **HDMI eARC / AVR (Dolby MLP 8ch@192kHz supported)**: `c"ac3,eac3,dts,dts-hd,truehd"`
+/// - **S/PDIF Optical / HDMI ARC (Dolby Digital 2ch@48kHz only)**: `c"ac3,dts"`
+/// - **Bluetooth / Headphones / USB DAC / PCM-only Display**: `c""` (bypass passthrough so
+///   `libmpv` decodes directly to lossless WASAPI PCM instead of failing over to `ao=null`!).
+#[must_use]
+pub fn default_audio_endpoint_spdif_codecs() -> &'static std::ffi::CStr {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::{
+            Media::{
+                Audio::{
+                    AUDCLNT_SHAREMODE_EXCLUSIVE, IAudioClient, IMMDeviceEnumerator,
+                    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+                    eMultimedia, eRender,
+                },
+                KernelStreaming::{
+                    KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL,
+                    KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_MLP, WAVE_FORMAT_EXTENSIBLE,
+                },
+            },
+            System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+        };
+
+        const fn make_iec61937_fmt(
+            channels: u16,
+            sample_rate: u32,
+            channel_mask: u32,
+            sub_format: windows_core::GUID,
+        ) -> WAVEFORMATEXTENSIBLE {
+            let block_align = channels * 2;
+            WAVEFORMATEXTENSIBLE {
+                Format: WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                    nChannels: channels,
+                    nSamplesPerSec: sample_rate,
+                    nAvgBytesPerSec: sample_rate * (block_align as u32),
+                    nBlockAlign: block_align,
+                    wBitsPerSample: 16,
+                    cbSize: 22,
+                },
+                Samples: WAVEFORMATEXTENSIBLE_0 {
+                    wValidBitsPerSample: 16,
+                },
+                dwChannelMask: channel_mask,
+                SubFormat: sub_format,
+            }
+        }
+
+        // SAFETY: Standard read-only WASAPI COM format capability probe on the default render
+        // endpoint; `IsFormatSupported` with `None` closest-match pointer never allocates memory.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(enumerator): windows_core::Result<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return c"";
+            };
+            let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+                return c"";
+            };
+            let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                return c"";
+            };
+
+            let fmt_mlp = make_iec61937_fmt(
+                8,
+                192_000,
+                0x63F, // 7.1 (FL|FR|FC|LFE|BL|BR|SL|SR)
+                KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_MLP,
+            );
+            let supports_hbr = client
+                .IsFormatSupported(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    (&raw const fmt_mlp).cast::<WAVEFORMATEX>(),
+                    None,
+                )
+                .is_ok();
+            if supports_hbr {
+                return c"ac3,eac3,dts,dts-hd,truehd";
+            }
+
+            let fmt_ac3 = make_iec61937_fmt(
+                2,
+                48_000,
+                0x3, // Stereo carrier (FL|FR)
+                KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL,
+            );
+            let supports_spdif = client
+                .IsFormatSupported(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    (&raw const fmt_ac3).cast::<WAVEFORMATEX>(),
+                    None,
+                )
+                .is_ok();
+            if supports_spdif {
+                return c"ac3,dts";
+            }
+
+            c""
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        c""
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum WakeSignal {
     StateChanged,
