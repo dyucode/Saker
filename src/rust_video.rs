@@ -85,10 +85,11 @@ use windows::{
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_RATIONAL,
                     DXGI_SAMPLE_DESC,
                 },
-                DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_MWA_NO_ALT_ENTER,
+                DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2,
-                IDXGIOutput6, IDXGISwapChain1, IDXGISwapChain3,
+                IDXGISwapChain1, IDXGISwapChain3, IDXGISwapChain4,
             },
         },
         Media::MediaFoundation::{
@@ -297,6 +298,8 @@ enum VideoStepCmd {
     SelectAudioStream(u32),
 }
 
+type AbLoopSlot = Arc<Mutex<Option<(f64, Option<f64>)>>>;
+
 /// 100% Pure-Rust Instant-Open Hardware Video Playback Engine (`saker-hwdec` + D3D11 Flip + WASAPI).
 pub struct RustVideoEngine {
     pub hot: Arc<HotPlaybackState>,
@@ -314,6 +317,10 @@ pub struct RustVideoEngine {
     av_sync_bits: Arc<AtomicU64>,
     needs_mpv_fallback: Arc<AtomicBool>,
     subtitles: Arc<RustSubtitleManager>,
+    audio_delay_ms: Arc<AtomicI64>,
+    aspect_mode: Arc<AtomicU32>,
+    rotation_quadrant: Arc<AtomicU32>,
+    ab_loop: AbLoopSlot,
     metrics: Mutex<ProcessMetricsSampler>,
     video_thread_handle: Option<Thread>,
     video_thread: Option<JoinHandle<()>>,
@@ -388,6 +395,10 @@ impl RustVideoEngine {
         let av_sync_bits = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
         let needs_mpv_fallback = Arc::new(AtomicBool::new(false));
         let subtitles = Arc::new(RustSubtitleManager::new(wake_tx.clone()));
+        let audio_delay_ms = Arc::new(AtomicI64::new(0));
+        let aspect_mode = Arc::new(AtomicU32::new(0));
+        let rotation_quadrant = Arc::new(AtomicU32::new(0));
+        let ab_loop = Arc::new(Mutex::new(None));
 
         // Thread 1: Unified Single-Stream D3D11 Hardware Video + Interleaved Audio Demux/Decode/Flip Presenter
         let v_hot = hot.clone();
@@ -409,6 +420,10 @@ impl RustVideoEngine {
         let v_avsync = av_sync_bits.clone();
         let v_fallback = needs_mpv_fallback.clone();
         let v_subs = subtitles.clone();
+        let v_aud_delay = audio_delay_ms.clone();
+        let v_aspect = aspect_mode.clone();
+        let v_rot = rotation_quadrant.clone();
+        let v_ab = ab_loop.clone();
         let v_wake = wake_tx.clone();
         let video_thread = thread::Builder::new()
             .name("saker-rust-vdec".into())
@@ -435,6 +450,10 @@ impl RustVideoEngine {
                     &v_avsync,
                     &v_fallback,
                     &v_subs,
+                    &v_aud_delay,
+                    &v_aspect,
+                    &v_rot,
+                    &v_ab,
                     &v_wake,
                 );
             })
@@ -490,6 +509,10 @@ impl RustVideoEngine {
             av_sync_bits,
             needs_mpv_fallback,
             subtitles,
+            audio_delay_ms,
+            aspect_mode,
+            rotation_quadrant,
+            ab_loop,
             metrics: Mutex::new(ProcessMetricsSampler::new()),
             video_thread_handle,
             video_thread,
@@ -503,6 +526,10 @@ impl RustVideoEngine {
         self.video_seek_mailbox.reset();
         self.rendered_frames.store(0, Ordering::Relaxed);
         self.dropped_frames.store(0, Ordering::Relaxed);
+        self.audio_delay_ms.store(0, Ordering::Release);
+        self.aspect_mode.store(0, Ordering::Release);
+        self.rotation_quadrant.store(0, Ordering::Release);
+        *self.ab_loop.lock() = None;
         let resume = start_secs.filter(|&p| p >= 5.0);
         self.subtitles.reset_for_video(path, resume.unwrap_or(0.0));
         self.hot.has_media.store(true, Ordering::Release);
@@ -718,6 +745,55 @@ impl RustVideoEngine {
     #[must_use]
     pub fn active_subtitle_cues(&self) -> Vec<ActiveSubtitleCue> {
         self.subtitles.snapshot_active_cues()
+    }
+
+    #[must_use]
+    pub fn adjust_audio_delay_ms(&self, delta_ms: i64) -> f64 {
+        let next = (self.audio_delay_ms.load(Ordering::Acquire) + delta_ms).clamp(-5_000, 5_000);
+        self.audio_delay_ms.store(next, Ordering::Release);
+        (next as f64) / 1000.0
+    }
+
+    pub fn reset_audio_delay(&self) {
+        self.audio_delay_ms.store(0, Ordering::Release);
+    }
+
+    /// Cycles aspect ratio mode: `0 = Auto`, `1 = 16:9`, `2 = Fill (Crop Black Bars)`, `3 = 4:3`.
+    pub fn cycle_aspect_mode(&self) -> u32 {
+        let next = (self.aspect_mode.load(Ordering::Acquire) + 1) % 4;
+        self.aspect_mode.store(next, Ordering::Release);
+        if let Some(th) = &self.video_thread_handle {
+            th.unpark();
+        }
+        next
+    }
+
+    /// Rotates video clockwise by 90 degrees (`0° -> 90° -> 180° -> 270° -> 0°`).
+    pub fn rotate_90_cw(&self) -> u32 {
+        let next = (self.rotation_quadrant.load(Ordering::Acquire) + 1) % 4;
+        self.rotation_quadrant.store(next, Ordering::Release);
+        if let Some(th) = &self.video_thread_handle {
+            th.unpark();
+        }
+        next * 90
+    }
+
+    /// Cycles A-B loop state: `None -> Some((pos, None)) -> Some((a, Some(pos))) -> None`.
+    pub fn cycle_ab_loop(&self) -> Option<(f64, Option<f64>)> {
+        let now = self.hot.position();
+        let mut g = self.ab_loop.lock();
+        *g = match *g {
+            None => Some((now, None)),
+            Some((a, None)) => {
+                if now > a + 0.25 {
+                    Some((a, Some(now)))
+                } else {
+                    Some((now, Some(a.max(now + 1.0))))
+                }
+            }
+            Some((_, Some(_))) => None,
+        };
+        *g
     }
 
     #[must_use]
@@ -947,6 +1023,8 @@ struct D3d11FlipPresenter {
     intermediate_rt: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     optical: Option<D3d11OpticalPipeline>,
     active_super_res: ActiveSuperResKind,
+    aspect_mode: u32,
+    rotation_quadrant: u32,
 }
 
 #[cfg(target_os = "windows")]
@@ -969,6 +1047,7 @@ struct ActiveHwVideoStream {
     is_p010: bool,
     source_is_hdr_pq: bool,
     source_is_bt601: bool,
+    hdr_meta: Option<crate::rust_demux::HdrStaticMetadata>,
     fps: f64,
     applied_hq: bool,
     discovered_tracks: Vec<MediaTrack>,
@@ -976,17 +1055,37 @@ struct ActiveHwVideoStream {
 }
 
 #[cfg(target_os = "windows")]
-fn probe_display_hdr(d3d_device: &ID3D11Device) -> bool {
-    // SAFETY: Queries primary output color space via `IDXGIOutput6::GetDesc1()`.
+fn apply_swapchain_hdr10_metadata(
+    swapchain: &IDXGISwapChain1,
+    meta: Option<crate::rust_demux::HdrStaticMetadata>,
+) {
+    // SAFETY: Configures `IDXGISwapChain4::SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10)` with
+    // ITU-R BT.2020 primaries + extracted `MaxCLL`/`MaxFALL` (or cinema defaults) so OLED/HDR
+    // displays receive accurate mastering luminance info.
     unsafe {
-        d3d_device
-            .cast::<IDXGIDevice>()
-            .ok()
-            .and_then(|d| d.GetAdapter().ok())
-            .and_then(|a: IDXGIAdapter| a.EnumOutputs(0).ok())
-            .and_then(|o| o.cast::<IDXGIOutput6>().ok())
-            .and_then(|o6| o6.GetDesc1().ok())
-            .is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+        if let Ok(sc4) = swapchain.cast::<IDXGISwapChain4>() {
+            let m = meta.unwrap_or(crate::rust_demux::HdrStaticMetadata {
+                max_cll: 1000,
+                max_fall: 400,
+                max_mastering_nits: 1000,
+                min_mastering_0001_nits: 50,
+            });
+            let hdr10 = DXGI_HDR_METADATA_HDR10 {
+                RedPrimary: [35400, 14600],
+                GreenPrimary: [8500, 39850],
+                BluePrimary: [6550, 2300],
+                WhitePoint: [15635, 16450],
+                MaxMasteringLuminance: m.max_mastering_nits.clamp(400, 10_000),
+                MinMasteringLuminance: m.min_mastering_0001_nits.min(50_000),
+                MaxContentLightLevel: if m.max_cll > 0 { m.max_cll } else { 1000 },
+                MaxFrameAverageLightLevel: if m.max_fall > 0 { m.max_fall } else { 400 },
+            };
+            let meta_bytes = std::slice::from_raw_parts(
+                (&raw const hdr10).cast::<u8>(),
+                std::mem::size_of::<DXGI_HDR_METADATA_HDR10>(),
+            );
+            let _ = sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(meta_bytes));
+        }
     }
 }
 
@@ -1024,7 +1123,8 @@ impl D3d11FlipPresenter {
                 .GetParent()
                 .map_err(|e| format!("GetParent IDXGIFactory2 failed: {e}"))?;
 
-            let cached_display_hdr = probe_display_hdr(&core.d3d_device);
+            let (cached_display_hdr, _) =
+                crate::display_ctrl::probe_hwnd_output_hdr(&core.d3d_device, hwnd_ptr);
             let use_hdr10 = want_hdr10_output && cached_display_hdr;
             let swap_fmt = if use_hdr10 {
                 DXGI_FORMAT_R10G10B10A2_UNORM
@@ -1093,6 +1193,8 @@ impl D3d11FlipPresenter {
                 intermediate_rt: None,
                 optical,
                 active_super_res: ActiveSuperResKind::None,
+                aspect_mode: 0,
+                rotation_quadrant: 0,
             })
         }
     }
@@ -1106,14 +1208,16 @@ impl D3d11FlipPresenter {
         &mut self,
         hwnd_ptr: *mut std::ffi::c_void,
         want_hdr: bool,
+        hdr_meta: Option<crate::rust_demux::HdrStaticMetadata>,
     ) {
         let (cw, ch) = query_hwnd_client_size(hwnd_ptr);
         let size_changed = cw != self.swap_w || ch != self.swap_h;
 
-        // Throttle `IDXGIOutput6` monitor HDR polling to once per 3 seconds (or on window resize)
-        // instead of every 16ms frame, eliminating DXGI kernel ioctl micro-stutters!
-        if size_changed || self.last_hdr_probe.elapsed() >= Duration::from_secs(3) {
-            self.cached_display_hdr = probe_display_hdr(&self.core.d3d_device);
+        // Per-monitor `IDXGIOutput6` check via `MonitorFromWindow(hwnd)` (fixes secondary HDR OLED!)
+        // throttled to once per 2 seconds (or on window resize) for zero DXGI ioctl jitter.
+        if size_changed || self.last_hdr_probe.elapsed() >= Duration::from_secs(2) {
+            self.cached_display_hdr =
+                crate::display_ctrl::probe_hwnd_output_hdr(&self.core.d3d_device, hwnd_ptr).0;
             self.last_hdr_probe = Instant::now();
         }
 
@@ -1148,6 +1252,7 @@ impl D3d11FlipPresenter {
                             .is_ok()
                     {
                         self.output_is_hdr10 = true;
+                        apply_swapchain_hdr10_metadata(&self.swapchain, hdr_meta);
                     } else {
                         let _ = sc3.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
                         self.output_is_hdr10 = false;
@@ -1371,6 +1476,11 @@ impl D3d11FlipPresenter {
             let source_is_hdr_pq =
                 matches!(color_transfer, "pq" | "hlg") || color_primaries == "bt.2020";
             let source_is_bt601 = color_primaries == "bt.601" || (src_h < 600 && !source_is_hdr_pq);
+            let hdr_meta = if source_is_hdr_pq {
+                crate::rust_demux::probe_hdr10_static_metadata(path)
+            } else {
+                None
+            };
 
             let mut stream = ActiveHwVideoStream {
                 reader,
@@ -1391,6 +1501,7 @@ impl D3d11FlipPresenter {
                 is_p010: negotiated_p010,
                 source_is_hdr_pq,
                 source_is_bt601,
+                hdr_meta,
                 fps,
                 applied_hq: !hq_mode,
                 discovered_tracks,
@@ -1484,7 +1595,7 @@ impl D3d11FlipPresenter {
         hq_mode: bool,
         sync_interval: u32,
     ) -> bool {
-        self.ensure_swapchain_size_and_format(hwnd_ptr, stream.source_is_hdr_pq);
+        self.ensure_swapchain_size_and_format(hwnd_ptr, stream.source_is_hdr_pq, stream.hdr_meta);
         self.apply_vp_quality(stream, hq_mode);
 
         // SAFETY: Reuses cached `ID3D11VideoProcessorInputView` for each hardware decoder array slice,
@@ -1510,15 +1621,22 @@ impl D3d11FlipPresenter {
             let Ok(backbuffer) = self.swapchain.GetBuffer::<ID3D11Texture2D>(0) else {
                 return false;
             };
-            let dst_rect =
-                compute_letterbox_rect(stream.src_w, stream.src_h, self.swap_w, self.swap_h);
+            let dst_rect = compute_video_dest_rect(
+                stream.src_w,
+                stream.src_h,
+                self.swap_w,
+                self.swap_h,
+                self.aspect_mode,
+                self.rotation_quadrant,
+            );
 
             // Stage 2 Hybrid Optical Path (Aleksoid1978 `MPC Video Renderer 0.11.1` architecture):
             // 1. HDR10/HLG -> SDR display: ALWAYS runs our GPU Compute dynamic peak-nits measurement
             //    (`cs_hdr_hist` + `cs_hdr_resolve`) + `ITU-R BT.2390` Hermite Spline + Ordered Dithering!
-            // 2. HQ Mode without active hardware VSR: runs 5-tap Catmull-Rom Cubic + Ordered Dithering!
+            // 2. Rotated video (`90°/180°/270°`) or HQ Mode without active hardware VSR: runs optical shader!
             // 3. Hardware RTX VSR / Intel VPE / Fast Zero-Copy SDR: runs native `D3D11VP` directly!
             let use_optical_shader = (stream.source_is_hdr_pq && !self.output_is_hdr10)
+                || self.rotation_quadrant != 0
                 || (hq_mode && self.active_super_res == ActiveSuperResKind::None);
             if use_optical_shader && let Some(ref mut opt) = self.optical {
                 let color_matrix = if stream.color_primaries == "bt.2020" {
@@ -1547,6 +1665,7 @@ impl D3d11FlipPresenter {
                     transfer_mode,
                     hq_scaling: hq_mode,
                     dither: true,
+                    rotation_quadrant: self.rotation_quadrant,
                     letterbox_rect: dst_rect,
                 };
                 if opt.render_to_backbuffer(
@@ -2020,15 +2139,47 @@ fn query_hwnd_client_size(hwnd_ptr: *mut std::ffi::c_void) -> (u32, u32) {
     (w, h)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", test))]
 fn compute_letterbox_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> RECT {
-    let sw = f64::from(src_w.max(1));
-    let sh = f64::from(src_h.max(1));
+    compute_video_dest_rect(src_w, src_h, dst_w, dst_h, 0, 0)
+}
+
+/// Computes the presentation rectangle respecting aspect ratio override (`0 = Auto`, `1 = 16:9`,
+/// `2 = Fill / Crop black bars`, `3 = 4:3`) and 90° rotation (`quadrant % 2 == 1` swaps W/H!).
+#[cfg(target_os = "windows")]
+fn compute_video_dest_rect(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    aspect_mode: u32,
+    rotation_quadrant: u32,
+) -> RECT {
+    let (eff_w, eff_h) = if (rotation_quadrant & 1) == 1 {
+        (src_h.max(1), src_w.max(1))
+    } else {
+        (src_w.max(1), src_h.max(1))
+    };
     let dw = f64::from(dst_w.max(1));
     let dh = f64::from(dst_h.max(1));
-    let scale = (dw / sw).min(dh / sh);
-    let fit_w = (sw * scale).round() as i32;
-    let fit_h = (sh * scale).round() as i32;
+    let target_ar = match aspect_mode {
+        1 => 16.0 / 9.0,
+        3 => 4.0 / 3.0,
+        _ => f64::from(eff_w) / f64::from(eff_h),
+    };
+    let win_ar = dw / dh;
+    let (fit_w, fit_h) = if aspect_mode == 2 {
+        // Fill / Cinema Crop (removes 2.35:1 black bars cleanly without stretching!)
+        if win_ar > target_ar {
+            (dw.round() as i32, (dw / target_ar).round() as i32)
+        } else {
+            ((dh * target_ar).round() as i32, dh.round() as i32)
+        }
+    } else if win_ar > target_ar {
+        ((dh * target_ar).round() as i32, dh.round() as i32)
+    } else {
+        (dw.round() as i32, (dw / target_ar).round() as i32)
+    };
     let left = ((dst_w as i32) - fit_w) / 2;
     let top = ((dst_h as i32) - fit_h) / 2;
     RECT {
@@ -2036,6 +2187,59 @@ fn compute_letterbox_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> REC
         top,
         right: left + fit_w,
         bottom: top + fit_h,
+    }
+}
+
+/// Smooth soft-knee audio peak limiter above `0.90` preventing harsh digital clipping on high-dynamic
+/// 5.1/7.1 cinema downmixes while preserving full normal dialogue loudness!
+#[inline]
+fn soft_limit_sample(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.90 {
+        x
+    } else {
+        x.signum() * (0.90 + 0.10 * ((ax - 0.90) / 0.10).tanh())
+    }
+}
+
+/// ITU-R BS.775 normalized multi-channel (`1.0 / 2.0 / 3.0 / 5.1 / 7.1`) -> stereo downmix
+/// preserving full `7.1` rear surround (`BL/BR`) energy with zero digital clipping!
+#[inline]
+pub(crate) fn downmix_multichannel_to_stereo(frame: &[f32]) -> (f32, f32) {
+    const INV_SQRT2: f32 = 0.707_106_77;
+    match frame.len() {
+        0 => (0.0, 0.0),
+        1 => (frame[0], frame[0]),
+        2 => (frame[0], frame[1]),
+        3..=5 => {
+            let c = frame[2] * INV_SQRT2;
+            (
+                soft_limit_sample((frame[0] + c) * 0.72),
+                soft_limit_sample((frame[1] + c) * 0.72),
+            )
+        }
+        6 | 7 => {
+            // 5.1: FL(0), FR(1), FC(2), LFE(3), SL/BL(4), SR/BR(5)
+            let c = frame[2] * INV_SQRT2;
+            let ls = frame[4] * INV_SQRT2;
+            let rs = frame[5] * INV_SQRT2;
+            (
+                soft_limit_sample((frame[0] + c + ls) * 0.62),
+                soft_limit_sample((frame[1] + c + rs) * 0.62),
+            )
+        }
+        _ => {
+            // 7.1: FL(0), FR(1), FC(2), LFE(3), BL(4), BR(5), SL(6), SR(7)
+            let c = frame[2] * INV_SQRT2;
+            let bl = frame[4] * INV_SQRT2;
+            let br = frame[5] * INV_SQRT2;
+            let sl = frame[6] * INV_SQRT2;
+            let sr = frame[7] * INV_SQRT2;
+            (
+                soft_limit_sample((frame[0] + c + bl + sl) * 0.54),
+                soft_limit_sample((frame[1] + c + br + sr) * 0.54),
+            )
+        }
     }
 }
 
@@ -2208,19 +2412,7 @@ fn decode_mf_audio_sample_into_ring(
             for (i, slot) in stack_batch.iter_mut().enumerate().take(chunk_len) {
                 let frame_idx = offset + i;
                 let base = frame_idx * ch_usize;
-                let (l, r) = if ch_usize == 1 {
-                    (floats[base], floats[base])
-                } else if ch_usize >= 6 {
-                    let c = floats[base + 2] * 0.707_106_77;
-                    let ls = floats[base + 4] * 0.707_106_77;
-                    let rs = floats[base + 5] * 0.707_106_77;
-                    (
-                        (floats[base] + c + ls).clamp(-1.0, 1.0),
-                        (floats[base + 1] + c + rs).clamp(-1.0, 1.0),
-                    )
-                } else {
-                    (floats[base], floats[base + 1])
-                };
+                let (l, r) = downmix_multichannel_to_stereo(&floats[base..base + ch_usize]);
                 let sample_pts = if base_pts >= 0.0 {
                     base_pts + (frame_idx as f64) / sr_f64
                 } else {
@@ -2457,6 +2649,10 @@ fn video_decode_present_loop(
     av_sync_bits: &Arc<AtomicU64>,
     needs_mpv_fallback: &Arc<AtomicBool>,
     subtitles: &Arc<RustSubtitleManager>,
+    audio_delay_ms: &Arc<AtomicI64>,
+    aspect_mode: &Arc<AtomicU32>,
+    rotation_quadrant: &Arc<AtomicU32>,
+    ab_loop: &AbLoopSlot,
     wake_tx: &Sender<WakeSignal>,
 ) {
     #[cfg(not(target_os = "windows"))]
@@ -2482,6 +2678,10 @@ fn video_decode_present_loop(
             av_sync_bits,
             needs_mpv_fallback,
             subtitles,
+            audio_delay_ms,
+            aspect_mode,
+            rotation_quadrant,
+            ab_loop,
             wake_tx,
         );
     }
@@ -2936,13 +3136,19 @@ fn video_decode_present_loop(
                     continue;
                 }
 
-                // 3. Paused idle state: 0% CPU park, with instant live repaint on window resize or HQ toggle!
+                // 3. Paused idle state: 0% CPU park, with instant live repaint on resize, HQ, aspect, or rotation!
                 let paused = hot.is_paused.load(Ordering::Acquire);
                 let hq = hot.hq_mode.load(Ordering::Relaxed);
+                let cur_aspect = aspect_mode.load(Ordering::Relaxed);
+                let cur_rot = rotation_quadrant.load(Ordering::Relaxed);
+                let geom_changed =
+                    cur_aspect != pres.aspect_mode || cur_rot != pres.rotation_quadrant;
+                pres.aspect_mode = cur_aspect;
+                pres.rotation_quadrant = cur_rot;
                 if paused {
                     prev_paused = true;
                     let (cw, ch) = query_hwnd_client_size(hwnd_ptr);
-                    if (cw != pres.swap_w || ch != pres.swap_h || hq != last_hq)
+                    if (cw != pres.swap_w || ch != pres.swap_h || hq != last_hq || geom_changed)
                         && let Some(ref s) = last_sample
                     {
                         if hq != last_hq {
@@ -3040,7 +3246,8 @@ fn video_decode_present_loop(
                         silent_base_pts + silent_wall_origin.elapsed().as_secs_f64() * speed
                     };
 
-                    let diff = frame_pts - ref_clock;
+                    let audio_delay_s = (audio_delay_ms.load(Ordering::Relaxed) as f64) / 1000.0;
+                    let diff = frame_pts - (ref_clock + audio_delay_s);
 
                     // Guard against broken container >15s PTS discontinuities on silent streams
                     if diff > 15.0 {
@@ -3103,6 +3310,13 @@ fn video_decode_present_loop(
                     .store(frame_pts.to_bits(), Ordering::Relaxed);
                 let _ = subtitles.sync_for_time(frame_pts);
                 last_sample = Some(sample);
+                // Seamless pure-Rust A-B loop jump when playhead crosses Point B
+                if let Some((a_pts, Some(b_pts))) = *ab_loop.lock()
+                    && b_pts > a_pts + 0.2
+                    && frame_pts >= b_pts
+                {
+                    video_seek_mailbox.post(a_pts, true);
+                }
             }
         }
     }
@@ -3131,6 +3345,16 @@ mod tests {
             let rc = compute_letterbox_rect(3840, 1600, 1920, 1080);
             if rc.left != 0 || rc.right != 1920 || rc.top != 140 || rc.bottom != 940 {
                 return Err("2.40:1 cinema letterbox rectangle mismatch");
+            }
+            // Verify 7.1 full-scale explosion downmix stays strictly within (-1.0, 1.0) with BL/BR energy!
+            let (l, r) = downmix_multichannel_to_stereo(&[1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+            if l.abs() >= 1.0 || r.abs() >= 1.0 || l < 0.85 {
+                return Err("7.1 soft-limited downmix clipped or collapsed");
+            }
+            let (rear_only_l, rear_only_r) =
+                downmix_multichannel_to_stereo(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.8]);
+            if rear_only_l <= 0.1 || rear_only_r <= 0.1 {
+                return Err("7.1 rear surround channels (BL/BR) were dropped in downmix");
             }
         }
         Ok(())

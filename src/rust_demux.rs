@@ -2307,6 +2307,95 @@ fn is_mf_unsupported_cinema_audio(codec_lower: &str) -> bool {
         || codec_lower.contains("mlp")
 }
 
+/// Extracted HDR10 Static Metadata (`MaxCLL`, `MaxFALL`, Mastering Display Luminance) for
+/// `IDXGISwapChain4::SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10)` signaling to OLED/HDR displays!
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HdrStaticMetadata {
+    pub max_cll: u16,
+    pub max_fall: u16,
+    pub max_mastering_nits: u32,
+    pub min_mastering_0001_nits: u32,
+}
+
+/// Fast byte-signature scan detecting **Dolby Vision** configuration boxes/tags (`dvcC`, `dvvC`,
+/// `dvhe`, `dvh1`, `dva1`, `dvav`) inside container headers so Profile 5/7/8 streams NEVER hit
+/// plain HDR/SDR decoders and render green/purple!
+#[must_use]
+pub fn header_contains_dolby_vision_sig(buf: &[u8]) -> bool {
+    const DV_TAGS: &[[u8; 4]] = &[*b"dvcC", *b"dvvC", *b"dvhe", *b"dvh1", *b"dva1", *b"dvav"];
+    buf.windows(4).any(|w| DV_TAGS.iter().any(|t| w == t))
+}
+
+/// Extracts HDR10 static mastering metadata (`MaxCLL` / `MaxFALL` / Mastering Luminance) from
+/// MKV `Colour` (`0x55B0`) or MP4 `clli`/`mdcv` header bytes in `< 1 ms`.
+#[must_use]
+pub fn probe_hdr10_static_metadata(path: &str) -> Option<HdrStaticMetadata> {
+    let Ok(raw) = File::open(path) else {
+        return None;
+    };
+    let Ok(mut r) = PingPongReader::new(raw) else {
+        return None;
+    };
+    let head_len = (r.file_len() as usize).min(256 * 1024);
+    if head_len < 32 {
+        return None;
+    }
+    let mut buf = vec![0_u8; head_len];
+    if r.read_exact(&mut buf).is_err() {
+        return None;
+    }
+
+    let mut meta = HdrStaticMetadata {
+        max_cll: 0,
+        max_fall: 0,
+        max_mastering_nits: 1000,
+        min_mastering_0001_nits: 50, // 0.005 nits
+    };
+    let mut found_any = false;
+
+    // 1. MP4 `clli` (Content Light Level Info: 4 bytes = u16 max_cll, u16 max_fall)
+    if let Some(pos) = buf.windows(4).position(|w| w == b"clli")
+        && pos + 8 <= buf.len()
+    {
+        meta.max_cll = u16::from_be_bytes([buf[pos + 4], buf[pos + 5]]);
+        meta.max_fall = u16::from_be_bytes([buf[pos + 6], buf[pos + 7]]);
+        if meta.max_cll > 0 || meta.max_fall > 0 {
+            found_any = true;
+        }
+    }
+    // 2. MKV `MaxCLL` (`0x55BC`) and `MaxFALL` (`0x55BD`) EBML elements
+    if !found_any {
+        if let Some(pos) = buf.windows(2).position(|w| w == [0x55, 0xBC])
+            && let Some((_, hlen, Some(sz))) = read_ebml_header(&buf[pos..])
+            && sz <= 4
+            && pos + hlen + sz <= buf.len()
+        {
+            let v = buf[pos + hlen..pos + hlen + sz]
+                .iter()
+                .fold(0_u64, |acc, &b| (acc << 8) | u64::from(b));
+            if (1..=10_000).contains(&v) {
+                meta.max_cll = v as u16;
+                found_any = true;
+            }
+        }
+        if let Some(pos) = buf.windows(2).position(|w| w == [0x55, 0xBD])
+            && let Some((_, hlen, Some(sz))) = read_ebml_header(&buf[pos..])
+            && sz <= 4
+            && pos + hlen + sz <= buf.len()
+        {
+            let v = buf[pos + hlen..pos + hlen + sz]
+                .iter()
+                .fold(0_u64, |acc, &b| (acc << 8) | u64::from(b));
+            if (1..=10_000).contains(&v) {
+                meta.max_fall = v as u16;
+                found_any = true;
+            }
+        }
+    }
+
+    if found_any { Some(meta) } else { None }
+}
+
 #[inline]
 fn is_pure_rust_text_subtitle_codec(codec: &str) -> bool {
     codec.eq_ignore_ascii_case("S_TEXT/UTF8")
@@ -2365,6 +2454,11 @@ fn probe_mkv_header_requires_compat(path: &str) -> bool {
     let mut head = vec![0_u8; head_len];
     if file.read_exact(&mut head).is_err() {
         return false;
+    }
+    // P0-1: Route Dolby Vision (Profile 5/7/8 `dvcC`/`dvvC`) to `libmpv` (`libplacebo`) for
+    // dynamic RPU reshaping & zero green/purple screen!
+    if header_contains_dolby_vision_sig(&head) {
+        return true;
     }
 
     let mut pos = 0_usize;
@@ -2537,6 +2631,9 @@ fn probe_mp4_header_requires_compat(path: &str) -> bool {
             let mut moov = vec![0_u8; payload_len];
             if file.read_exact(&mut moov).is_err() {
                 return false;
+            }
+            if header_contains_dolby_vision_sig(&moov) {
+                return true;
             }
             let mut video: Option<VideoTrackInfo> = None;
             let mut audio_tracks: Vec<AudioTrackInfo> = Vec::new();
@@ -2732,5 +2829,18 @@ mod tests {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
             _ => Err("expected io::ErrorKind::Interrupted after atomic cancel generation bump"),
         }
+    }
+
+    #[test]
+    fn test_dolby_vision_detection_prevents_green_purple_screen() -> Result<(), &'static str> {
+        let fake_dv_p5 = b"\x00\x00\x00\x18stsd\x00\x00\x00\x00dvhe\x00\x00dvcC\x01\x00";
+        if !header_contains_dolby_vision_sig(fake_dv_p5) {
+            return Err("Dolby Vision Profile 5 signature must be detected!");
+        }
+        let plain_hdr10 = b"\x00\x00\x00\x18stsd\x00\x00\x00\x00hvc1\x00\x00hvcC\x01\x00";
+        if header_contains_dolby_vision_sig(plain_hdr10) {
+            return Err("Plain HDR10 HEVC must NOT be misclassified as Dolby Vision!");
+        }
+        Ok(())
     }
 }

@@ -78,8 +78,12 @@ pub struct HotPlaybackState {
     pub audio_samplerate: AtomicU32,
     pub current_chapter: AtomicI64,
     pub sub_delay_ms: AtomicI64,
+    pub audio_delay_ms: AtomicI64,
+    pub aspect_mode: AtomicU32,
+    pub rotation_quadrant: AtomicU32,
     pub hq_mode: AtomicBool,
     pub audio_exclusive: AtomicBool,
+    pub hdmi_passthrough: AtomicBool,
     pub display_resample: AtomicBool,
     pub current_ao_is_null: AtomicBool,
     pub audio_hotplug_gen: AtomicU64,
@@ -109,8 +113,12 @@ impl HotPlaybackState {
             audio_samplerate: AtomicU32::new(0),
             current_chapter: AtomicI64::new(-1),
             sub_delay_ms: AtomicI64::new(0),
+            audio_delay_ms: AtomicI64::new(0),
+            aspect_mode: AtomicU32::new(0),
+            rotation_quadrant: AtomicU32::new(0),
             hq_mode: AtomicBool::new(cfg.hq_mode),
             audio_exclusive: AtomicBool::new(cfg.audio_exclusive),
+            hdmi_passthrough: AtomicBool::new(cfg.hdmi_passthrough),
             display_resample: AtomicBool::new(cfg.display_resample),
             current_ao_is_null: AtomicBool::new(false),
             audio_hotplug_gen: AtomicU64::new(0),
@@ -563,8 +571,11 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"interpolation", c"no");
             // Prefer native WASAPI, with graceful `null` fallback if no audio device is plugged in!
             lib.set_option_cstr(handle, c"ao", c"wasapi,null");
-            if cfg.audio_exclusive {
+            if cfg.audio_exclusive || cfg.hdmi_passthrough {
                 lib.set_option_cstr(handle, c"audio-exclusive", c"yes");
+            }
+            if cfg.hdmi_passthrough {
+                lib.set_option_cstr(handle, c"audio-spdif", c"ac3,eac3,dts,dts-hd,truehd");
             }
 
             // Strip built-in Lua/OSC/stats/ytdl overhead for <50ms startup
@@ -596,6 +607,8 @@ impl MpvEngine {
             );
             lib.set_option_cstr(handle, c"sub-font", c"Noto Sans SC");
             lib.set_option_cstr(handle, c"sub-font-size", c"46");
+            let sub_scale_s = format!("{:.2}", cfg.sub_scale.clamp(0.5, 2.0));
+            lib.set_option(handle, "sub-scale", &sub_scale_s);
             lib.set_option_cstr(handle, c"sub-border-size", c"2.2");
             lib.set_option_cstr(handle, c"sub-shadow-offset", c"1.5");
             lib.set_option_cstr(handle, c"sub-shadow-color", c"#C0000000");
@@ -1416,6 +1429,18 @@ impl MpvEngine {
                 .command(self.handle.0, &["loadfile", path, "replace"]);
             self.lib
                 .set_prop_double_async(self.handle.0, c"sub-delay", 0.0);
+            self.lib
+                .set_prop_double_async(self.handle.0, c"audio-delay", 0.0);
+            self.hot.audio_delay_ms.store(0, Ordering::Relaxed);
+            self.hot.aspect_mode.store(0, Ordering::Relaxed);
+            self.hot.rotation_quadrant.store(0, Ordering::Relaxed);
+            self.lib
+                .set_prop_cstr(self.handle.0, c"video-aspect-override", c"-1");
+            self.lib
+                .set_prop_double_async(self.handle.0, c"panscan", 0.0);
+            self.lib.set_prop_cstr(self.handle.0, c"video-rotate", c"0");
+            self.lib.set_prop_cstr(self.handle.0, c"ab-loop-a", c"no");
+            self.lib.set_prop_cstr(self.handle.0, c"ab-loop-b", c"no");
             self.lib.set_prop_flag_async(self.handle.0, c"pause", false);
         }
         set_display_keep_awake(!audio_only);
@@ -1523,6 +1548,123 @@ impl MpvEngine {
                 .set_prop_double_async(self.handle.0, c"sub-delay", secs);
         }
         secs
+    }
+
+    pub fn set_hdmi_passthrough(&self, enabled: bool) {
+        self.hot.hdmi_passthrough.store(enabled, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`; enables/disables IEC-61937 bitstream passthrough for
+        // Dolby Atmos (TrueHD/EAC3) & DTS:X (DTS-HD MA) and reloads WASAPI output!
+        unsafe {
+            self.lib.set_prop_cstr(
+                self.handle.0,
+                c"audio-spdif",
+                if enabled {
+                    c"ac3,eac3,dts,dts-hd,truehd"
+                } else {
+                    c""
+                },
+            );
+            let want_excl = enabled || self.hot.audio_exclusive.load(Ordering::Relaxed);
+            self.lib.set_prop_cstr(
+                self.handle.0,
+                c"audio-exclusive",
+                if want_excl { c"yes" } else { c"no" },
+            );
+            self.lib.command_cstr(self.handle.0, &[c"ao-reload"]);
+        }
+    }
+
+    pub fn set_sub_scale(&self, scale: f32) {
+        let clamped = f64::from(scale.clamp(0.5, 2.0));
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"sub-scale", clamped);
+        }
+    }
+
+    pub fn adjust_audio_delay_ms(&self, delta_ms: i64) -> f64 {
+        let next_ms =
+            (self.hot.audio_delay_ms.load(Ordering::Relaxed) + delta_ms).clamp(-5_000, 5_000);
+        self.hot.audio_delay_ms.store(next_ms, Ordering::Relaxed);
+        let secs = (next_ms as f64) / 1000.0;
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"audio-delay", secs);
+        }
+        secs
+    }
+
+    pub fn reset_audio_delay(&self) {
+        self.hot.audio_delay_ms.store(0, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"audio-delay", 0.0);
+        }
+    }
+
+    pub fn cycle_aspect_mode(&self) -> u32 {
+        let next = (self.hot.aspect_mode.load(Ordering::Relaxed) + 1) % 4;
+        self.hot.aspect_mode.store(next, Ordering::Relaxed);
+        // SAFETY: Valid `mpv_handle`; toggles Auto / 16:9 / Fill-Crop (`panscan=1.0`) / 4:3.
+        unsafe {
+            match next {
+                1 => {
+                    self.lib
+                        .set_prop_double_async(self.handle.0, c"panscan", 0.0);
+                    self.lib
+                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"16:9");
+                }
+                2 => {
+                    self.lib
+                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"-1");
+                    self.lib
+                        .set_prop_double_async(self.handle.0, c"panscan", 1.0);
+                }
+                3 => {
+                    self.lib
+                        .set_prop_double_async(self.handle.0, c"panscan", 0.0);
+                    self.lib
+                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"4:3");
+                }
+                _ => {
+                    self.lib
+                        .set_prop_double_async(self.handle.0, c"panscan", 0.0);
+                    self.lib
+                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"-1");
+                }
+            }
+        }
+        next
+    }
+
+    pub fn rotate_90_cw(&self) -> u32 {
+        let next = (self.hot.rotation_quadrant.load(Ordering::Relaxed) + 1) % 4;
+        self.hot.rotation_quadrant.store(next, Ordering::Relaxed);
+        let deg_cstr = match next {
+            1 => c"90",
+            2 => c"180",
+            3 => c"270",
+            _ => c"0",
+        };
+        // SAFETY: Valid `mpv_handle`.
+        unsafe {
+            self.lib
+                .set_prop_cstr(self.handle.0, c"video-rotate", deg_cstr);
+        }
+        next * 90
+    }
+
+    pub fn cycle_ab_loop(&self) -> Option<(f64, Option<f64>)> {
+        // SAFETY: Valid `mpv_handle`; `ab-loop` cycles Set A -> Set B -> Clear natively in mpv.
+        unsafe {
+            self.lib.command_cstr(self.handle.0, &[c"ab-loop"]);
+            let a = self.lib.get_prop_double_cstr(self.handle.0, c"ab-loop-a");
+            let b = self.lib.get_prop_double_cstr(self.handle.0, c"ab-loop-b");
+            a.map(|av| (av, b))
+        }
     }
 
     pub fn reset_sub_delay(&self) {
@@ -2055,6 +2197,67 @@ impl MediaBackend {
         match self {
             Self::RustVideo(e) => e.active_subtitle_cues(),
             Self::Mpv(_) | Self::RustAudio(_) => Vec::new(),
+        }
+    }
+
+    pub fn set_hdmi_passthrough(&self, enabled: bool) {
+        if let Self::Mpv(e) = self {
+            e.set_hdmi_passthrough(enabled);
+        }
+    }
+
+    pub fn set_sub_scale(&self, scale: f32) {
+        if let Self::Mpv(e) = self {
+            e.set_sub_scale(scale);
+        }
+    }
+
+    #[must_use]
+    pub fn adjust_audio_delay_ms(&self, delta_ms: i64) -> Option<f64> {
+        match self {
+            Self::Mpv(e) => Some(e.adjust_audio_delay_ms(delta_ms)),
+            Self::RustVideo(e) => Some(e.adjust_audio_delay_ms(delta_ms)),
+            Self::RustAudio(_) => None,
+        }
+    }
+
+    pub fn reset_audio_delay(&self) -> bool {
+        match self {
+            Self::Mpv(e) => {
+                e.reset_audio_delay();
+                true
+            }
+            Self::RustVideo(e) => {
+                e.reset_audio_delay();
+                true
+            }
+            Self::RustAudio(_) => false,
+        }
+    }
+
+    #[must_use]
+    pub fn cycle_aspect_mode(&self) -> Option<u32> {
+        match self {
+            Self::Mpv(e) => Some(e.cycle_aspect_mode()),
+            Self::RustVideo(e) => Some(e.cycle_aspect_mode()),
+            Self::RustAudio(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn rotate_90_cw(&self) -> Option<u32> {
+        match self {
+            Self::Mpv(e) => Some(e.rotate_90_cw()),
+            Self::RustVideo(e) => Some(e.rotate_90_cw()),
+            Self::RustAudio(_) => None,
+        }
+    }
+
+    pub fn cycle_ab_loop(&self) -> Option<(f64, Option<f64>)> {
+        match self {
+            Self::Mpv(e) => e.cycle_ab_loop(),
+            Self::RustVideo(e) => e.cycle_ab_loop(),
+            Self::RustAudio(_) => None,
         }
     }
 

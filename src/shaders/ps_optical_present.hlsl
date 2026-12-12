@@ -150,7 +150,16 @@ float ign_tpdf_dither(float2 pixel_pos) {
 }
 
 float4 main(PSIn inp) : SV_TARGET {
-    float2 uv = min(inp.uv * uv_scale, uv_max);
+    uint rot = (quality_flags >> 3u) & 3u;
+    float2 ruv = inp.uv;
+    if (rot == 1u) {
+        ruv = float2(inp.uv.y, 1.0 - inp.uv.x);
+    } else if (rot == 2u) {
+        ruv = float2(1.0 - inp.uv.x, 1.0 - inp.uv.y);
+    } else if (rot == 3u) {
+        ruv = float2(1.0 - inp.uv.y, inp.uv.x);
+    }
+    float2 uv = min(ruv * uv_scale, uv_max);
     float y_raw = ((quality_flags & 1u) != 0u)
         ? sample_y_catmull_rom(uv)
         : tex_y.SampleLevel(samp_linear, uv, 0.0);

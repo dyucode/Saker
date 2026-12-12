@@ -3,6 +3,7 @@
 mod artwork;
 #[cfg(target_os = "windows")]
 mod d3d11_optical;
+mod display_ctrl;
 mod hw_thumbnailer;
 mod icons;
 mod keyframe_index;

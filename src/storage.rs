@@ -185,6 +185,18 @@ pub struct SakerConfig {
     pub display_resample: bool,
     pub auto_resume: bool,
     pub auto_folder_playlist: bool,
+    /// Automatically enables Windows HDR on HDR-capable monitors when playing HDR10/HLG fullscreen
+    /// and restores SDR cleanly on stop/exit (never disables user-enabled HDR!).
+    pub auto_hdr_switch: bool,
+    /// Enables HDMI IEC-61937 audio bitstream passthrough (`ac3,eac3,dts,dts-hd,truehd`) over
+    /// WASAPI Exclusive to light up AVR / Soundbar Dolby Atmos & DTS:X indicators!
+    pub hdmi_passthrough: bool,
+    /// Automatically switches monitor refresh rate in fullscreen to an exact integer multiple of
+    /// video FPS (`23.976 / 24 / 25 / 50 / 59.94 Hz`) to eliminate 3:2 pulldown judder!
+    pub auto_refresh_rate: bool,
+    /// Subtitle font scale multiplier (`0.50 .. 2.00`, default `1.00`), synced across both
+    /// pure-Rust DirectWrite subtitles and `libmpv`.
+    pub sub_scale: f32,
 }
 
 impl SakerConfig {
@@ -205,6 +217,10 @@ impl Default for SakerConfig {
             display_resample: true,
             auto_resume: true,
             auto_folder_playlist: true,
+            auto_hdr_switch: true,
+            hdmi_passthrough: false,
+            auto_refresh_rate: false,
+            sub_scale: 1.0,
         }
     }
 }

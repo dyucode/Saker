@@ -321,6 +321,11 @@ pub struct PlayerView {
     last_sub_cue_gen: u64,
     last_sub_tracks_gen: u64,
 
+    // Audiophile Display Controller (Auto Windows HDR + Fullscreen Auto Refresh Rate) & A-B Loop UI
+    display_ctrl: crate::display_ctrl::DisplayController,
+    last_display_sync_key: (bool, bool, bool, u32, bool, bool),
+    ab_loop_ui: Option<(f64, Option<f64>)>,
+
     // Draggable Stats for Nerds state + lock-free cache-padded telemetry rings + right-click anchor
     stats_pos: (f32, f32),
     is_dragging_stats: bool,
@@ -472,6 +477,9 @@ impl PlayerView {
             active_sub_cues: Vec::new(),
             last_sub_cue_gen: 0,
             last_sub_tracks_gen: 0,
+            display_ctrl: crate::display_ctrl::DisplayController::new(),
+            last_display_sync_key: (false, false, false, 0, false, false),
+            ab_loop_ui: None,
             stats_pos: (14.0, 44.0),
             is_dragging_stats: false,
             stats_drag_anchor: (0.0, 0.0),
@@ -804,8 +812,12 @@ impl PlayerView {
         force_mpv: bool,
     ) -> Option<MediaBackend> {
         let want_rust_audio = !force_mpv && RustAudioEngine::supports_path(path);
-        let want_rust_video =
-            !force_mpv && !want_rust_audio && RustVideoEngine::can_play_pure_rust_now(path);
+        // When HDMI Bitstream Passthrough (Dolby Atmos / DTS:X) is enabled, route videos cleanly
+        // through `MpvEngine`'s WASAPI Exclusive IEC-61937 bitstream muxer to light up the AVR!
+        let want_rust_video = !force_mpv
+            && !self.config.hdmi_passthrough
+            && !want_rust_audio
+            && RustVideoEngine::can_play_pure_rust_now(path);
 
         if let Some(existing) = self.engine() {
             let matches = match &existing {
@@ -1009,8 +1021,50 @@ impl PlayerView {
         }
     }
 
+    fn sync_display_hardware_for_window(&mut self, is_fullscreen: bool) {
+        let playing_video = self.snapshot.has_media && !self.snapshot.is_audio_only;
+        let is_hdr = playing_video
+            && (matches!(self.snapshot.color_gamma.as_ref(), "pq" | "hlg")
+                || self.snapshot.color_primaries.as_ref() == "bt.2020");
+        let fps_key = if playing_video && self.snapshot.fps.is_finite() {
+            (self.snapshot.fps * 100.0).round() as u32
+        } else {
+            0
+        };
+        let key = (
+            playing_video,
+            is_fullscreen,
+            is_hdr,
+            fps_key,
+            self.config.auto_hdr_switch,
+            self.config.auto_refresh_rate,
+        );
+        if key == self.last_display_sync_key {
+            return;
+        }
+        self.last_display_sync_key = key;
+        let hwnd = self.gpui_hwnd.unwrap_or(0);
+
+        let want_hdr = playing_video && is_fullscreen && self.config.auto_hdr_switch && is_hdr;
+        let _ = self.display_ctrl.sync_hdr_state(hwnd, want_hdr);
+
+        let want_fps = if playing_video
+            && is_fullscreen
+            && self.config.auto_refresh_rate
+            && self.snapshot.fps >= 15.0
+        {
+            Some(self.snapshot.fps)
+        } else {
+            None
+        };
+        let _ = self.display_ctrl.sync_refresh_rate(hwnd, want_fps);
+    }
+
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.save_current_progress();
+        self.display_ctrl.restore_all();
+        self.last_display_sync_key = (false, false, false, 0, false, false);
+        self.ab_loop_ui = None;
         if let Some(eng) = self.engine() {
             eng.stop_playback();
         }
@@ -1249,6 +1303,7 @@ impl PlayerView {
         self.active_sub_cues.clear();
         self.last_sub_cue_gen = 0;
         self.last_sub_tracks_gen = 0;
+        self.ab_loop_ui = None;
         self.active_popover = ActivePopover::None;
         self.drawer_open = false;
         let _ = eng.sync_snapshot(&mut self.snapshot);
@@ -2733,6 +2788,61 @@ impl PlayerView {
                     }
                 }
             }
+            "up" if alt => {
+                if self.snapshot.has_media && !self.snapshot.is_audio_only {
+                    let next = (self.config.sub_scale + 0.10).clamp(0.50, 2.00);
+                    self.config.sub_scale = (next * 100.0).round() / 100.0;
+                    save_config(&self.config);
+                    if let Some(eng) = self.engine() {
+                        eng.set_sub_scale(self.config.sub_scale);
+                    }
+                    self.show_osd(
+                        icons::SUBTITLES,
+                        format!(
+                            "{}: {:.0}%",
+                            lang.tr("字幕字号", "Subtitle Size"),
+                            self.config.sub_scale * 100.0
+                        ),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+            "down" if alt => {
+                if self.snapshot.has_media && !self.snapshot.is_audio_only {
+                    let next = (self.config.sub_scale - 0.10).clamp(0.50, 2.00);
+                    self.config.sub_scale = (next * 100.0).round() / 100.0;
+                    save_config(&self.config);
+                    if let Some(eng) = self.engine() {
+                        eng.set_sub_scale(self.config.sub_scale);
+                    }
+                    self.show_osd(
+                        icons::SUBTITLES,
+                        format!(
+                            "{}: {:.0}%",
+                            lang.tr("字幕字号", "Subtitle Size"),
+                            self.config.sub_scale * 100.0
+                        ),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+            "0" if alt => {
+                if self.snapshot.has_media && !self.snapshot.is_audio_only {
+                    self.config.sub_scale = 1.0;
+                    save_config(&self.config);
+                    if let Some(eng) = self.engine() {
+                        eng.set_sub_scale(1.0);
+                    }
+                    self.show_osd(
+                        icons::SUBTITLES,
+                        lang.tr("字幕字号已重置 (100%)", "Subtitle Size Reset (100%)"),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
             "up" => {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
@@ -2828,6 +2938,53 @@ impl PlayerView {
                     if let Some(host) = self.video_host() {
                         host.sync_now();
                     }
+                }
+            }
+            "[" if ctrl => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && let Some(secs) = eng.adjust_audio_delay_ms(-50)
+                {
+                    self.show_osd(
+                        icons::AUDIO_LINES,
+                        format!(
+                            "{}: {:+.0} ms",
+                            lang.tr("音频延迟", "Audio Delay"),
+                            secs * 1000.0
+                        ),
+                        cx,
+                    );
+                }
+            }
+            "]" if ctrl => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && let Some(secs) = eng.adjust_audio_delay_ms(50)
+                {
+                    self.show_osd(
+                        icons::AUDIO_LINES,
+                        format!(
+                            "{}: {:+.0} ms",
+                            lang.tr("音频延迟", "Audio Delay"),
+                            secs * 1000.0
+                        ),
+                        cx,
+                    );
+                }
+            }
+            "\\" if ctrl => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && eng.reset_audio_delay()
+                {
+                    self.show_osd(
+                        icons::AUDIO_LINES,
+                        lang.tr("音频延迟已重置 (0 ms)", "Audio Delay Reset (0 ms)"),
+                        cx,
+                    );
                 }
             }
             "[" => {
@@ -2964,8 +3121,71 @@ impl PlayerView {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
                 {
-                    let msg = eng.cycle_audio(lang);
-                    self.show_osd(icons::AUDIO_LINES, msg, cx);
+                    if ctrl && !self.snapshot.is_audio_only {
+                        if eng.reset_audio_delay() {
+                            self.show_osd(
+                                icons::AUDIO_LINES,
+                                lang.tr("音频延迟已重置 (0 ms)", "Audio Delay Reset (0 ms)"),
+                                cx,
+                            );
+                        }
+                    } else if (shift || alt) && !self.snapshot.is_audio_only {
+                        let delta = if shift { 50 } else { -50 };
+                        if let Some(secs) = eng.adjust_audio_delay_ms(delta) {
+                            self.show_osd(
+                                icons::AUDIO_LINES,
+                                format!(
+                                    "{}: {:+.0} ms",
+                                    lang.tr("音频延迟", "Audio Delay"),
+                                    secs * 1000.0
+                                ),
+                                cx,
+                            );
+                        }
+                    } else {
+                        let msg = eng.cycle_audio(lang);
+                        self.show_osd(icons::AUDIO_LINES, msg, cx);
+                    }
+                }
+            }
+            "c" => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && let Some(mode) = eng.cycle_aspect_mode()
+                {
+                    let label = match mode {
+                        1 => lang.tr("画面比例：16:9", "Aspect: 16:9"),
+                        2 => lang.tr("画面比例：铺满去黑边", "Aspect: Fill / Crop"),
+                        3 => lang.tr("画面比例：4:3", "Aspect: 4:3"),
+                        _ => lang.tr("画面比例：原始自动", "Aspect: Auto"),
+                    };
+                    self.show_osd(icons::FS_ENTER, label, cx);
+                }
+            }
+            "b" => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                {
+                    let state = eng.cycle_ab_loop();
+                    self.ab_loop_ui = state;
+                    let msg = match state {
+                        Some((a, None)) => format!(
+                            "{} {}",
+                            lang.tr("A-B 循环起点 A =", "A-B Loop A ="),
+                            format_time(a)
+                        ),
+                        Some((a, Some(b))) => format!(
+                            "{} {} → {}",
+                            lang.tr("A-B 循环已开启：", "A-B Loop Active:"),
+                            format_time(a),
+                            format_time(b)
+                        ),
+                        None => lang.tr("已关闭 A-B 循环", "A-B Loop Cleared").to_string(),
+                    };
+                    self.show_osd(icons::REPEAT, msg, cx);
+                    cx.notify();
                 }
             }
             "v" => {
@@ -3021,6 +3241,19 @@ impl PlayerView {
                         } else {
                             lang.tr("WASAPI 共享", "WASAPI Shared")
                         },
+                        cx,
+                    );
+                }
+            }
+            "r" if shift => {
+                if let Some(eng) = self.engine()
+                    && self.snapshot.has_media
+                    && !self.snapshot.is_audio_only
+                    && let Some(deg) = eng.rotate_90_cw()
+                {
+                    self.show_osd(
+                        icons::REPEAT,
+                        format!("{} {deg}°", lang.tr("画面旋转", "Rotation")),
                         cx,
                     );
                 }
@@ -4455,6 +4688,50 @@ impl PlayerView {
                                                     .w(px(2.0))
                                                     .bg(rgba(0x0000_00B3))
                                             }))
+                                            .when_some(
+                                                self.ab_loop_ui.filter(|_| duration > 1.0),
+                                                |bar, (a_s, b_opt)| {
+                                                    let a_pct =
+                                                        ((a_s / duration) as f32).clamp(0.0, 1.0);
+                                                    let b_pct = b_opt.map_or(a_pct, |b| {
+                                                        ((b / duration) as f32).clamp(a_pct, 1.0)
+                                                    });
+                                                    bar.when(b_pct > a_pct + 0.002, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(-1.0))
+                                                                .bottom(px(-1.0))
+                                                                .left(gpui::relative(a_pct))
+                                                                .w(gpui::relative(b_pct - a_pct))
+                                                                .rounded(px(3.0))
+                                                                .bg(rgba(0x34D3_9955)),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(-3.0))
+                                                            .bottom(px(-3.0))
+                                                            .left(gpui::relative(a_pct))
+                                                            .w(px(2.5))
+                                                            .rounded(px(1.5))
+                                                            .bg(rgb(0x0034_D399)),
+                                                    )
+                                                    .when(b_opt.is_some(), |el| {
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(-3.0))
+                                                                .bottom(px(-3.0))
+                                                                .left(gpui::relative(b_pct))
+                                                                .w(px(2.5))
+                                                                .rounded(px(1.5))
+                                                                .bg(rgb(0x0034_D399)),
+                                                        )
+                                                    })
+                                                },
+                                            )
                                             .when(track_thick, |bar| {
                                                 bar.child(
                                                     div()
@@ -5521,7 +5798,8 @@ impl PlayerView {
         let vp = window.viewport_size();
         let win_h = f32::from(vp.height).max(240.0);
         let win_w = f32::from(vp.width).max(320.0);
-        let base_font_px = (win_h * 0.044).clamp(16.0, 44.0);
+        let base_font_px =
+            (win_h * 0.044 * self.config.sub_scale.clamp(0.5, 2.0)).clamp(14.0, 68.0);
         let bottom_margin = if show_video_chrome {
             if self.is_pip { 78.0 } else { 116.0 }
         } else if self.is_pip {
@@ -6559,6 +6837,9 @@ impl PlayerView {
                     .when(tab == SettingsTab::General, |card| {
                         card.child(
                             div()
+                                .id("settings-general-scroll")
+                                .max_h(px(396.0))
+                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
@@ -6836,6 +7117,74 @@ impl PlayerView {
                                         } else {
                                             this.config.audio_exclusive =
                                                 !this.config.audio_exclusive;
+                                        }
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
+                                    "sw-hdmi-atmos",
+                                    icons::AUDIO_LINES,
+                                    lang.tr(
+                                        "HDMI 源码直通（Dolby Atmos / DTS:X）",
+                                        "HDMI Bitstream Passthrough (Atmos / DTS:X)",
+                                    ),
+                                    lang.tr(
+                                        "未解码直出 TrueHD / DTS-HD / EAC3 点亮功放与回音壁",
+                                        "Bitstreams raw TrueHD / DTS-HD / EAC3 to AVR or Soundbar",
+                                    ),
+                                    cfg.hdmi_passthrough,
+                                    cx.listener(|this, _, _, cx| {
+                                        let next = !this.config.hdmi_passthrough;
+                                        this.config.hdmi_passthrough = next;
+                                        save_config(&this.config);
+                                        if let Some(eng) = this.engine() {
+                                            eng.set_hdmi_passthrough(next);
+                                        }
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
+                                    "sw-auto-hdr",
+                                    icons::HQ_OPTICAL_ON,
+                                    lang.tr(
+                                        "全屏自动开关 Windows HDR",
+                                        "Auto Windows HDR Switch in Fullscreen",
+                                    ),
+                                    lang.tr(
+                                        "HDR 影片全屏自动点亮系统 HDR，退出自动还原 SDR",
+                                        "Enables Windows HDR for fullscreen HDR video and restores SDR on exit",
+                                    ),
+                                    cfg.auto_hdr_switch,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.auto_hdr_switch = !this.config.auto_hdr_switch;
+                                        if !this.config.auto_hdr_switch {
+                                            let _ = this.display_ctrl.restore_hdr();
+                                        }
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
+                                    "sw-auto-rr",
+                                    icons::GAUGE,
+                                    lang.tr(
+                                        "全屏自动匹配显示器刷新率",
+                                        "Auto Fullscreen Refresh-Rate Match",
+                                    ),
+                                    lang.tr(
+                                        "24p/50p 电影全屏自动切整数倍 Hz，消除 3:2 顿挫",
+                                        "Matches monitor Hz to exact video FPS multiples (24/50/60/120Hz)",
+                                    ),
+                                    cfg.auto_refresh_rate,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.auto_refresh_rate =
+                                            !this.config.auto_refresh_rate;
+                                        if !this.config.auto_refresh_rate {
+                                            this.display_ctrl.restore_refresh_rate();
                                         }
                                         save_config(&this.config);
                                         cx.notify();
@@ -8147,6 +8496,9 @@ impl Render for PlayerView {
         while let Some(evicted_tex) = self.thumbnailer.pop_evicted_texture() {
             let _ = window.drop_image(evicted_tex);
         }
+
+        // Synchronize Auto Windows HDR & Fullscreen Refresh Rate (`0` syscalls unless state changed!)
+        self.sync_display_hardware_for_window(window.is_fullscreen());
 
         let has_media = self.snapshot.has_media;
         let is_audio = self.snapshot.is_audio_only;

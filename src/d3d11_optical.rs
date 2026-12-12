@@ -265,6 +265,8 @@ pub struct OpticalRenderParams {
     pub transfer_mode: u32, // 0 = SDR, 1 = PQ->SDR Dynamic BT.2390, 2 = HLG->SDR, 3 = PQ->HDR10
     pub hq_scaling: bool,
     pub dither: bool,
+    /// Clockwise 90-degree rotation quadrant (`0 = 0°`, `1 = 90°`, `2 = 180°`, `3 = 270°`).
+    pub rotation_quadrant: u32,
     pub letterbox_rect: RECT,
 }
 
@@ -739,6 +741,7 @@ impl D3d11OpticalPipeline {
             if params.is_p010 {
                 qflags |= 4;
             }
+            qflags |= (params.rotation_quadrant & 3) << 3;
 
             // Active crop ratio prevents 16px macroblock padding lines (e.g., 1080->1088, 2160->2176)
             // from ever bleeding into the visible letterbox frame!
@@ -936,6 +939,7 @@ mod tests {
                 transfer_mode: 1,
                 hq_scaling: true,
                 dither: true,
+                rotation_quadrant: 0,
                 letterbox_rect: RECT {
                     left: 0,
                     top: 0,
