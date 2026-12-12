@@ -21,6 +21,7 @@ const NUM_AQ_BUFFERS: usize = 3;
 const COREAUDIO_RING_CAP: usize = 8192;
 
 #[repr(C)]
+#[allow(clippy::struct_field_names)]
 #[derive(Clone, Copy)]
 struct AudioStreamBasicDescription {
     m_sample_rate: f64,
@@ -35,6 +36,7 @@ struct AudioStreamBasicDescription {
 }
 
 #[repr(C)]
+#[allow(clippy::struct_field_names)]
 struct AudioQueueBuffer {
     m_audio_data_bytes_capacity: u32,
     m_audio_data: *mut c_void,
