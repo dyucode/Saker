@@ -2470,12 +2470,14 @@ impl MediaBackend {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_visualizer_enabled(&self, enabled: bool) {
         if let Self::RustAudio(e) = self {
             e.set_visualizer_enabled(enabled);
         }
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub fn visualizer_snapshot(&self) -> ([f32; crate::audio_dsp::VIS_BANDS], f32, f32) {
         if let Self::RustAudio(e) = self {

@@ -483,10 +483,12 @@ impl RustAudioEngine {
         self.dsp.update_settings(mode, peq, crossfeed);
     }
 
+    #[allow(dead_code)]
     pub fn set_visualizer_enabled(&self, enabled: bool) {
         self.dsp.visualizer.set_enabled(enabled);
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub fn visualizer_snapshot(&self) -> ([f32; crate::audio_dsp::VIS_BANDS], f32, f32) {
         self.dsp.visualizer.snapshot()
@@ -889,7 +891,6 @@ fn decode_worker_loop(
             decoder.reset();
         }
 
-        let target_ring_frames = (sample_rate as usize / 60).clamp(512, AUDIO_RING_CAP / 4);
         let mut cur_epoch = active_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let mut pending_epoch_publish = false;
 
@@ -928,8 +929,16 @@ fn decode_worker_loop(
                 continue;
             }
 
+            let cur_speed = hot.speed().clamp(0.20, 8.0);
+            let base_watermark = (sample_rate as usize / 25).max(2048);
+            let target_ring_frames = if (cur_speed - 1.0).abs() >= 1e-3 {
+                (((base_watermark as f64) * cur_speed.max(1.0)).ceil() as usize + WSOLA_NEED)
+                    .clamp(WSOLA_NEED * 2, (AUDIO_RING_CAP * 3) / 4)
+            } else {
+                base_watermark.clamp(2048, AUDIO_RING_CAP / 2)
+            };
             if !pending_epoch_publish && pcm_ring.len() >= target_ring_frames {
-                thread::park_timeout(Duration::from_millis(25));
+                thread::park_timeout(Duration::from_millis(8));
                 continue;
             }
 
@@ -2983,6 +2992,18 @@ mod tests {
             let _ = std::fs::remove_file(&tmp);
             return Err("playback clock did not advance at ~1.0x (WASAPI thrash or stall)");
         }
+
+        // Verify 2.0x WSOLA speed advances smoothly at ~2.0x without ring underrun or silence!
+        eng.set_speed(2.0);
+        thread::sleep(Duration::from_millis(60));
+        let base_2x = eng.hot.position();
+        thread::sleep(Duration::from_millis(400));
+        let delta_2x = eng.hot.position() - base_2x;
+        if delta_2x < 0.50 || delta_2x > 1.25 {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("2.0x WSOLA playback stalled or dropped out (ring underrun)");
+        }
+        eng.set_speed(1.0);
 
         // Verify accurate seek + continued advance
         eng.seek_exact(2.0);

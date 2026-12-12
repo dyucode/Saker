@@ -760,9 +760,7 @@ impl PlayerView {
                             None
                         }
                     } else if view.snapshot.is_audio_only {
-                        if view.config.audio_visualizer {
-                            Some(33)
-                        } else if !view.show_chrome && !has_osd && !view.show_stats {
+                        if !view.show_chrome && !has_osd && !view.show_stats {
                             Some(1000)
                         } else {
                             Some(250)

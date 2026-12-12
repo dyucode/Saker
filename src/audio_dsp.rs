@@ -52,6 +52,7 @@ impl Default for VisFftScratch {
     }
 }
 
+#[allow(dead_code)]
 impl SharedAudioVisualizer {
     #[must_use]
     pub fn new(enabled: bool) -> Self {

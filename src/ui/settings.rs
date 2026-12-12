@@ -889,29 +889,6 @@ impl PlayerView {
                                     }),
                                 ))
                                 .child(self.setting_toggle_row(
-                                    "sw-visualizer",
-                                    icons::HQ_OPTICAL_ON,
-                                    lang.tr(
-                                        "暗房实时频谱与 VU 电平表",
-                                        "Darkroom FFT Spectrum & VU Meter",
-                                    ),
-                                    lang.tr(
-                                        "音乐沉浸页 24 频段琥珀频谱与双声道 VU（关闭时 0% 占用）",
-                                        "24-band amber FFT spectrum & stereo VU (0% overhead when off)",
-                                    ),
-                                    cfg.audio_visualizer,
-                                    cx.listener(|this, _, _, cx| {
-                                        let next = !this.config.audio_visualizer;
-                                        this.config.audio_visualizer = next;
-                                        save_config(&this.config);
-                                        if let Some(eng) = this.engine() {
-                                            eng.set_visualizer_enabled(next);
-                                        }
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }),
-                                ))
-                                .child(self.setting_toggle_row(
                                     "sw-auto-next",
                                     icons::NEXT,
                                     lang.tr("追剧自动连播下一集", "Auto-Next Episode"),
