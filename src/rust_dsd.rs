@@ -138,9 +138,7 @@ impl DsdStreamDecoder {
         Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("dsf") || ext.eq_ignore_ascii_case("dff")
-            })
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dsf") || ext.eq_ignore_ascii_case("dff"))
     }
 
     pub fn open(path: &str) -> Result<Self, String> {
@@ -200,7 +198,9 @@ impl DsdStreamDecoder {
 
         if self
             .file
-            .seek(SeekFrom::Start(self.header.data_offset + aligned_total_byte))
+            .seek(SeekFrom::Start(
+                self.header.data_offset + aligned_total_byte,
+            ))
             .is_ok()
         {
             self.byte_pos = aligned_total_byte;
@@ -280,7 +280,11 @@ impl DsdStreamDecoder {
                         if aligned == 0 {
                             break;
                         }
-                        if self.file.read_exact(&mut self.block_buf[..aligned]).is_err() {
+                        if self
+                            .file
+                            .read_exact(&mut self.block_buf[..aligned])
+                            .is_err()
+                        {
                             break;
                         }
                         self.byte_pos += aligned as u64;
@@ -294,8 +298,7 @@ impl DsdStreamDecoder {
                         self.hist_l.copy_within(1..DSD_FIR_BYTES, 0);
                         self.hist_l[DSD_FIR_BYTES - 1] = self.block_buf[off];
                         self.hist_r.copy_within(1..DSD_FIR_BYTES, 0);
-                        self.hist_r[DSD_FIR_BYTES - 1] =
-                            self.block_buf[off + usize::from(ch >= 2)];
+                        self.hist_r[DSD_FIR_BYTES - 1] = self.block_buf[off + usize::from(ch >= 2)];
                     }
                     self.block_cursor += frame_bytes;
                     let l = self.lut.eval(self.hist_l);

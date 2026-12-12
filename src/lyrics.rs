@@ -118,7 +118,9 @@ impl SyncedLyrics {
         if self.lines.is_empty() {
             return None;
         }
-        let idx = self.lines.partition_point(|l| l.time_secs <= pos_secs + 0.05);
+        let idx = self
+            .lines
+            .partition_point(|l| l.time_secs <= pos_secs + 0.05);
         idx.checked_sub(1)
     }
 }

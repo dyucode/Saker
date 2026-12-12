@@ -1,5 +1,7 @@
-param(
-    [string]$Version = "1.1.0",
+﻿param(
+    [string]$Version = "1.3.0",
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
     [switch]$Pgo,
     [string]$PgoSample = ""
 )
@@ -16,10 +18,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $distDir = Join-Path $repoRoot "dist"
 $iss = Join-Path $repoRoot "installer\Saker.iss"
 
-$libmpv = Join-Path $repoRoot "native\win-x64\libmpv-2.dll"
+$libmpv = Join-Path $repoRoot ("native\win-" + $Arch + "\libmpv-2.dll")
 if (-not (Test-Path $libmpv)) {
-    Write-Host "Fetching libmpv-2.dll..." -ForegroundColor Cyan
-    & (Join-Path $PSScriptRoot "fetch-libmpv.ps1")
+    Write-Host "Fetching libmpv-2.dll (win-$Arch)..." -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot "fetch-libmpv.ps1") -Arch $Arch
 }
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
@@ -30,9 +32,21 @@ Write-Host "Using HLSL compiler GPUI_FXC_PATH = $fxcPath" -ForegroundColor Cyan
 
 Push-Location $repoRoot
 try {
-    $baseFlags = if ($env:RUSTFLAGS) { $env:RUSTFLAGS } else { "-Ctarget-cpu=x86-64-v3" }
+    $cargoTarget = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "" }
+    $baseFlags = if ($env:RUSTFLAGS) {
+        $env:RUSTFLAGS
+    } elseif ($Arch -eq "arm64") {
+        ""
+    } else {
+        "-Ctarget-cpu=x86-64-v3"
+    }
 
-    if ($Pgo) {
+    if ($Arch -eq "arm64") {
+        Write-Host "=== Building Native Windows ARM64 ($cargoTarget · NEON Fat-LTO) ===" -ForegroundColor Magenta
+        $env:RUSTFLAGS = $baseFlags
+        cargo build --release --target $cargoTarget
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release --target $cargoTarget failed." }
+    } elseif ($Pgo) {
         Write-Host "=== 2-Stage LLVM PGO Build Enabled ===" -ForegroundColor Magenta
         $sysroot = (& rustc --print sysroot).Trim()
         $hasProfilerRuntime = [bool](Get-ChildItem -Path $sysroot -Recurse -Filter "*profiler_builtins*" -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -149,7 +163,12 @@ finally {
 # Strict binary portability & manifest gate:
 # Verify GPUI shaders are 100% precompiled into DXBC bytecode (zero build-machine .hlsl paths)
 # and that saker.manifest (Win10/11 supportedOS + PerMonitorV2) is embedded.
-$builtExe = Join-Path $repoRoot "target\release\saker.exe"
+$relDir = if ($Arch -eq "arm64") {
+    Join-Path $repoRoot "target\aarch64-pc-windows-msvc\release"
+} else {
+    Join-Path $repoRoot "target\release"
+}
+$builtExe = Join-Path $relDir "saker.exe"
 $exeAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtExe))
 if ($exeAscii.Contains("color_text_raster.hlsl") -or $exeAscii.Contains("src/platform/windows/shaders.hlsl")) {
     throw "PORTABILITY GATE FAILED: saker.exe still references external .hlsl paths instead of precompiled DXBC!"
@@ -178,26 +197,26 @@ if (-not $iscc) {
     $iscc = Join-Path $dir "ISCC.exe"
 }
 
-Write-Host "Compiling Saker v$Version Windows Installer via $iscc..." -ForegroundColor Cyan
-& $iscc "/DMyAppVersion=$Version" $iss
+Write-Host "Compiling Saker v$Version ($Arch) Windows Installer via $iscc..." -ForegroundColor Cyan
+& $iscc "/DMyAppVersion=$Version" "/DMyAppArch=$Arch" "/DReleaseDir=$relDir" $iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC compilation failed." }
 
-$outExe = Join-Path $distDir "Saker-Setup-$Version-x64.exe"
+$outExe = Join-Path $distDir "Saker-Setup-$Version-$Arch.exe"
 $sizeMB = [math]::Round((Get-Item $outExe).Length / 1MB, 2)
 Write-Host "SUCCESS! Installer created: $outExe ($sizeMB MB)" -ForegroundColor Green
 
 # Build Portable ZIP archive (zero-registry standalone bundle)
-$portableStage = Join-Path $distDir "Saker-Portable-$Version-x64"
+$portableStage = Join-Path $distDir "Saker-Portable-$Version-$Arch"
 if (Test-Path $portableStage) { Remove-Item $portableStage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
 
-Copy-Item (Join-Path $repoRoot "target\release\saker.exe") $portableStage
+Copy-Item $builtExe $portableStage
 Copy-Item $libmpv $portableStage
 Copy-Item (Join-Path $repoRoot "LICENSE") $portableStage
 Copy-Item (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md") $portableStage
 Copy-Item (Join-Path $repoRoot "README.md") $portableStage
 
-$outZip = Join-Path $distDir "Saker-Portable-$Version-x64.zip"
+$outZip = Join-Path $distDir "Saker-Portable-$Version-$Arch.zip"
 if (Test-Path $outZip) { Remove-Item $outZip -Force }
 Compress-Archive -Path "$portableStage\*" -DestinationPath $outZip -CompressionLevel Optimal
 Remove-Item $portableStage -Recurse -Force

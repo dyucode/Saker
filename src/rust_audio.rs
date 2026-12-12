@@ -945,17 +945,8 @@ fn decode_worker_loop(
                     // `cur_epoch` and `pcm_ring` completely unbroken (ZERO silence gap)!
                     let next_opt = gapless_next.lock().take();
                     if let Some(next_path) = next_opt
-                        && let Ok((
-                            n_fmt,
-                            n_dec,
-                            n_tid,
-                            n_tb,
-                            n_sr,
-                            n_ch,
-                            n_dur,
-                            n_meta,
-                            n_rg,
-                        )) = open_symphonia_stream(&next_path)
+                        && let Ok((n_fmt, n_dec, n_tid, n_tb, n_sr, n_ch, n_dur, n_meta, n_rg)) =
+                            open_symphonia_stream(&next_path)
                         && n_sr == sample_rate
                     {
                         format = n_fmt;
@@ -969,7 +960,8 @@ fn decode_worker_loop(
                         active_channels.store(channels, Ordering::Release);
                         hot.duration_bits
                             .store(duration_secs.to_bits(), Ordering::Relaxed);
-                        hot.position_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
+                        hot.position_bits
+                            .store(0.0_f64.to_bits(), Ordering::Relaxed);
                         {
                             let mut c = cold.lock();
                             c.file_path = n_meta.file_path;

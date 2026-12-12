@@ -1829,26 +1829,31 @@ impl PlayerView {
             if let Ok(Some((name, text))) = rx.recv().await {
                 let _ = cx
                     .update_window(win_handle, |_, _, cx| {
-                        let _ = this.update(cx, |view, cx| {
-                            match crate::audio_dsp::parse_autoeq_txt(&text, &name) {
-                                Ok(peq_cfg) => {
-                                    view.config.peq = peq_cfg.clone();
-                                    save_config(&view.config);
-                                    if let Some(eng) = view.engine() {
-                                        eng.update_audio_dsp(
-                                            view.config.replay_gain,
-                                            peq_cfg,
-                                            view.config.crossfeed,
+                        let _ =
+                            this.update(cx, |view, cx| {
+                                match crate::audio_dsp::parse_autoeq_txt(&text, &name) {
+                                    Ok(peq_cfg) => {
+                                        view.config.peq = peq_cfg.clone();
+                                        save_config(&view.config);
+                                        if let Some(eng) = view.engine() {
+                                            eng.update_audio_dsp(
+                                                view.config.replay_gain,
+                                                peq_cfg,
+                                                view.config.crossfeed,
+                                            );
+                                        }
+                                        view.show_osd(
+                                            icons::AUDIO_LINES,
+                                            format!("AutoEQ: {name}"),
+                                            cx,
                                         );
+                                        cx.notify();
                                     }
-                                    view.show_osd(icons::AUDIO_LINES, format!("AutoEQ: {name}"), cx);
-                                    cx.notify();
+                                    Err(err) => {
+                                        view.show_osd(icons::CLOSE, err, cx);
+                                    }
                                 }
-                                Err(err) => {
-                                    view.show_osd(icons::CLOSE, err, cx);
-                                }
-                            }
-                        });
+                            });
                     })
                     .ok();
             }
@@ -3399,11 +3404,7 @@ impl PlayerView {
             "n" if shift && self.snapshot.has_media && !self.snapshot.is_audio_only => {
                 if let Some(eng) = self.engine() {
                     eng.seek_relative(85.0);
-                    self.show_osd(
-                        icons::NEXT,
-                        lang.tr("跳过片头 +85s", "Skip Intro +85s"),
-                        cx,
-                    );
+                    self.show_osd(icons::NEXT, lang.tr("跳过片头 +85s", "Skip Intro +85s"), cx);
                 }
             }
             "0" if ctrl && self.snapshot.has_media && !self.snapshot.is_audio_only => {
@@ -3534,10 +3535,7 @@ impl PlayerView {
                     cx.notify();
                 }
             }
-            "up" if (alt || shift)
-                && self.snapshot.has_media
-                && !self.snapshot.is_audio_only =>
-            {
+            "up" if (alt || shift) && self.snapshot.has_media && !self.snapshot.is_audio_only => {
                 let next = (self.config.sub_pos - 2).clamp(50, 120);
                 self.config.sub_pos = next;
                 save_config(&self.config);
@@ -3551,10 +3549,7 @@ impl PlayerView {
                 );
                 cx.notify();
             }
-            "down" if (alt || shift)
-                && self.snapshot.has_media
-                && !self.snapshot.is_audio_only =>
-            {
+            "down" if (alt || shift) && self.snapshot.has_media && !self.snapshot.is_audio_only => {
                 let next = (self.config.sub_pos + 2).clamp(50, 120);
                 self.config.sub_pos = next;
                 save_config(&self.config);
@@ -10152,10 +10147,11 @@ impl PlayerView {
                     .flex_col()
                     .child(info_row(
                         lang.tr("应用版本", "Version"),
-                        concat!(
-                            env!("CARGO_PKG_VERSION"),
-                            " (Windows x86_64 · Fat-LTO Release)"
-                        ),
+                        if cfg!(target_arch = "aarch64") {
+                            concat!(env!("CARGO_PKG_VERSION"), " (Windows ARM64 · NEON Fat-LTO)")
+                        } else {
+                            concat!(env!("CARGO_PKG_VERSION"), " (Windows x86_64 · Fat-LTO Release)")
+                        },
                     ))
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
@@ -11775,8 +11771,8 @@ mod tests {
 
     #[test]
     fn test_seek_settle_guard_prevents_backward_keyframe_snap() -> Result<(), &'static str> {
-        if APP_VERSION != "1.1.0" {
-            return Err("Expected Saker release version to be 1.1.0");
+        if APP_VERSION != "1.3.0" {
+            return Err("Expected Saker release version to be 1.3.0");
         }
         let t0 = Instant::now();
         let mut guard = Some((84.2_f64, t0));

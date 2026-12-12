@@ -1,5 +1,7 @@
 param(
-    [string]$Version = "1.1.0.0",
+    [string]$Version = "1.3.0.0",
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
     [string]$IdentityName = "dyuuuu.SakerPlayer",
     [string]$Publisher = "CN=3D65C6DD-FB8E-4CFF-9CD5-6D7B45B8165B",
     [string]$DisplayName = "Saker Player",
@@ -19,10 +21,10 @@ $parts = $Version.Split('.')
 while ($parts.Count -lt 4) { $parts += "0" }
 $VersionQuad = ($parts[0..3] -join '.')
 
-# 2. Ensure libmpv-2.dll is present
-$libmpv = Join-Path $repoRoot "native\win-x64\libmpv-2.dll"
+# 2. Ensure libmpv-2.dll is present for target architecture
+$libmpv = Join-Path $repoRoot ("native\win-" + $Arch + "\libmpv-2.dll")
 if (-not (Test-Path $libmpv)) {
-    & (Join-Path $PSScriptRoot "fetch-libmpv.ps1")
+    & (Join-Path $PSScriptRoot "fetch-libmpv.ps1") -Arch $Arch
 }
 
 # 3. Ensure official Microsoft Windows SDK packaging tools (makeappx.exe, makepri.exe, signtool.exe)
@@ -63,16 +65,25 @@ if (-not $makeappx -or -not $makepri) {
     throw "Could not locate makeappx.exe / makepri.exe."
 }
 
-# 4. Build pure-release Fat-LTO saker.exe (unless -SkipCargoBuild is passed when re-stamping Identity/Publisher)
-$releaseExe = Join-Path $repoRoot "target\release\saker.exe"
+# 4. Build pure-release Fat-LTO saker.exe (x64 or arm64)
+$cargoTarget = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "" }
+$releaseExe = if ($cargoTarget) {
+    Join-Path $repoRoot "target\$cargoTarget\release\saker.exe"
+} else {
+    Join-Path $repoRoot "target\release\saker.exe"
+}
 if (-not $SkipCargoBuild -or -not (Test-Path $releaseExe)) {
     $fxcPath = & (Join-Path $PSScriptRoot "ensure-fxc.ps1")
     $env:GPUI_FXC_PATH = $fxcPath
-    Write-Host "Building Saker release binary (GPUI_FXC_PATH = $fxcPath)..." -ForegroundColor Cyan
+    Write-Host "Building Saker $Arch release binary (GPUI_FXC_PATH = $fxcPath)..." -ForegroundColor Cyan
     Push-Location $repoRoot
     try {
-        cargo build --release
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
+        if ($cargoTarget) {
+            cargo build --release --target $cargoTarget
+        } else {
+            cargo build --release
+        }
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release ($Arch) failed." }
     }
     finally {
         Pop-Location
@@ -86,7 +97,7 @@ if ($exeAscii.Contains("color_text_raster.hlsl") -or $exeAscii.Contains("src/pla
 }
 
 # 5. Assemble clean MSIX staging directory
-$stageDir = Join-Path $outRoot "_stage_x64"
+$stageDir = Join-Path $outRoot ("_stage_" + $Arch)
 if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "Assets") | Out-Null
 
@@ -102,7 +113,8 @@ $manifestXml = $manifestTpl.
     Replace("{{PUBLISHER}}", $Publisher).
     Replace("{{DISPLAY_NAME}}", $DisplayName).
     Replace("{{PUBLISHER_DISPLAY_NAME}}", $PublisherDisplayName).
-    Replace("{{VERSION_QUAD}}", $VersionQuad)
+    Replace("{{VERSION_QUAD}}", $VersionQuad).
+    Replace("{{PROCESSOR_ARCH}}", $Arch)
 
 [System.IO.File]::WriteAllText(
     (Join-Path $stageDir "AppxManifest.xml"),
@@ -121,7 +133,7 @@ if ($LASTEXITCODE -ne 0) { throw "makepri new failed." }
 Remove-Item $priConfig -Force -ErrorAction SilentlyContinue
 
 # 7. Pack official Microsoft Store MSIX archive
-$outMsix = Join-Path $outRoot "Saker-$VersionQuad-x64.msix"
+$outMsix = Join-Path $outRoot "Saker-$VersionQuad-$Arch.msix"
 if (Test-Path $outMsix) { Remove-Item $outMsix -Force }
 Write-Host "Packing Microsoft Store MSIX via $makeappx..." -ForegroundColor Cyan
 & $makeappx pack /d $stageDir /p $outMsix /o
@@ -153,6 +165,6 @@ Write-Host "SUCCESS! Microsoft Store MSIX Ready:" -ForegroundColor Green
 Write-Host "  Package   : $outMsix ($sizeMB MB)" -ForegroundColor White
 Write-Host "  Identity  : $IdentityName" -ForegroundColor White
 Write-Host "  Publisher : $Publisher" -ForegroundColor White
-Write-Host "  Version   : $VersionQuad (x64)" -ForegroundColor White
+Write-Host "  Version   : $VersionQuad ($Arch)" -ForegroundColor White
 Write-Host "  SHA-256   : $sha256" -ForegroundColor White
 Write-Host "==================================================================" -ForegroundColor Green

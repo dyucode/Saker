@@ -1,12 +1,12 @@
-name: CI (Strict Rust Lint & Tests)
+name: CI (Strict Rust Lint, Tests & ARM64 Check)
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, "1.2-next", "1.3-arm64", "feat/**"]
   pull_request:
 
 jobs:
-  check:
+  check-x64:
     name: Windows x64 (fmt · clippy -D warnings · test)
     runs-on: windows-latest
     steps:
@@ -29,3 +29,22 @@ jobs:
 
       - name: Unit tests
         run: cargo test
+
+  check-arm64:
+    name: Windows ARM64 (aarch64-pc-windows-msvc cross-check)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (aarch64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: ARM64 NEON strict clippy check
+        run: cargo clippy --target aarch64-pc-windows-msvc -- -D warnings

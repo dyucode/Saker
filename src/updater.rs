@@ -255,7 +255,11 @@ pub fn parse_release_assets(
                 sha256sums_url = Some(dl_url.to_string());
             } else if installer_url.is_none()
                 && name.starts_with("Saker-Setup-")
-                && name.ends_with("-x64.exe")
+                && name.ends_with(if cfg!(target_arch = "aarch64") {
+                    "-arm64.exe"
+                } else {
+                    "-x64.exe"
+                })
                 && is_safe_installer_filename(name)
             {
                 installer_url = Some(dl_url.to_string());

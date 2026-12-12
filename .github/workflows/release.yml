@@ -1,4 +1,4 @@
-name: Release Saker (Windows x64)
+name: Release Saker (Windows x64 + ARM64)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 1.1.0)'
+        description: 'Release version (e.g. 1.3.0)'
         required: true
-        default: '1.1.0'
+        default: '1.3.0'
 
 permissions:
   contents: write
@@ -35,52 +35,79 @@ jobs:
           echo "version=$v" >> $env:GITHUB_OUTPUT
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
 
-      - name: Setup Rust stable
+      - name: Setup Rust stable (x64 + ARM64)
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: aarch64-pc-windows-msvc
           components: clippy, rustfmt, llvm-tools
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Quality gate (fmt + clippy -D warnings + tests)
+      - name: Quality gate (fmt + x64/ARM64 clippy -D warnings + tests)
         shell: pwsh
         run: |
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
+          cargo clippy --target aarch64-pc-windows-msvc -- -D warnings
           cargo test
 
-      - name: Fetch latest win-x64 libmpv-2.dll
+      - name: Fetch latest win-x64 & win-arm64 libmpv-2.dll
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: .\scripts\fetch-libmpv.ps1
+        run: |
+          .\scripts\fetch-libmpv.ps1 -Arch x64
+          .\scripts\fetch-libmpv.ps1 -Arch arm64
 
-      - name: Build Saker Installer, Portable Archive & SHA256SUMS (2-Stage LLVM PGO)
+      - name: Build Saker x64 Installer & Portable (2-Stage LLVM PGO)
         shell: pwsh
-        run: .\scripts\build-installer.ps1 -Version "${{ steps.ver.outputs.version }}" -Pgo
+        run: .\scripts\build-installer.ps1 -Version "${{ steps.ver.outputs.version }}" -Arch x64 -Pgo
+
+      - name: Build Saker ARM64 Installer & Portable (NEON Fat-LTO)
+        shell: pwsh
+        run: .\scripts\build-installer.ps1 -Version "${{ steps.ver.outputs.version }}" -Arch arm64
+
+      - name: Generate Unified SHA256SUMS.txt (x64 + ARM64)
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $files = @(
+            "dist/Saker-Setup-$v-x64.exe",
+            "dist/Saker-Portable-$v-x64.zip",
+            "dist/Saker-Setup-$v-arm64.exe",
+            "dist/Saker-Portable-$v-arm64.zip"
+          ) | Where-Object { Test-Path $_ }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          [System.IO.File]::WriteAllLines("dist/SHA256SUMS.txt", $lines, (New-Object System.Text.UTF8Encoding($false)))
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          name: Saker ${{ steps.ver.outputs.tag }} — Zero-Wakeup 4K HDR10 Cinema & Lossless Music
+          name: Saker ${{ steps.ver.outputs.tag }} — Native x64 & ARM64 4K HDR10 Cinema & Audiophile Music
           overwrite_files: true
           generate_release_notes: true
           body: |
-            ## Highlights
-            - **Pure-Rust Cinema & Optical D3D11 Kernel**: Direct Media Foundation + Zero-Copy D3D11VA DPB SRV + Precompiled HLSL `ps_optical_present` (dynamic per-frame BT.2390 HDR10->SDR tone mapping, 1:1 native 4K bypass, NVIDIA RTX VSR / Intel VPE support) delivering **152 MB RAM / 0.30% CPU / 1.03% GPU 3D** on 4K60 HEVC — **2.5–3.5× leaner** than VLC, mpv, and mpv.net, with automatic `libmpv` fallback for 87 GB 4K UHD Blu-ray REMUX (TrueHD Atmos / PGS / Dual-Layer DV).
-            - **Zero-Stutter 4K Seek & Pure-Rust DirectWrite Subtitles**: Dual-thread lock-free SPSC VRAM pre-decode pipeline (`0` dropped frames after mid-GOP 4K60 seeks on NAS), transparent cinema halo subtitles with S / M / L sizing, and side-by-side Audio & Subtitle track picker.
-            - **Pure-Rust Lossless Music Engine (`75 MB RAM`, `0.03% CPU`)**: `symphonia` + WASAPI Shared/Exclusive bit-perfect playback + AVX2/FMA WSOLA pitch-preserving speed control + instant Bluetooth hot-plug auto-recovery.
-            - **Audiophile Display Automation & Verified 1-Click Self-Updater**: Automatic Windows HDR switching, VRR-aware fullscreen refresh-rate matching, and zero-dependency `winhttp.dll` + `bcrypt.dll` SHA-256 verified silent updates (plus 2-stage LLVM PGO release builds!).
+            ## Highlights (v${{ steps.ver.outputs.version }})
+            - **Native Windows ARM64 + x64**: Full `aarch64-pc-windows-msvc` builds with hand-tuned **ARM64 NEON** SIMD for Kaiser-Windowed Sinc resampling, WSOLA pitch-preserving speed, and bulk WASAPI gain, plus arch-aware SHA-256 self-updater & MSIX packaging.
+            - **Audiophile Pure-Rust Music Engine (9.3/10)**: 32-Tap Kaiser Sinc resampler (>80 dB SNR), ReplayGain 2.0 + soft peak limiter, 0-sample Cross-Track Gapless (including Play-Next Queue), native `.cue` (UTF-8/GBK), Pure-Rust DSD64/128/256 (`.dsf`/`.dff`), 64-bit 10-band PEQ + AutoEQ `.txt` import, Bauer Crossfeed, 24-band Darkroom FFT Spectrum & VU, 120fps Bilingual Synced Lyrics, and `Ctrl+K` Lightning Music Library.
+            - **Pro Cinema Video Experience**: Auto-Next Episode + `Shift+N` Skip Intro (+85s), Bilingual Dual Subtitles (`secondary-sid`), Subtitle Vertical Position (`Alt+↑/↓` + 1-click Black Bar) & Delay UI, Video Color Equalizer, `Ctrl+Wheel` GPU Zoom, and Pure-Rust AC-3 / E-AC-3 fast-lane (`~150 MB RAM`).
 
             ## Downloads
-            | Package | Recommended Use Case |
-            | :--- | :--- |
-            | `Saker-Setup-${{ steps.ver.outputs.version }}-x64.exe` | **Standard Desktop Install (Recommended)** — Per-user setup (no UAC prompt). Registers 24 video/audio formats and integrates with Windows 11 Default Apps. |
-            | `Saker-Portable-${{ steps.ver.outputs.version }}-x64.zip` | **Portable Archive** — Zero registry writes; extract and run `saker.exe` anywhere alongside `libmpv-2.dll`. |
-            | `SHA256SUMS.txt` | Cryptographic SHA-256 checksums (`Get-FileHash .\Saker-Setup-${{ steps.ver.outputs.version }}-x64.exe -Algorithm SHA256`). |
+            | Package | Architecture | Use Case |
+            | :--- | :---: | :--- |
+            | `Saker-Setup-${{ steps.ver.outputs.version }}-x64.exe` | **Windows x64** | Standard Desktop Install (Recommended for Intel/AMD PCs) |
+            | `Saker-Setup-${{ steps.ver.outputs.version }}-arm64.exe` | **Windows ARM64** | Native ARM64 Install (Snapdragon X Elite / Surface Pro ARM) |
+            | `Saker-Portable-${{ steps.ver.outputs.version }}-x64.zip` | **Windows x64** | Zero-registry portable archive |
+            | `Saker-Portable-${{ steps.ver.outputs.version }}-arm64.zip` | **Windows ARM64** | Zero-registry portable archive |
+            | `SHA256SUMS.txt` | All | Cryptographic SHA-256 checksums |
           files: |
             dist/Saker-Setup-${{ steps.ver.outputs.version }}-x64.exe
             dist/Saker-Portable-${{ steps.ver.outputs.version }}-x64.zip
+            dist/Saker-Setup-${{ steps.ver.outputs.version }}-arm64.exe
+            dist/Saker-Portable-${{ steps.ver.outputs.version }}-arm64.zip
             dist/SHA256SUMS.txt

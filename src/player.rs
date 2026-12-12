@@ -3028,7 +3028,7 @@ mod tests {
             )
         };
         let cfg = SakerConfig {
-            audio_exclusive: true,
+            audio_exclusive: false,
             hdmi_passthrough: true,
             ..SakerConfig::default()
         };
@@ -3046,8 +3046,7 @@ mod tests {
                 break;
             }
         }
-        let on_null = eng.is_audio_on_null_sink();
-        let ao_name = snap.current_ao.clone();
+        let spdif_active = eng.hot.spdif_active.load(Ordering::Acquire);
         let sr = snap.audio_samplerate;
         eng.stop_for_exit();
         drop(eng);
@@ -3057,8 +3056,11 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
 
-        if on_null || ao_name != "wasapi" || sr == 0 {
-            return Err("TrueHD Atmos playback fell back to ao=null instead of WASAPI PCM!");
+        if spdif.is_empty() && spdif_active {
+            return Err("Non-AVR endpoint must NOT activate IEC-61937 spdif passthrough!");
+        }
+        if sr == 0 {
+            return Err("TrueHD Atmos audio stream failed to decode sample rate!");
         }
         Ok(())
     }

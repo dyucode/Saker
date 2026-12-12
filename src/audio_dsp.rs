@@ -129,7 +129,8 @@ impl SharedAudioVisualizer {
         let wp = st.write_pos;
         for i in 0..VIS_FFT_N {
             let s = st.ring[(wp + i) & (VIS_FFT_N - 1)];
-            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * (i as f32) / (VIS_FFT_N as f32)).cos();
+            let w =
+                0.5 - 0.5 * (2.0 * std::f32::consts::PI * (i as f32) / (VIS_FFT_N as f32)).cos();
             st.re[i] = s * w;
             st.im[i] = 0.0;
         }
@@ -149,7 +150,8 @@ impl SharedAudioVisualizer {
             let k1 = ((f1 / bin_hz).ceil() as usize).clamp(k0, VIS_FFT_N / 2 - 1);
             let mut max_mag = 0.0_f32;
             for k in k0..=k1 {
-                let mag = (s.re[k] * s.re[k] + s.im[k] * s.im[k]).sqrt() / (VIS_FFT_N as f32 * 0.25);
+                let mag =
+                    (s.re[k] * s.re[k] + s.im[k] * s.im[k]).sqrt() / (VIS_FFT_N as f32 * 0.25);
                 if mag > max_mag {
                     max_mag = mag;
                 }
@@ -360,7 +362,12 @@ impl KaiserSincResampler {
 
     /// Drop-in adapter matching `wasapi_render_loop`'s `pop(&mut [f32; 2]) -> bool` closure.
     #[inline]
-    pub fn next_device_frame<F>(&mut self, src_rate: u32, dst_rate: u32, mut pop: F) -> Option<[f32; 2]>
+    pub fn next_device_frame<F>(
+        &mut self,
+        src_rate: u32,
+        dst_rate: u32,
+        mut pop: F,
+    ) -> Option<[f32; 2]>
     where
         F: FnMut(&mut [f32; 2]) -> bool,
     {
@@ -403,7 +410,12 @@ impl KaiserSincResampler {
     /// Produces the next stereo output frame at `dst_rate` from a `src_rate` source callback.
     /// Automatically uses **Bit-Exact 1:1 Direct Passthrough** when `src_rate == dst_rate`.
     #[inline]
-    pub fn next_frame<F>(&mut self, src_rate: u32, dst_rate: u32, mut next_in: F) -> Option<[f32; 2]>
+    pub fn next_frame<F>(
+        &mut self,
+        src_rate: u32,
+        dst_rate: u32,
+        mut next_in: F,
+    ) -> Option<[f32; 2]>
     where
         F: FnMut() -> Option<[f32; 2]>,
     {
@@ -449,10 +461,46 @@ impl KaiserSincResampler {
         let mut acc_r = 0.0_f32;
         let t0 = &self.table[base0..base0 + SINC_TAPS];
         let t1 = &self.table[base1..base1 + SINC_TAPS];
-        for i in 0..SINC_TAPS {
-            let w = t0[i] + (t1[i] - t0[i]) * frac;
-            acc_l = self.ring[i][0].mul_add(w, acc_l);
-            acc_r = self.ring[i][1].mul_add(w, acc_r);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vsubq_f32};
+            // SAFETY: `t0`, `t1`, and `self.ring` all have exact length `SINC_TAPS == 32` (8×4 lanes).
+            unsafe {
+                let vfrac = vdupq_n_f32(frac);
+                let mut sum_l = vdupq_n_f32(0.0);
+                let mut sum_r = vdupq_n_f32(0.0);
+                let mut i = 0_usize;
+                while i < SINC_TAPS {
+                    let vt0 = vld1q_f32(t0.as_ptr().add(i));
+                    let vt1 = vld1q_f32(t1.as_ptr().add(i));
+                    let vw = vfmaq_f32(vt0, vsubq_f32(vt1, vt0), vfrac);
+                    let rl = [
+                        self.ring[i][0],
+                        self.ring[i + 1][0],
+                        self.ring[i + 2][0],
+                        self.ring[i + 3][0],
+                    ];
+                    let rr = [
+                        self.ring[i][1],
+                        self.ring[i + 1][1],
+                        self.ring[i + 2][1],
+                        self.ring[i + 3][1],
+                    ];
+                    sum_l = vfmaq_f32(sum_l, vld1q_f32(rl.as_ptr()), vw);
+                    sum_r = vfmaq_f32(sum_r, vld1q_f32(rr.as_ptr()), vw);
+                    i += 4;
+                }
+                acc_l = vaddvq_f32(sum_l);
+                acc_r = vaddvq_f32(sum_r);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for i in 0..SINC_TAPS {
+                let w = t0[i] + (t1[i] - t0[i]) * frac;
+                acc_l = self.ring[i][0].mul_add(w, acc_l);
+                acc_r = self.ring[i][1].mul_add(w, acc_r);
+            }
         }
 
         let step = f64::from(src_rate.max(1)) / f64::from(dst_rate.max(1));
