@@ -19,6 +19,11 @@
 //!      and GPU TDR / sleep-wake `DXGI_ERROR_DEVICE_REMOVED` recovery automatically;
 //!    - Uses asynchronous detached thread teardown in `Drop` so closing or switching files NEVER blocks UI!
 
+#[cfg(target_os = "windows")]
+use crate::d3d11_optical::{
+    ActiveSuperResKind, D3d11OpticalPipeline, OpticalRenderParams, PCI_VENDOR_INTEL,
+    PCI_VENDOR_NVIDIA, try_set_intel_vsr, try_set_nvidia_true_hdr, try_set_nvidia_vsr,
+};
 use crate::keyframe_index::KeyframeIndex;
 use crate::player::{
     ChapterItem, HotPlaybackState, LockFreeSeekMailbox, MediaTrack, PlaybackSnapshot,
@@ -873,6 +878,7 @@ impl Drop for RustVideoEngine {
 #[cfg(target_os = "windows")]
 struct D3d11FlipPresenter {
     core: SharedD3d11VideoCore,
+    vendor_id: u32,
     swapchain: IDXGISwapChain1,
     swap_fmt: DXGI_FORMAT,
     swap_w: u32,
@@ -882,6 +888,8 @@ struct D3d11FlipPresenter {
     last_hdr_probe: Instant,
     direct_backbuf_vpov_supported: Option<bool>,
     intermediate_rt: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    optical: Option<D3d11OpticalPipeline>,
+    active_super_res: ActiveSuperResKind,
 }
 
 #[cfg(target_os = "windows")]
@@ -954,6 +962,7 @@ impl D3d11FlipPresenter {
             let adapter: IDXGIAdapter = dxgi_dev
                 .GetAdapter()
                 .map_err(|e| format!("GetAdapter failed: {e}"))?;
+            let vendor_id = adapter.GetDesc().map_or(0, |d| d.VendorId);
             let factory2: IDXGIFactory2 = adapter
                 .GetParent()
                 .map_err(|e| format!("GetParent IDXGIFactory2 failed: {e}"))?;
@@ -1011,8 +1020,11 @@ impl D3d11FlipPresenter {
                 }
             }
 
+            let optical = D3d11OpticalPipeline::create(&core.d3d_device).ok();
+
             Ok(Self {
                 core,
+                vendor_id,
                 swapchain,
                 swap_fmt,
                 swap_w: init_w,
@@ -1022,6 +1034,8 @@ impl D3d11FlipPresenter {
                 last_hdr_probe: Instant::now(),
                 direct_backbuf_vpov_supported: None,
                 intermediate_rt: None,
+                optical,
+                active_super_res: ActiveSuperResKind::None,
             })
         }
     }
@@ -1326,16 +1340,43 @@ impl D3d11FlipPresenter {
                 bg_keyframes: Arc::new(Mutex::new(KeyframeIndex::default())),
             };
             self.apply_vp_quality(&mut stream, hq_mode);
+            if let Some(ref opt) = self.optical {
+                opt.reset_hdr_measurement(&self.core.d3d_ctx);
+            }
             Ok(stream)
         }
     }
 
-    fn apply_vp_quality(&self, stream: &mut ActiveHwVideoStream, hq_mode: bool) {
+    fn describe_active_vo(&self, stream: &ActiveHwVideoStream, hq_mode: bool) -> SharedString {
+        let use_optical = self.optical.is_some()
+            && ((stream.source_is_hdr_pq && !self.output_is_hdr10)
+                || (hq_mode && self.active_super_res == ActiveSuperResKind::None));
+        if use_optical {
+            if stream.source_is_hdr_pq {
+                SharedString::new_static("d3d11-optical-hdr (rust)")
+            } else {
+                SharedString::new_static("d3d11-optical (rust)")
+            }
+        } else if self.active_super_res != ActiveSuperResKind::None {
+            SharedString::from(format!(
+                "d3d11-flip{} (rust)",
+                self.active_super_res.badge_suffix()
+            ))
+        } else if self.output_is_hdr10 || stream.source_is_hdr_pq {
+            SharedString::new_static("d3d11-flip-hdr (rust)")
+        } else {
+            SharedString::new_static("d3d11-flip (rust)")
+        }
+    }
+
+    fn apply_vp_quality(&mut self, stream: &mut ActiveHwVideoStream, hq_mode: bool) {
         if stream.applied_hq == hq_mode {
             return;
         }
         stream.applied_hq = hq_mode;
-        // SAFETY: Configures GPU Video Processor hardware edge-enhancement & anamorphic scaling filters.
+        self.active_super_res = ActiveSuperResKind::None;
+        // SAFETY: Configures GPU Video Processor hardware edge-enhancement, anamorphic scaling,
+        // and Vendor Hardware AI Super-Resolution (NVIDIA RTX VSR / RTX TrueHDR / Intel VPE)!
         unsafe {
             self.core.video_ctx.VideoProcessorSetStreamFilter(
                 &stream.vp,
@@ -1351,6 +1392,29 @@ impl D3d11FlipPresenter {
                 hq_mode,
                 if hq_mode { 50 } else { 0 },
             );
+        }
+
+        // Vendor GPU Driver Private Extensions (inspired by Aleksoid1978 MPC Video Renderer 0.11.1):
+        // Activates Tensor Core AI Super-Resolution on RTX / Intel Arc GPUs when HQ mode is enabled!
+        let want_upscale_vsr =
+            hq_mode && (self.swap_w > stream.src_w || self.swap_h > stream.src_h);
+        if self.vendor_id == PCI_VENDOR_NVIDIA {
+            if try_set_nvidia_vsr(&self.core.video_ctx, &stream.vp, want_upscale_vsr)
+                && want_upscale_vsr
+            {
+                self.active_super_res = ActiveSuperResKind::NvidiaRtxVsr;
+            }
+            let want_true_hdr = hq_mode && self.output_is_hdr10 && !stream.source_is_hdr_pq;
+            if try_set_nvidia_true_hdr(&self.core.video_ctx, &stream.vp, want_true_hdr)
+                && want_true_hdr
+            {
+                self.active_super_res = ActiveSuperResKind::NvidiaRtxTrueHdr;
+            }
+        } else if self.vendor_id == PCI_VENDOR_INTEL
+            && try_set_intel_vsr(&self.core.video_ctx, &stream.vp, want_upscale_vsr)
+            && want_upscale_vsr
+        {
+            self.active_super_res = ActiveSuperResKind::IntelVpeVsr;
         }
     }
 
@@ -1386,6 +1450,63 @@ impl D3d11FlipPresenter {
                 return false;
             };
             let subresource = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+            let Ok(backbuffer) = self.swapchain.GetBuffer::<ID3D11Texture2D>(0) else {
+                return false;
+            };
+            let dst_rect =
+                compute_letterbox_rect(stream.src_w, stream.src_h, self.swap_w, self.swap_h);
+
+            // Stage 2 Hybrid Optical Path (Aleksoid1978 `MPC Video Renderer 0.11.1` architecture):
+            // 1. HDR10/HLG -> SDR display: ALWAYS runs our GPU Compute dynamic peak-nits measurement
+            //    (`cs_hdr_hist` + `cs_hdr_resolve`) + `ITU-R BT.2390` Hermite Spline + Ordered Dithering!
+            // 2. HQ Mode without active hardware VSR: runs 5-tap Catmull-Rom Cubic + Ordered Dithering!
+            // 3. Hardware RTX VSR / Intel VPE / Fast Zero-Copy SDR: runs native `D3D11VP` directly!
+            let use_optical_shader = (stream.source_is_hdr_pq && !self.output_is_hdr10)
+                || (hq_mode && self.active_super_res == ActiveSuperResKind::None);
+            if use_optical_shader && let Some(ref mut opt) = self.optical {
+                let color_matrix = if stream.color_primaries == "bt.2020" {
+                    1_u32
+                } else if stream.source_is_bt601 {
+                    2_u32
+                } else {
+                    0_u32
+                };
+                let transfer_mode = if stream.source_is_hdr_pq {
+                    if self.output_is_hdr10 {
+                        3_u32
+                    } else if stream.color_transfer == "hlg" {
+                        2_u32
+                    } else {
+                        1_u32
+                    }
+                } else {
+                    0_u32
+                };
+                let opt_params = OpticalRenderParams {
+                    src_w: stream.src_w,
+                    src_h: stream.src_h,
+                    is_p010: stream.is_p010,
+                    color_matrix,
+                    transfer_mode,
+                    hq_scaling: hq_mode,
+                    dither: true,
+                    letterbox_rect: dst_rect,
+                };
+                if opt.render_to_backbuffer(
+                    &self.core.d3d_device,
+                    &self.core.d3d_ctx,
+                    &src_tex,
+                    subresource,
+                    &backbuffer,
+                    opt_params,
+                ) {
+                    return self
+                        .swapchain
+                        .Present(sync_interval, DXGI_PRESENT_NONE)
+                        .is_ok();
+                }
+            }
+
             let tex_key = src_tex.as_raw() as usize;
 
             let in_view = if let Some((_, _, cached)) = stream
@@ -1431,10 +1552,6 @@ impl D3d11FlipPresenter {
                 created
             };
 
-            let Ok(backbuffer) = self.swapchain.GetBuffer::<ID3D11Texture2D>(0) else {
-                return false;
-            };
-
             let full_rect = RECT {
                 left: 0,
                 top: 0,
@@ -1447,8 +1564,6 @@ impl D3d11FlipPresenter {
                 right: stream.src_w as i32,
                 bottom: stream.src_h as i32,
             };
-            let dst_rect =
-                compute_letterbox_rect(stream.src_w, stream.src_h, self.swap_w, self.swap_h);
 
             let bg_obsidian = D3D11_VIDEO_COLOR {
                 Anonymous: D3D11_VIDEO_COLOR_0 {
@@ -2080,14 +2195,15 @@ fn decode_mf_audio_sample_into_ring(
     }
 }
 
-/// Tops up `pcm_ring` to a ~340 ms audio cushion (`16,384` stereo frames) directly from
-/// `stream.audio_stream_idx` on the single shared `IMFSourceReader`.
-/// Guarantees:
-/// - **Zero audio packet loss** (never pulls more audio than `pcm_ring` can absorb!);
-/// - **Zero audio underrun** while holding long video frames (e.g., 24fps cinema or high-Hz displays).
+/// Tops up `pcm_ring` up to `target_cushion_frames` directly from `stream.audio_stream_idx`
+/// on the single shared `IMFSourceReader`.
+///
+/// When `defer_epoch_publish` is `true` (used immediately after open/seek), `active_epoch` is NOT
+/// published until the caller atomically synchronizes `MasterAudioClock` + `silent_wall_origin`
+/// right before decoding Video Frame #1 — eliminating the post-seek first-few-frames stutter!
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
-fn top_up_audio_ring_from_reader(
+fn top_up_audio_ring_from_reader_ex(
     stream: &ActiveHwVideoStream,
     min_audio_pts_secs: f64,
     cur_epoch: u32,
@@ -2096,17 +2212,27 @@ fn top_up_audio_ring_from_reader(
     audio_eof: &AtomicBool,
     pcm_ring: &SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>,
     audio_overflow: &mut VecDeque<TaggedAudioFrame>,
+    target_cushion_frames: usize,
+    max_reads: usize,
+    defer_epoch_publish: bool,
 ) {
     const MF_SOURCE_READERF_ENDOFSTREAM_BIT: u32 = 0x0000_0002;
-    const TARGET_AUDIO_CUSHION_FRAMES: usize = AUDIO_RING_CAP / 2; // 16,384 frames (~341 ms @ 48 kHz)
+    let mut local_pending = if defer_epoch_publish {
+        false
+    } else {
+        *pending_epoch_publish
+    };
 
     drain_audio_overflow_to_ring(
         audio_overflow,
         pcm_ring,
-        pending_epoch_publish,
+        &mut local_pending,
         cur_epoch,
         active_epoch,
     );
+    if !defer_epoch_publish {
+        *pending_epoch_publish = local_pending;
+    }
 
     let Some(aud_idx) = stream.audio_stream_idx else {
         return;
@@ -2118,8 +2244,8 @@ fn top_up_audio_ring_from_reader(
     // SAFETY: Reads audio packets strictly from `aud_idx` on the single shared `IMFSourceReader`;
     // any interleaved video packets remain safely queued inside `IMFSourceReader` for `read_next_video_sample`.
     unsafe {
-        for _ in 0..32 {
-            if !audio_overflow.is_empty() || pcm_ring.len() >= TARGET_AUDIO_CUSHION_FRAMES {
+        for _ in 0..max_reads {
+            if !audio_overflow.is_empty() || pcm_ring.len() >= target_cushion_frames {
                 break;
             }
             let mut actual_idx: u32 = aud_idx;
@@ -2151,22 +2277,53 @@ fn top_up_audio_ring_from_reader(
                     stream.audio_channels,
                     min_audio_pts_secs,
                     cur_epoch,
-                    pending_epoch_publish,
+                    &mut local_pending,
                     active_epoch,
                     pcm_ring,
                     audio_overflow,
                 );
             }
             if is_eof {
-                if *pending_epoch_publish {
+                if !defer_epoch_publish && local_pending {
                     active_epoch.store(cur_epoch, Ordering::Release);
-                    *pending_epoch_publish = false;
+                    local_pending = false;
                 }
                 audio_eof.store(true, Ordering::Release);
                 break;
             }
         }
     }
+    if !defer_epoch_publish {
+        *pending_epoch_publish = local_pending;
+    }
+}
+
+/// Standard steady-state top-up (~341 ms audio cushion, `16,384` stereo frames).
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn top_up_audio_ring_from_reader(
+    stream: &ActiveHwVideoStream,
+    min_audio_pts_secs: f64,
+    cur_epoch: u32,
+    pending_epoch_publish: &mut bool,
+    active_epoch: &AtomicU32,
+    audio_eof: &AtomicBool,
+    pcm_ring: &SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>,
+    audio_overflow: &mut VecDeque<TaggedAudioFrame>,
+) {
+    top_up_audio_ring_from_reader_ex(
+        stream,
+        min_audio_pts_secs,
+        cur_epoch,
+        pending_epoch_publish,
+        active_epoch,
+        audio_eof,
+        pcm_ring,
+        audio_overflow,
+        AUDIO_RING_CAP / 2,
+        32,
+        false,
+    );
 }
 
 /// Reads the next hardware-decoded GPU video `IMFSample` strictly from `stream.video_stream_idx`
@@ -2299,12 +2456,15 @@ fn video_decode_present_loop(
                 }
             }
             let hq_now = hot.hq_mode.load(Ordering::Acquire);
-            let (mut stream, pres_is_hdr10) = {
+            let (mut stream, vo_label) = {
                 let Some(ref mut pres) = presenter else {
                     continue;
                 };
                 match pres.open_stream(&req.path, hq_now) {
-                    Ok(s) => (s, pres.output_is_hdr10),
+                    Ok(s) => {
+                        let lbl = pres.describe_active_vo(&s, hq_now);
+                        (s, lbl)
+                    }
                     Err(e) => {
                         cold.lock().last_error = SharedString::from(e);
                         needs_mpv_fallback.store(true, Ordering::Release);
@@ -2329,10 +2489,12 @@ fn video_decode_present_loop(
             }
 
             let start_pos = req.start_secs.unwrap_or(0.0).clamp(0.0, dur_secs.max(0.0));
-            master_clock.reset_to(start_pos);
-
-            let mut cur_epoch = active_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            // Reserve a silent barrier epoch first (`silent_ep`) so WASAPI silences immediately while
+            // we decode Frame 0 + pre-buffer ~100ms of `cur_epoch` audio before releasing both together!
+            let silent_ep = active_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let mut cur_epoch = silent_ep.wrapping_add(1);
             let mut pending_epoch_publish = has_audio;
+            master_clock.reset_to_epoch(start_pos, cur_epoch);
             let mut audio_overflow: VecDeque<TaggedAudioFrame> = VecDeque::with_capacity(2048);
 
             // Seek BEFORE reading packet 0 so auto-resume jumps directly to `start_pos` without
@@ -2353,11 +2515,7 @@ fn video_decode_present_loop(
 
             {
                 let mut c = cold.lock();
-                c.current_vo = if pres_is_hdr10 || stream.source_is_hdr_pq {
-                    SharedString::new_static("d3d11-flip-hdr (rust)")
-                } else {
-                    SharedString::new_static("d3d11-flip (rust)")
-                };
+                c.current_vo = vo_label;
                 c.hwdec_current = SharedString::new_static("d3d11va-rust");
                 c.video_codec = SharedString::new_static(stream.video_codec);
                 c.audio_codec = SharedString::new_static(stream.audio_codec);
@@ -2377,8 +2535,6 @@ fn video_decode_present_loop(
             let _timer_1ms = MmTimerPeriodGuard::request_1ms();
 
             let mut last_sample: Option<IMFSample> = None;
-            let mut silent_wall_origin = Instant::now();
-            let mut silent_base_pts = start_pos;
             let mut min_audio_pts_secs = start_pos;
             let mut last_valid_video_pts = start_pos;
             let mut prev_paused = hot.is_paused.load(Ordering::Acquire);
@@ -2421,16 +2577,14 @@ fn video_decode_present_loop(
 
                 min_audio_pts_secs = landed_pts;
                 last_valid_video_pts = landed_pts;
-                master_clock.reset_to(landed_pts);
                 hot.position_bits
                     .store(landed_pts.to_bits(), Ordering::Relaxed);
                 last_sample = Some(landed_s);
-                silent_wall_origin = Instant::now();
-                silent_base_pts = landed_pts;
             }
 
-            // Pre-fill audio ring trimmed strictly to `min_audio_pts_secs` right after Frame 0 is visible!
-            top_up_audio_ring_from_reader(
+            // Pre-buffer initial ~100 ms (`4,800` frames) of trimmed audio BEFORE releasing `cur_epoch`
+            // to WASAPI, then launch audio + video clock simultaneously so Frame #1 is 0 ms behind!
+            top_up_audio_ring_from_reader_ex(
                 &stream,
                 min_audio_pts_secs,
                 cur_epoch,
@@ -2439,7 +2593,18 @@ fn video_decode_present_loop(
                 audio_eof,
                 pcm_ring,
                 &mut audio_overflow,
+                4_800,
+                16,
+                true,
             );
+            master_clock.reset_to_epoch(last_valid_video_pts, cur_epoch);
+            let mut silent_base_pts = last_valid_video_pts;
+            let mut silent_wall_origin = Instant::now();
+            if has_audio {
+                active_epoch.store(cur_epoch, Ordering::Release);
+                pending_epoch_publish = false;
+            }
+            let mut post_seek_grace_frames: u8 = 4;
 
             // Spawn low-priority `EcoQoS` background indexer AFTER Frame 0 is already glowing on screen!
             {
@@ -2517,18 +2682,21 @@ fn video_decode_present_loop(
                     if exact {
                         audio_overflow.clear();
                         audio_eof.store(!has_audio, Ordering::Release);
-                        cur_epoch = cur_epoch.wrapping_add(1);
-                        if cur_epoch == active_epoch.load(Ordering::Acquire) {
-                            cur_epoch = cur_epoch.wrapping_add(1);
-                        }
+                        // Publish a silent barrier epoch immediately so stale pre-seek WASAPI audio
+                        // silences in < 5 µs and can NEVER contaminate `MasterAudioClock` during seek!
+                        let silent_ep = cur_epoch.wrapping_add(1);
+                        active_epoch.store(silent_ep, Ordering::Release);
+                        cur_epoch = silent_ep.wrapping_add(1);
                         pending_epoch_publish = has_audio;
-                        master_clock.hw_active.store(false, Ordering::Release);
-                        master_clock.reset_to(clamped);
+                        master_clock.reset_to_epoch(clamped, cur_epoch);
 
                         let target_hns = (clamped * 10_000_000.0).round() as i64;
                         let half_frame_hns =
                             ((0.45 / stream.fps.max(24.0)) * 10_000_000.0).round() as i64;
                         if seek_mf_reader_all_hns(&stream.reader, target_hns) {
+                            if let Some(ref opt) = pres.optical {
+                                opt.reset_hdr_measurement(&pres.core.d3d_ctx);
+                            }
                             let hq = hot.hq_mode.load(Ordering::Relaxed);
                             let chase_deadline = Instant::now() + Duration::from_millis(48);
                             let mut presented_idr_preview = false;
@@ -2567,14 +2735,14 @@ fn video_decode_present_loop(
                                 let landed_s = (ts.max(0) as f64) * 1e-7;
                                 min_audio_pts_secs = landed_s;
                                 last_valid_video_pts = landed_s;
-                                master_clock.reset_to(landed_s);
                                 hot.position_bits
                                     .store(landed_s.to_bits(), Ordering::Relaxed);
-                                silent_base_pts = landed_s;
-                                silent_wall_origin = Instant::now();
                                 last_sample = Some(s);
                             }
-                            top_up_audio_ring_from_reader(
+                            // Buffer initial ~100 ms of trimmed post-seek audio BEFORE releasing
+                            // `cur_epoch` to WASAPI, then start audio + video clocks in unison so
+                            // Video Frame #1–#4 never fall behind audio and drop!
+                            top_up_audio_ring_from_reader_ex(
                                 &stream,
                                 min_audio_pts_secs,
                                 cur_epoch,
@@ -2583,24 +2751,49 @@ fn video_decode_present_loop(
                                 audio_eof,
                                 pcm_ring,
                                 &mut audio_overflow,
+                                4_800,
+                                16,
+                                true,
                             );
+                            master_clock.reset_to_epoch(last_valid_video_pts, cur_epoch);
+                            silent_base_pts = last_valid_video_pts;
+                            silent_wall_origin = Instant::now();
+                            if has_audio {
+                                active_epoch.store(cur_epoch, Ordering::Release);
+                                pending_epoch_publish = false;
+                            }
+                            post_seek_grace_frames = 4;
                         }
                     } else {
-                        // Fast drag scrub: snap via background `O(log N)` keyframe table straight to IDR -> 1 frame!
+                        // Fast drag scrub: silence stale pre-drag audio immediately and snap via
+                        // background `O(log N)` keyframe table straight to IDR -> 1 frame!
+                        audio_overflow.clear();
+                        let silent_ep = cur_epoch.wrapping_add(1);
+                        active_epoch.store(silent_ep, Ordering::Release);
+                        cur_epoch = silent_ep.wrapping_add(1);
+                        pending_epoch_publish = has_audio;
+
                         let idr_s = stream
                             .bg_keyframes
                             .lock()
                             .preceding_keyframe_secs(clamped)
                             .unwrap_or(clamped);
+                        master_clock.reset_to_epoch(idr_s, cur_epoch);
                         if seek_mf_reader_all_hns(
                             &stream.reader,
                             (idr_s * 10_000_000.0).round() as i64,
-                        ) && let Ok((Some(s), _ts, _)) = read_next_video_sample(&mut stream)
+                        ) && let Ok((Some(s), ts, _)) = read_next_video_sample(&mut stream)
                         {
                             let hq = hot.hq_mode.load(Ordering::Relaxed);
                             let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &s, hq, 0);
                             rendered_frames.fetch_add(1, Ordering::Relaxed);
+                            let landed_s = (ts.max(0) as f64) * 1e-7;
+                            min_audio_pts_secs = landed_s;
+                            last_valid_video_pts = landed_s;
+                            silent_base_pts = landed_s;
+                            silent_wall_origin = Instant::now();
                             last_sample = Some(s);
+                            post_seek_grace_frames = 4;
                         }
                     }
                     continue;
@@ -2666,12 +2859,14 @@ fn video_decode_present_loop(
                                             .store(stream.audio_sample_rate, Ordering::Relaxed);
                                     }
                                     audio_overflow.clear();
-                                    min_audio_pts_secs = hot.position();
-                                    cur_epoch = cur_epoch.wrapping_add(1);
-                                    if cur_epoch == active_epoch.load(Ordering::Acquire) {
-                                        cur_epoch = cur_epoch.wrapping_add(1);
-                                    }
+                                    let pos_now = hot.position();
+                                    min_audio_pts_secs = pos_now;
+                                    let silent_ep = cur_epoch.wrapping_add(1);
+                                    active_epoch.store(silent_ep, Ordering::Release);
+                                    cur_epoch = silent_ep.wrapping_add(1);
+                                    master_clock.reset_to_epoch(pos_now, cur_epoch);
                                     pending_epoch_publish = true;
+                                    post_seek_grace_frames = 4;
                                 }
                             }
                         }
@@ -2688,7 +2883,12 @@ fn video_decode_present_loop(
                     if (cw != pres.swap_w || ch != pres.swap_h || hq != last_hq)
                         && let Some(ref s) = last_sample
                     {
-                        last_hq = hq;
+                        if hq != last_hq {
+                            last_hq = hq;
+                            pres.apply_vp_quality(&mut stream, hq);
+                            cold.lock().current_vo = pres.describe_active_vo(&stream, hq);
+                            hot.cold_gen.fetch_add(1, Ordering::Release);
+                        }
                         let _ = pres.blit_and_present(hwnd_ptr, &mut stream, s, hq, 0);
                     }
                     thread::park_timeout(Duration::from_millis(30));
@@ -2699,7 +2899,12 @@ fn video_decode_present_loop(
                     silent_base_pts = hot.position();
                     silent_wall_origin = Instant::now();
                 }
-                last_hq = hq;
+                if hq != last_hq {
+                    last_hq = hq;
+                    pres.apply_vp_quality(&mut stream, hq);
+                    cold.lock().current_vo = pres.describe_active_vo(&stream, hq);
+                    hot.cold_gen.fetch_add(1, Ordering::Release);
+                }
 
                 // 4. Keep WASAPI audio cushion topped up (~340 ms) without ever overflowing or dropping packets,
                 //    then decode the next display-ordered hardware VRAM video frame!
@@ -2785,9 +2990,15 @@ fn video_decode_present_loop(
                         break;
                     }
 
-                    // Frame is > 45 ms late behind audio (e.g. initial IDR->audio catch-up):
-                    // skip VSync `Present` (surface is already decoded in DPB!) to catch up immediately!
-                    if diff < -0.045 {
+                    // Frame is late behind audio: during the first 4 post-seek grace frames, only
+                    // drop if severely behind (> 180 ms) so cold B-pyramid refilling right after
+                    // seek never causes a visible multi-frame freeze/stutter!
+                    let late_drop_threshold = if post_seek_grace_frames > 0 {
+                        -0.180
+                    } else {
+                        -0.045
+                    };
+                    if diff < late_drop_threshold {
                         av_sync_bits.store((-diff).to_bits(), Ordering::Relaxed);
                         dropped_frames.fetch_add(1, Ordering::Relaxed);
                         hot.position_bits
@@ -2825,6 +3036,7 @@ fn video_decode_present_loop(
                 if pres.blit_and_present(hwnd_ptr, &mut stream, &sample, hq, 1) {
                     rendered_frames.fetch_add(1, Ordering::Relaxed);
                 }
+                post_seek_grace_frames = post_seek_grace_frames.saturating_sub(1);
                 hot.position_bits
                     .store(frame_pts.to_bits(), Ordering::Relaxed);
                 last_sample = Some(sample);

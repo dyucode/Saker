@@ -585,6 +585,8 @@ impl MpvEngine {
             // Use `default` so Two-Tier seek flags (`absolute+keyframes` during fast drag vs
             // `absolute+exact` on settle / micro-scrub) execute without global forced P/B decode stalls!
             lib.set_option_cstr(handle, c"hr-seek", c"default");
+            // Prevent libmpv from visibly dropping the first 2–5 frames right after exact seek settle!
+            lib.set_option_cstr(handle, c"hr-seek-framedrop", c"no");
             lib.set_option_cstr(handle, c"audio-pitch-correction", c"yes");
             lib.set_option_cstr(handle, c"sub-auto", c"fuzzy");
             lib.set_option_cstr(

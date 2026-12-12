@@ -16,11 +16,218 @@
 use crate::mmap_io::{ReadOnlyMmap, is_local_fixed_drive};
 use crate::player::ChapterItem;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_SAMPLES_PER_TRACK: usize = 2_000_000;
 const MAX_KEYFRAMES: usize = 131_072;
+/// `2 × 256 KiB` sliding dual-buffer size matching MPC-BE `CBaseSplitterFile`'s ping-pong cache.
+pub const PING_PONG_CACHE_BYTES: usize = 256 * 1024;
+
+struct CacheWindow {
+    start: u64,
+    len: usize,
+    buf: Vec<u8>,
+}
+
+impl CacheWindow {
+    fn new(cap: usize) -> Self {
+        Self {
+            start: 0,
+            len: 0,
+            buf: vec![0_u8; cap],
+        }
+    }
+
+    #[inline]
+    fn contains(&self, pos: u64) -> bool {
+        self.len > 0 && pos >= self.start && pos < self.start.saturating_add(self.len as u64)
+    }
+
+    #[inline]
+    fn slice_from(&self, pos: u64) -> &[u8] {
+        let off = (pos - self.start) as usize;
+        &self.buf[off..self.len]
+    }
+}
+
+/// Stage 2 (`CBaseSplitterFile` Rust port): `2 × 256 KiB` Ping-Pong Dual Sliding Cache Reader
+/// with `Arc<AtomicU64>` lock-free instant cancellation (`io::ErrorKind::Interrupted`).
+///
+/// - **Zero allocations after construction**: crossing a `256 KiB` window swaps `cur` & `prev`
+///   in `O(1)` (`std::mem::swap`) so backward seeks inside the preceding `256 KiB` hit RAM with
+///   **`0` `ReadFile` / SMB syscalls**!
+/// - **Instant seek/close cancel**: bumping the shared `cancel_gen` atomic aborts any in-flight
+///   sequential parsing loop before the next backend read.
+pub struct PingPongReader<R: Read + Seek> {
+    inner: R,
+    file_len: u64,
+    pos: u64,
+    cur: CacheWindow,
+    prev: CacheWindow,
+    cancel_gen: Option<Arc<AtomicU64>>,
+    expected_gen: u64,
+    backend_reads: u64,
+    cache_hits: u64,
+}
+
+impl<R: Read + Seek> PingPongReader<R> {
+    pub fn new(inner: R) -> io::Result<Self> {
+        Self::with_capacity_and_cancel(inner, PING_PONG_CACHE_BYTES, None)
+    }
+
+    pub fn with_cancel(inner: R, cancel_gen: Arc<AtomicU64>) -> io::Result<Self> {
+        Self::with_capacity_and_cancel(inner, PING_PONG_CACHE_BYTES, Some(cancel_gen))
+    }
+
+    pub fn with_capacity_and_cancel(
+        mut inner: R,
+        window_bytes: usize,
+        cancel_gen: Option<Arc<AtomicU64>>,
+    ) -> io::Result<Self> {
+        let cap = window_bytes.max(4096);
+        let file_len = inner.seek(SeekFrom::End(0))?;
+        inner.seek(SeekFrom::Start(0))?;
+        let expected_gen = cancel_gen.as_ref().map_or(0, |g| g.load(Ordering::Acquire));
+        Ok(Self {
+            inner,
+            file_len,
+            pos: 0,
+            cur: CacheWindow::new(cap),
+            prev: CacheWindow::new(cap),
+            cancel_gen,
+            expected_gen,
+            backend_reads: 0,
+            cache_hits: 0,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn position(&self) -> u64 {
+        self.pos
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn backend_reads(&self) -> u64 {
+        self.backend_reads
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+
+    #[inline]
+    fn check_cancelled(&self) -> io::Result<()> {
+        if let Some(ref cancel) = self.cancel_gen
+            && cancel.load(Ordering::Acquire) != self.expected_gen
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "PingPongReader cancelled by atomic generation bump",
+            ));
+        }
+        Ok(())
+    }
+
+    fn refill_at(&mut self, offset: u64) -> io::Result<usize> {
+        self.check_cancelled()?;
+        // Preserve the current hot window in `prev` via O(1) pointer swap (`0` memcpy, `0` alloc).
+        if self.cur.len > 0 {
+            std::mem::swap(&mut self.prev, &mut self.cur);
+        }
+        self.inner.seek(SeekFrom::Start(offset))?;
+        self.cur.start = offset;
+        self.cur.len = 0;
+
+        let cap = self.cur.buf.len();
+        let max_want = (self.file_len.saturating_sub(offset) as usize).min(cap);
+        let mut total = 0_usize;
+        while total < max_want {
+            self.check_cancelled()?;
+            match self.inner.read(&mut self.cur.buf[total..max_want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    self.backend_reads += 1;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.cur.len = total;
+        Ok(total)
+    }
+}
+
+impl<R: Read + Seek> Read for PingPongReader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.check_cancelled()?;
+        if dst.is_empty() || self.pos >= self.file_len {
+            return Ok(0);
+        }
+
+        if self.cur.contains(self.pos) {
+            self.cache_hits += 1;
+            let src = self.cur.slice_from(self.pos);
+            let n = dst.len().min(src.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+
+        if self.prev.contains(self.pos) {
+            // Backward seek hit the previous 256 KiB window: O(1) swap makes it `cur` with 0 syscalls!
+            std::mem::swap(&mut self.cur, &mut self.prev);
+            self.cache_hits += 1;
+            let src = self.cur.slice_from(self.pos);
+            let n = dst.len().min(src.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+
+        let loaded = self.refill_at(self.pos)?;
+        if loaded == 0 {
+            return Ok(0);
+        }
+        let n = dst.len().min(loaded);
+        dst[..n].copy_from_slice(&self.cur.buf[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for PingPongReader<R> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        self.check_cancelled()?;
+        let base_i128: i128 = match style {
+            SeekFrom::Start(off) => i128::from(off),
+            SeekFrom::End(delta) => i128::from(self.file_len) + i128::from(delta),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+        };
+        if base_i128 < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        let target = u64::try_from(base_i128).unwrap_or(self.file_len);
+        self.pos = target;
+        Ok(self.pos)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemuxContainerKind {
@@ -2130,13 +2337,14 @@ fn probe_mkv_header_requires_compat(path: &str) -> bool {
     const ID_TRACKS: u64 = 0x1654_AE6B;
     const ID_CLUSTER: u64 = 0x1F43_B675;
 
-    let Ok(mut file) = File::open(path) else {
+    let Ok(raw_file) = File::open(path) else {
         return false;
     };
-    let Ok(file_len_u64) = file.seek(SeekFrom::End(0)) else {
+    let Ok(mut file) = PingPongReader::new(raw_file) else {
         return false;
     };
-    if file_len_u64 < 32 || file.seek(SeekFrom::Start(0)).is_err() {
+    let file_len_u64 = file.file_len();
+    if file_len_u64 < 32 {
         return false;
     }
     let file_len = usize::try_from(file_len_u64).unwrap_or(usize::MAX);
@@ -2271,12 +2479,13 @@ fn probe_mp4_header_requires_compat(path: &str) -> bool {
     } else {
         512 * 1024
     };
-    let Ok(mut file) = File::open(path) else {
+    let Ok(raw_file) = File::open(path) else {
         return false;
     };
-    let Ok(file_len) = file.seek(SeekFrom::End(0)) else {
+    let Ok(mut file) = PingPongReader::new(raw_file) else {
         return false;
     };
+    let file_len = file.file_len();
     let mut pos = 0_u64;
     while pos + 8 <= file_len {
         if file.seek(SeekFrom::Start(pos)).is_err() {
@@ -2454,5 +2663,61 @@ mod tests {
             return Err("NAS E04 (high).mp4 without subtitles must stay on pure-Rust fast-lane!");
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_ping_pong_reader_zero_syscall_backward_seek_and_atomic_cancel()
+    -> Result<(), &'static str> {
+        use std::io::Cursor;
+
+        // 768 KiB deterministic byte stream (3 full 256 KiB windows)
+        let total_len = 3 * PING_PONG_CACHE_BYTES;
+        let payload: Vec<u8> = (0..total_len)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let cancel_gen = Arc::new(AtomicU64::new(1));
+        let mut r =
+            PingPongReader::with_cancel(Cursor::new(payload.clone()), Arc::clone(&cancel_gen))
+                .map_err(|_| "PingPongReader::with_cancel failed")?;
+
+        // 1. Read across Window 0 -> Window 1 boundary (refills Window 0, then Window 1 -> 2 reads).
+        let mut buf = vec![0_u8; 4096];
+        r.read_exact(&mut buf)
+            .map_err(|_| "window 0 head read failed")?;
+        if buf.as_slice() != &payload[..4096] {
+            return Err("window 0 byte mismatch");
+        }
+        r.seek(SeekFrom::Start(PING_PONG_CACHE_BYTES as u64 + 1024))
+            .map_err(|_| "seek into window 1 failed")?;
+        r.read_exact(&mut buf).map_err(|_| "window 1 read failed")?;
+        let w1_start = PING_PONG_CACHE_BYTES + 1024;
+        if buf.as_slice() != &payload[w1_start..w1_start + 4096] {
+            return Err("window 1 byte mismatch");
+        }
+        let reads_after_two_windows = r.backend_reads();
+
+        // 2. Seek BACK into Window 0 (must hit `prev` in RAM with ZERO extra backend reads!)
+        r.seek(SeekFrom::Start(8192))
+            .map_err(|_| "backward seek into window 0 failed")?;
+        r.read_exact(&mut buf)
+            .map_err(|_| "window 0 cached read failed")?;
+        if buf.as_slice() != &payload[8192..8192 + 4096] {
+            return Err("cached window 0 byte mismatch");
+        }
+        if r.backend_reads() != reads_after_two_windows {
+            return Err(
+                "backward seek into prev 256 KiB window unexpectedly triggered backend I/O!",
+            );
+        }
+        if r.cache_hits() == 0 {
+            return Err("expected PingPongReader cache_hits > 0");
+        }
+
+        // 3. Bump atomic cancel generation -> immediate Interrupted error with zero backend I/O!
+        cancel_gen.fetch_add(1, Ordering::Release);
+        match r.read(&mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
+            _ => Err("expected io::ErrorKind::Interrupted after atomic cancel generation bump"),
+        }
     }
 }

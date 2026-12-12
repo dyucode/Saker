@@ -65,6 +65,7 @@ impl Default for TaggedAudioFrame {
 /// and the `saker-rust-vdec` 60/120fps D3D11 video presentation thread (`< ±1.5 ms` acoustic A-V sync).
 pub(crate) struct MasterAudioClock {
     origin: Instant,
+    epoch: AtomicU32,
     epoch_base_bits: AtomicU64,
     anchored_pts_bits: AtomicU64,
     anchored_mono_ns: AtomicU64,
@@ -76,6 +77,7 @@ impl MasterAudioClock {
     pub(crate) fn new() -> Self {
         Self {
             origin: Instant::now(),
+            epoch: AtomicU32::new(0),
             epoch_base_bits: AtomicU64::new(0.0_f64.to_bits()),
             anchored_pts_bits: AtomicU64::new(0.0_f64.to_bits()),
             anchored_mono_ns: AtomicU64::new(0),
@@ -90,9 +92,11 @@ impl MasterAudioClock {
     }
 
     #[inline]
-    pub(crate) fn reset_to(&self, pts_secs: f64) {
+    pub(crate) fn reset_to_epoch(&self, pts_secs: f64, epoch: u32) {
         let clamped = pts_secs.max(0.0);
         let now_ns = self.mono_ns();
+        self.epoch.store(epoch, Ordering::Release);
+        self.hw_active.store(false, Ordering::Release);
         self.epoch_base_bits
             .store(clamped.to_bits(), Ordering::Release);
         self.anchored_pts_bits
@@ -101,12 +105,23 @@ impl MasterAudioClock {
     }
 
     #[inline]
+    pub(crate) fn reset_to(&self, pts_secs: f64) {
+        let ep = self.epoch.load(Ordering::Acquire);
+        self.reset_to_epoch(pts_secs, ep);
+    }
+
+    #[inline]
     pub(crate) fn epoch_base_secs(&self) -> f64 {
         f64::from_bits(self.epoch_base_bits.load(Ordering::Acquire))
     }
 
+    /// Publishes an acoustic timestamp ONLY if `epoch` matches the active clock epoch,
+    /// preventing stale pre-seek WASAPI DMA callbacks from contaminating post-seek A-V sync!
     #[inline]
-    pub(crate) fn publish_heard_pts(&self, heard_secs: f64) {
+    pub(crate) fn publish_heard_pts(&self, heard_secs: f64, epoch: u32) {
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
         let now_ns = self.mono_ns();
         self.anchored_pts_bits
             .store(heard_secs.max(0.0).to_bits(), Ordering::Release);
@@ -1008,6 +1023,9 @@ fn open_symphonia_stream(path: &str) -> Result<OpenedAudioStream, String> {
 struct WasapiSession {
     client: windows::Win32::Media::Audio::IAudioClient,
     render: windows::Win32::Media::Audio::IAudioRenderClient,
+    audio_clock: Option<windows::Win32::Media::Audio::IAudioClock>,
+    clock_freq: u64,
+    total_written_dev_frames: u64,
     event_handle: windows::Win32::Foundation::HANDLE,
     buffer_frames: u32,
     device_rate: u32,
@@ -1015,6 +1033,90 @@ struct WasapiSession {
     channels: u32,
     exclusive: bool,
     requested_exclusive: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn query_wasapi_clock(
+    client: &windows::Win32::Media::Audio::IAudioClient,
+) -> (Option<windows::Win32::Media::Audio::IAudioClock>, u64) {
+    // SAFETY: `client` is an initialized active `IAudioClient`; querying `IAudioClock` +
+    // `GetFrequency` is a standard Core Audio read-only COM service query.
+    unsafe {
+        if let Ok(clk) = client.GetService::<windows::Win32::Media::Audio::IAudioClock>()
+            && let Ok(freq) = clk.GetFrequency()
+            && freq > 0
+        {
+            return (Some(clk), freq);
+        }
+    }
+    (None, 0)
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+fn query_qpc_100ns() -> Option<u128> {
+    let mut now = 0_i64;
+    let mut freq = 0_i64;
+    // SAFETY: Standard Win32 `QueryPerformanceCounter` / `QueryPerformanceFrequency` calls
+    // with valid mutable stack pointers.
+    unsafe {
+        windows::Win32::System::Performance::QueryPerformanceCounter(&raw mut now).ok()?;
+        windows::Win32::System::Performance::QueryPerformanceFrequency(&raw mut freq).ok()?;
+    }
+    if now <= 0 || freq <= 0 {
+        return None;
+    }
+    Some(((now as u128).saturating_mul(10_000_000)) / (freq as u128))
+}
+
+#[cfg(target_os = "windows")]
+fn compute_hardware_audio_delay_secs(
+    sess: &WasapiSession,
+    pad: u32,
+    avail: u32,
+    written_dev_frames: u32,
+    dev_rate: u32,
+    speed: f64,
+) -> f64 {
+    let fallback_buffered_s =
+        f64::from(pad.saturating_add(written_dev_frames)) / f64::from(dev_rate);
+    let buffered_s = if let Some(ref clk) = sess.audio_clock
+        && sess.clock_freq > 0
+    {
+        let mut hw_pos = 0_u64;
+        let mut qpc_100ns = 0_u64;
+        // SAFETY: `clk` is a valid `IAudioClock` obtained from the active `IAudioClient`;
+        // stack pointers are valid and properly aligned.
+        let pos_ok = unsafe { clk.GetPosition(&raw mut hw_pos, Some(&raw mut qpc_100ns)) }.is_ok();
+        if pos_ok && hw_pos > 0 {
+            let qpc_age_s = if qpc_100ns > 0
+                && let Some(now_100ns) = query_qpc_100ns()
+                && now_100ns >= u128::from(qpc_100ns)
+            {
+                ((now_100ns - u128::from(qpc_100ns)) as f64 * 1e-7).min(0.05)
+            } else {
+                0.0
+            };
+            let trailing_silence = u64::from(avail.saturating_sub(written_dev_frames));
+            let sample_dev_frame = sess
+                .total_written_dev_frames
+                .saturating_sub(trailing_silence);
+            let written_secs = (sample_dev_frame as f64) / f64::from(dev_rate);
+            let hw_played_secs = (hw_pos as f64 / sess.clock_freq as f64) + qpc_age_s;
+            let dma_buffered_s = written_secs - hw_played_secs;
+            let max_sane_s = (f64::from(sess.buffer_frames) / f64::from(dev_rate)) + 0.35;
+            if dma_buffered_s.is_finite() && (0.0..=max_sane_s).contains(&dma_buffered_s) {
+                dma_buffered_s
+            } else {
+                fallback_buffered_s
+            }
+        } else {
+            fallback_buffered_s
+        }
+    } else {
+        fallback_buffered_s
+    };
+    buffered_s * speed
 }
 
 #[cfg(target_os = "windows")]
@@ -1096,18 +1198,25 @@ fn open_wasapi_session(
                     && let Ok(buffer_frames) = client.GetBufferSize()
                     && let Ok(render) = client.GetService::<IAudioRenderClient>()
                 {
+                    let mut prefilled = 0_u64;
                     if let Ok(init_ptr) = render.GetBuffer(buffer_frames) {
                         std::ptr::write_bytes(
                             init_ptr,
                             0,
                             (buffer_frames as usize) * usize::from(block_align),
                         );
-                        let _ = render.ReleaseBuffer(buffer_frames, 0);
+                        if render.ReleaseBuffer(buffer_frames, 0).is_ok() {
+                            prefilled = u64::from(buffer_frames);
+                        }
                     }
+                    let (audio_clock, clock_freq) = query_wasapi_clock(&client);
                     if client.Start().is_ok() {
                         return Some(WasapiSession {
                             client,
                             render,
+                            audio_clock,
+                            clock_freq,
+                            total_written_dev_frames: prefilled,
                             event_handle,
                             buffer_frames,
                             device_rate: sample_rate,
@@ -1161,14 +1270,21 @@ fn open_wasapi_session(
                     && let Ok(buffer_frames) = client.GetBufferSize()
                     && let Ok(render) = client.GetService::<IAudioRenderClient>()
                 {
+                    let mut prefilled = 0_u64;
                     if let Ok(init_ptr) = render.GetBuffer(buffer_frames) {
                         std::ptr::write_bytes(init_ptr, 0, (buffer_frames as usize) * mix_align);
-                        let _ = render.ReleaseBuffer(buffer_frames, 0);
+                        if render.ReleaseBuffer(buffer_frames, 0).is_ok() {
+                            prefilled = u64::from(buffer_frames);
+                        }
                     }
+                    let (audio_clock, clock_freq) = query_wasapi_clock(&client);
                     if client.Start().is_ok() {
                         return Some(WasapiSession {
                             client,
                             render,
+                            audio_clock,
+                            clock_freq,
+                            total_written_dev_frames: prefilled,
                             event_handle,
                             buffer_frames,
                             device_rate: mix_rate,
@@ -1228,11 +1344,15 @@ fn open_wasapi_session(
             };
             // Per Microsoft WASAPI docs: pre-fill the full buffer with silence BEFORE `Start()`
             // in `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` mode so the DMA engine fires cleanly on period 0.
+            let mut prefilled = 0_u64;
             if let Ok(init_ptr) = render.GetBuffer(buffer_frames) {
                 let byte_len = (buffer_frames as usize) * usize::from(block_align);
                 std::ptr::write_bytes(init_ptr, 0, byte_len);
-                let _ = render.ReleaseBuffer(buffer_frames, 0);
+                if render.ReleaseBuffer(buffer_frames, 0).is_ok() {
+                    prefilled = u64::from(buffer_frames);
+                }
             }
+            let (audio_clock, clock_freq) = query_wasapi_clock(&client);
             if client.Start().is_err() {
                 let _ = windows::Win32::Foundation::CloseHandle(event_handle);
                 continue;
@@ -1240,6 +1360,9 @@ fn open_wasapi_session(
             return Some(WasapiSession {
                 client,
                 render,
+                audio_clock,
+                clock_freq,
+                total_written_dev_frames: prefilled,
                 event_handle,
                 buffer_frames,
                 device_rate: sample_rate,
@@ -1794,10 +1917,12 @@ pub(crate) fn wasapi_render_loop_shared<F>(
 
         // Skips any stale pre-seek frames in < 5 µs, stopping at Frame 0 of the active epoch!
         let latest_pts_cell = std::cell::Cell::new(last_popped_pts_secs);
+        let popped_epoch_cell = std::cell::Cell::new(seen_epoch);
         let pop_source_frame = |out: &mut [f32; 2]| -> bool {
             let target_ep = active_epoch.load(Ordering::Acquire);
             while let Some(f) = pcm_ring.try_pop() {
                 if f.epoch == target_ep {
+                    popped_epoch_cell.set(target_ep);
                     if f.pts_secs >= 0.0 {
                         latest_pts_cell.set(f.pts_secs);
                     }
@@ -1810,13 +1935,26 @@ pub(crate) fn wasapi_render_loop_shared<F>(
         };
 
         #[cfg(target_os = "windows")]
-        if let Some(ref sess) = session {
+        if let Some(ref mut sess) = session {
             // SAFETY: Waits on WASAPI hardware DMA event and fills exact available frames.
             let wait_ok = unsafe {
                 windows::Win32::System::Threading::WaitForSingleObject(sess.event_handle, 40)
             };
             if wait_ok.0 != 0 {
                 continue;
+            }
+            // Refresh epoch immediately after wakeup so seeks that fired while waiting flush
+            // resampler/WSOLA state BEFORE pulling the next DMA period!
+            let cur_ep_after_wait = active_epoch.load(Ordering::Acquire);
+            if cur_ep_after_wait != seen_epoch {
+                seen_epoch = cur_ep_after_wait;
+                resampler.reset();
+                wsola.reset();
+                epoch_source_secs = 0.0;
+                last_popped_pts_secs = -1.0;
+                latest_pts_cell.set(-1.0);
+                popped_epoch_cell.set(cur_ep_after_wait);
+                fade_in_rem = 128;
             }
             // SAFETY: Valid active `IAudioClient` and `IAudioRenderClient`.
             let pad = unsafe { sess.client.GetCurrentPadding() }.unwrap_or(sess.buffer_frames);
@@ -1894,7 +2032,11 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             last_popped_pts_secs = latest_pts_cell.get();
 
             // SAFETY: Releases the exact `avail` frames requested from `GetBuffer`.
-            let _ = unsafe { sess.render.ReleaseBuffer(avail, 0) };
+            if unsafe { sess.render.ReleaseBuffer(avail, 0) }.is_ok() {
+                sess.total_written_dev_frames = sess
+                    .total_written_dev_frames
+                    .saturating_add(u64::from(avail));
+            }
             if let Some(th) = decode_th {
                 th.unpark();
             }
@@ -1903,8 +2045,14 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 let delta_s = played_source_frames / f64::from(want_rate);
                 epoch_source_secs += delta_s;
                 if let Some(clk) = master_clock {
-                    let hw_delay_s =
-                        (f64::from(pad + written_dev_frames) / f64::from(dev_rate)) * speed;
+                    let hw_delay_s = compute_hardware_audio_delay_secs(
+                        sess,
+                        pad,
+                        avail,
+                        written_dev_frames,
+                        dev_rate,
+                        speed,
+                    );
                     let wsola_delay_s = if use_wsola {
                         (wsola.lookahead_device_frames() / f64::from(dev_rate)) * speed
                     } else {
@@ -1915,7 +2063,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                     } else {
                         (clk.epoch_base_secs() + epoch_source_secs - hw_delay_s).max(0.0)
                     };
-                    clk.publish_heard_pts(heard);
+                    clk.publish_heard_pts(heard, popped_epoch_cell.get());
                 }
                 if drives_position_and_eof {
                     let dur = hot.duration();
@@ -1930,7 +2078,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 } else {
                     clk.epoch_base_secs() + epoch_source_secs
                 };
-                clk.publish_heard_pts(paused_pts);
+                clk.publish_heard_pts(paused_pts, seen_epoch);
             }
 
             if drives_position_and_eof
@@ -1976,7 +2124,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                     } else {
                         clk.epoch_base_secs() + epoch_source_secs
                     };
-                    clk.publish_heard_pts(null_heard);
+                    clk.publish_heard_pts(null_heard, popped_epoch_cell.get());
                 }
                 if drives_position_and_eof {
                     let next_pos = hot.position() + delta_s;

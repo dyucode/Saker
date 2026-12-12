@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod artwork;
+#[cfg(target_os = "windows")]
+mod d3d11_optical;
 mod hw_thumbnailer;
 mod icons;
 mod keyframe_index;
