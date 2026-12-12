@@ -63,27 +63,39 @@ float sample_y_catmull_rom(float2 uv) {
     return saturate(sum / max(wsum, 1e-5));
 }
 
-// SMPTE ST.2084 PQ EOTF / Inverse EOTF
+// SMPTE ST.2084 PQ EOTF / Inverse EOTF using fast native `exp2(log2(x) * k)` ALU paths
+static const float PQ_M1     = 0.1593017578125;
+static const float PQ_INV_M1 = 6.277394636015326;
+static const float PQ_M2     = 78.84375;
+static const float PQ_INV_M2 = 0.012683313515655966;
+static const float PQ_C1     = 0.8359375;
+static const float PQ_C2     = 18.8515625;
+static const float PQ_C3     = 18.6875;
+
 float3 pq_eotf(float3 pq) {
-    const float m1 = 0.1593017578125;
-    const float m2 = 78.84375;
-    const float c1 = 0.8359375;
-    const float c2 = 18.8515625;
-    const float c3 = 18.6875;
-    float3 p = pow(max(pq, 0.0), 1.0 / m2);
-    float3 num = max(p - c1, 0.0);
-    float3 den = max(c2 - c3 * p, 1e-6);
-    return pow(num / den, 1.0 / m1); // Normalized [0..1] where 1.0 == 10,000 nits
+    float3 p = exp2(log2(max(pq, 1e-7)) * PQ_INV_M2);
+    float3 num = max(p - PQ_C1, 0.0);
+    float3 den = max(PQ_C2 - PQ_C3 * p, 1e-6);
+    float3 ratio = num / den;
+    return float3(
+        (ratio.x <= 1e-7) ? 0.0 : exp2(log2(ratio.x) * PQ_INV_M1),
+        (ratio.y <= 1e-7) ? 0.0 : exp2(log2(ratio.y) * PQ_INV_M1),
+        (ratio.z <= 1e-7) ? 0.0 : exp2(log2(ratio.z) * PQ_INV_M1)
+    ); // Normalized [0..1] where 1.0 == 10,000 nits
+}
+
+float pq_eotf_scalar(float pq) {
+    float p = exp2(log2(max(pq, 1e-7)) * PQ_INV_M2);
+    float num = max(p - PQ_C1, 0.0);
+    float den = max(PQ_C2 - PQ_C3 * p, 1e-6);
+    float ratio = num / den;
+    return (ratio <= 1e-7) ? 0.0 : exp2(log2(ratio) * PQ_INV_M1);
 }
 
 float pq_oetf_scalar(float lin_norm) {
-    const float m1 = 0.1593017578125;
-    const float m2 = 78.84375;
-    const float c1 = 0.8359375;
-    const float c2 = 18.8515625;
-    const float c3 = 18.6875;
-    float y = pow(max(lin_norm, 0.0), m1);
-    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+    float y = (lin_norm <= 1e-7) ? 0.0 : exp2(log2(lin_norm) * PQ_M1);
+    float base = (PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y);
+    return exp2(log2(max(base, 1e-7)) * PQ_M2);
 }
 
 // ARIB STD-B67 HLG Inverse OETF -> Scene Linear
@@ -118,7 +130,7 @@ float bt2390_eetf_scalar(float e1, float max_lum) {
 float3 linear_to_srgb(float3 c) {
     c = saturate(c);
     float3 lo = c * 12.92;
-    float3 hi = 1.055 * pow(max(c, 1e-7), 1.0 / 2.4) - 0.055;
+    float3 hi = 1.055 * exp2(log2(max(c, 0.0031308)) * 0.416666667) - 0.055;
     return float3(
         (c.x <= 0.0031308) ? lo.x : hi.x,
         (c.y <= 0.0031308) ? lo.y : hi.y,
@@ -214,7 +226,7 @@ float4 main(PSIn inp) : SV_TARGET {
         float e1 = saturate(luma_pq / max(max_pq_src, 1e-4));
         float e2 = bt2390_eetf_scalar(e1, max_lum);
         float mapped_pq = e2 * max_pq_src;
-        float mapped_nits = pq_eotf(float3(mapped_pq, mapped_pq, mapped_pq)).x * 10000.0;
+        float mapped_nits = pq_eotf_scalar(mapped_pq) * 10000.0;
         float scale = (mapped_nits / sdr_target_nits) / max(luma_norm * (10000.0 / sdr_target_nits), 1e-6);
 
         // Soft highlight desaturation as luminance approaches display ceiling

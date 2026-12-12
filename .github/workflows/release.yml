@@ -38,7 +38,7 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy, rustfmt, llvm-tools
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -56,9 +56,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: .\scripts\fetch-libmpv.ps1
 
-      - name: Build Saker Installer, Portable Archive & SHA256SUMS
+      - name: Build Saker Installer, Portable Archive & SHA256SUMS (2-Stage LLVM PGO)
         shell: pwsh
-        run: .\scripts\build-installer.ps1 -Version "${{ steps.ver.outputs.version }}"
+        run: .\scripts\build-installer.ps1 -Version "${{ steps.ver.outputs.version }}" -Pgo
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

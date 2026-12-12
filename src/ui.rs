@@ -4,7 +4,10 @@ use crate::player::{
     ChapterItem, MediaBackend, MediaTrack, MpvEngine, PlaybackSnapshot,
     find_matching_external_subtitles, scan_sibling_media,
 };
-use crate::ring_buffer::{TelemetryRing, format_timestamp_shared, format_timestamp_stack};
+use crate::ring_buffer::{
+    TelemetryRing, format_secs_2dp_stack, format_speed_shared, format_timestamp_shared,
+    format_timestamp_stack, format_u64_unit_stack,
+};
 use crate::rust_audio::RustAudioEngine;
 use crate::rust_video::RustVideoEngine;
 use crate::storage::{
@@ -14,8 +17,9 @@ use crate::storage::{
 };
 use crate::thumbnailer::ThumbnailEngine;
 use crate::updater::{
-    APP_VERSION, RELEASES_PAGE_URL, REPO_HOME_URL, UpdateCheckResult,
-    check_github_updates_blocking, open_external_url,
+    APP_VERSION, AvailableUpdate, RELEASES_PAGE_URL, REPO_HOME_URL, UpdateCheckResult,
+    UpdateDownloadEvent, check_github_updates_blocking, download_and_verify_update_blocking,
+    launch_silent_installer, open_external_url,
 };
 use crate::video_host::{
     NativeVideoHost, WakeSignal, bring_hwnd_to_front, format_local_stats_date, hide_hwnd_and_quit,
@@ -215,8 +219,70 @@ enum UpdateUiState {
     Idle,
     Checking,
     UpToDate(String),
-    Available { version: String, url: String },
+    Available(AvailableUpdate),
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        version: String,
+    },
+    Installing {
+        version: String,
+    },
     Offline(String),
+}
+
+struct CachedSubtitleCue {
+    lines: Vec<SharedString>,
+    align: crate::rust_subtitle::SubtitleAlign,
+    color_rgb: Option<u32>,
+    bold: bool,
+    italic: bool,
+}
+
+#[derive(Default)]
+struct CachedSubtitleLayout {
+    top: Vec<CachedSubtitleCue>,
+    mid: Vec<CachedSubtitleCue>,
+    bot: Vec<CachedSubtitleCue>,
+}
+
+impl CachedSubtitleLayout {
+    fn clear(&mut self) {
+        self.top.clear();
+        self.mid.clear();
+        self.bot.clear();
+    }
+
+    fn rebuild_from(&mut self, cues: &[crate::rust_subtitle::ActiveSubtitleCue]) {
+        self.clear();
+        for c in cues {
+            let lines: Vec<SharedString> = c
+                .text
+                .lines()
+                .map(|line| SharedString::from(line.to_string()))
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let item = CachedSubtitleCue {
+                lines,
+                align: c.align,
+                color_rgb: c.color_rgb,
+                bold: c.bold,
+                italic: c.italic,
+            };
+            if c.align.is_top() {
+                self.top.push(item);
+            } else if c.align.is_middle() {
+                self.mid.push(item);
+            } else {
+                self.bot.push(item);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,6 +385,9 @@ pub struct PlayerView {
 
     // Stage 3: Pure-Rust DirectWrite native subtitle overlay state (`0` wakeups when unchanged!)
     active_sub_cues: Vec<crate::rust_subtitle::ActiveSubtitleCue>,
+    sub_layout_cache: CachedSubtitleLayout,
+    chapter_suffixes: Vec<SharedString>,
+    cached_music_subtitle: (SharedString, SharedString, SharedString),
     last_sub_cue_gen: u64,
     last_sub_tracks_gen: u64,
 
@@ -477,6 +546,13 @@ impl PlayerView {
             ),
             pending_audio_reprobe: None,
             active_sub_cues: Vec::new(),
+            sub_layout_cache: CachedSubtitleLayout::default(),
+            chapter_suffixes: Vec::new(),
+            cached_music_subtitle: (
+                SharedString::new_static(""),
+                SharedString::new_static(""),
+                SharedString::new_static(""),
+            ),
             last_sub_cue_gen: 0,
             last_sub_tracks_gen: 0,
             display_ctrl: Arc::new(Mutex::new(crate::display_ctrl::DisplayController::new())),
@@ -664,7 +740,7 @@ impl PlayerView {
                                     }
                                 }
                             } else if !hot_audio {
-                                view.chapters = eng.query_chapters();
+                                view.set_chapters(eng.query_chapters());
                                 view.tracks = eng.query_tracks();
                             }
                             changed = true;
@@ -718,7 +794,7 @@ impl PlayerView {
                                 let (sub_cue_g, sub_tr_g) = eng.subtitle_state_gens();
                                 if sub_cue_g != view.last_sub_cue_gen {
                                     view.last_sub_cue_gen = sub_cue_g;
-                                    view.active_sub_cues = eng.active_subtitle_cues();
+                                    view.set_active_sub_cues(eng.active_subtitle_cues());
                                     changed = true;
                                 }
                                 if sub_tr_g != view.last_sub_tracks_gen {
@@ -727,7 +803,7 @@ impl PlayerView {
                                     changed = true;
                                 }
                             } else if !view.active_sub_cues.is_empty() {
-                                view.active_sub_cues.clear();
+                                view.clear_active_sub_cues();
                                 changed = true;
                             }
 
@@ -736,7 +812,7 @@ impl PlayerView {
                                 && view.snapshot.duration > 1.0
                                 && tick_count.is_multiple_of(4)
                             {
-                                view.chapters = eng.query_chapters();
+                                view.set_chapters(eng.query_chapters());
                                 view.tracks = eng.query_tracks();
                             }
 
@@ -1310,7 +1386,7 @@ impl PlayerView {
                                 let (cg, tg) = sub_eng.subtitle_state_gens();
                                 view.last_sub_cue_gen = cg;
                                 view.last_sub_tracks_gen = tg;
-                                view.active_sub_cues = sub_eng.active_subtitle_cues();
+                                view.set_active_sub_cues(sub_eng.active_subtitle_cues());
                                 cx.notify();
                             }
                         }
@@ -1321,9 +1397,9 @@ impl PlayerView {
             .detach();
         }
 
-        self.chapters.clear();
+        self.set_chapters(Vec::new());
         self.tracks.clear();
-        self.active_sub_cues.clear();
+        self.clear_active_sub_cues();
         self.last_sub_cue_gen = 0;
         self.last_sub_tracks_gen = 0;
         self.ab_loop_ui = None;
@@ -1525,8 +1601,32 @@ impl PlayerView {
         cx.notify();
     }
 
+    fn set_active_sub_cues(&mut self, cues: Vec<crate::rust_subtitle::ActiveSubtitleCue>) {
+        self.active_sub_cues = cues;
+        self.sub_layout_cache.rebuild_from(&self.active_sub_cues);
+    }
+
+    fn clear_active_sub_cues(&mut self) {
+        self.active_sub_cues.clear();
+        self.sub_layout_cache.clear();
+    }
+
+    fn set_chapters(&mut self, chapters: Vec<ChapterItem>) {
+        self.chapter_suffixes = chapters
+            .iter()
+            .map(|c| SharedString::from(format!("· {}", c.title)))
+            .collect();
+        self.chapters = chapters;
+    }
+
     fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
-        if self.update_state == UpdateUiState::Checking {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying { .. }
+                | UpdateUiState::Installing { .. }
+        ) {
             return;
         }
         self.update_state = UpdateUiState::Checking;
@@ -1555,14 +1655,110 @@ impl PlayerView {
                     view.update_scan_started_at = None;
                     view.update_state = match result {
                         UpdateCheckResult::UpToDate(v) => UpdateUiState::UpToDate(v),
-                        UpdateCheckResult::Available { version, url } => {
-                            UpdateUiState::Available { version, url }
-                        }
+                        UpdateCheckResult::Available(avail) => UpdateUiState::Available(avail),
                         UpdateCheckResult::Offline(err) => UpdateUiState::Offline(err),
                     };
                     cx.notify();
                 })
                 .await;
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_update_install(&mut self, avail: AvailableUpdate, cx: &mut Context<Self>) {
+        if !avail.supports_in_app_self_update() {
+            open_external_url(&avail.release_url);
+            return;
+        }
+        if matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying { .. }
+                | UpdateUiState::Installing { .. }
+        ) {
+            return;
+        }
+        let ver = avail.version.clone();
+        self.update_state = UpdateUiState::Downloading {
+            version: ver.clone(),
+            downloaded: 0,
+            total: None,
+        };
+        self.update_scan_started_at = Some(Instant::now());
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded::<UpdateDownloadEvent>(32);
+        let spawned = std::thread::Builder::new()
+            .name("saker-update-dl".into())
+            .spawn(move || {
+                download_and_verify_update_blocking(&avail, |ev| {
+                    let _ = tx.send_blocking(ev);
+                });
+            });
+
+        if spawned.is_err() {
+            self.update_scan_started_at = None;
+            self.update_state = UpdateUiState::Offline("Download thread error".into());
+            cx.notify();
+            return;
+        }
+
+        let win_handle = self.win_handle;
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let mut should_quit = false;
+                let ver_clone = ver.clone();
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                    match ev {
+                        UpdateDownloadEvent::Downloading { downloaded, total } => {
+                            view.update_state = UpdateUiState::Downloading {
+                                version: ver_clone,
+                                downloaded,
+                                total,
+                            };
+                        }
+                        UpdateDownloadEvent::Verifying => {
+                            view.update_scan_started_at = Some(Instant::now());
+                            view.update_state = UpdateUiState::Verifying { version: ver_clone };
+                        }
+                        UpdateDownloadEvent::ReadyToInstall(path) => {
+                            view.update_scan_started_at = None;
+                            match launch_silent_installer(&path) {
+                                Ok(()) => {
+                                    view.update_state =
+                                        UpdateUiState::Installing { version: ver_clone };
+                                    should_quit = true;
+                                }
+                                Err(err) => {
+                                    view.update_state = UpdateUiState::Offline(err);
+                                }
+                            }
+                        }
+                        UpdateDownloadEvent::Failed(err) => {
+                            view.update_scan_started_at = None;
+                            view.update_state = UpdateUiState::Offline(err);
+                        }
+                    }
+                    cx.notify();
+                })
+                .await;
+
+                if should_quit {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
+                    let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                        view.save_current_progress();
+                        if let Some(hwnd) = view.gpui_hwnd {
+                            hide_hwnd_and_quit(hwnd);
+                        }
+                        cx.quit();
+                    })
+                    .await;
+                    break;
+                }
             }
         })
         .detach();
@@ -1600,7 +1796,7 @@ impl PlayerView {
         if self.drawer_open {
             self.active_popover = ActivePopover::None;
             if let Some(eng) = self.engine() {
-                self.chapters = eng.query_chapters();
+                self.set_chapters(eng.query_chapters());
             }
             self.wake_chrome(cx);
         }
@@ -1805,7 +2001,7 @@ impl PlayerView {
                 let (cg, tg) = eng.subtitle_state_gens();
                 self.last_sub_cue_gen = cg;
                 self.last_sub_tracks_gen = tg;
-                self.active_sub_cues = eng.active_subtitle_cues();
+                self.set_active_sub_cues(eng.active_subtitle_cues());
             }
             self.tracks = eng.query_tracks();
             let name = file_path
@@ -2028,7 +2224,10 @@ impl PlayerView {
         if self.seek_drag_vel.abs() > 0.015 {
             return true;
         }
-        if self.update_state == UpdateUiState::Checking {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Verifying { .. }
+        ) {
             return true;
         }
         if self
@@ -2122,7 +2321,10 @@ impl PlayerView {
             changed = true;
         }
 
-        if self.update_state == UpdateUiState::Checking {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Verifying { .. }
+        ) {
             changed = true;
         }
 
@@ -2444,11 +2646,7 @@ impl PlayerView {
                 }),
             )
             .when_some(active_speed, |el, val| {
-                let label = if ((val * 10.0).round() - val * 10.0).abs() < 0.05 {
-                    format!("{val:.1}×")
-                } else {
-                    format!("{val:.2}×")
-                };
+                let label = format_speed_shared(val);
                 el.when(!is_forward, |r| {
                     r.child(icon(icons::REWIND, 11.0, rgb(ACCENT_AMBER)))
                 })
@@ -2457,7 +2655,7 @@ impl PlayerView {
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(ACCENT_AMBER))
-                        .child(SharedString::from(label)),
+                        .child(label),
                 )
                 .when(is_forward, |r| {
                     r.child(icon(icons::FORWARD, 11.0, rgb(ACCENT_AMBER)))
@@ -3949,9 +4147,9 @@ impl PlayerView {
             s.title.clone()
         };
         let chapter_suffix = if s.current_chapter >= 0 {
-            self.chapters
+            self.chapter_suffixes
                 .get(s.current_chapter as usize)
-                .map(|c| format!("· {}", c.title))
+                .cloned()
         } else {
             None
         };
@@ -4028,7 +4226,7 @@ impl PlayerView {
                                         .text_size(px(12.0))
                                         .text_color(rgb(TEXT_MUTED))
                                         .truncate()
-                                        .child(SharedString::from(ch)),
+                                        .child(ch),
                                 )
                             })
                             // Transient 2.6s Optical Telemetry Toast Badges (HW+ · HDR10 · HQ)
@@ -4177,18 +4375,6 @@ impl PlayerView {
         let is_fs = window.is_fullscreen();
         let hover_ratio = self.seek_hover_ratio;
         let track_thick = self.is_dragging_seek || hover_ratio.is_some();
-
-        let chapters_for_ticks: Vec<f32> = if duration > 1.0 {
-            self.chapters
-                .iter()
-                .filter_map(|c| {
-                    let r = (c.time_secs / duration) as f32;
-                    if r > 0.01 && r < 0.99 { Some(r) } else { None }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         let has_active_sub = self.tracks.iter().any(|t| t.kind == "sub" && t.selected);
         let seek_track_w =
@@ -4532,7 +4718,8 @@ impl PlayerView {
                                         hover_ratio.filter(|_| duration > 1.0 && !self.is_pip),
                                         |bar, hr| {
                                             let hover_secs = f64::from(hr) * duration;
-                                            let t_str = format_time(hover_secs);
+                                            let t_str =
+                                                format_timestamp_shared(hover_secs, false, false);
                                             let ch = self
                                                 .chapter_title_at(hover_secs)
                                                 .map(ToString::to_string);
@@ -4602,9 +4789,7 @@ impl PlayerView {
                                                                         .text_color(rgb(
                                                                             ACCENT_AMBER,
                                                                         ))
-                                                                        .child(SharedString::from(
-                                                                            t_str,
-                                                                        )),
+                                                                        .child(t_str),
                                                                 )
                                                                 .when_some(ch, |row, title| {
                                                                     row.child(
@@ -4646,7 +4831,7 @@ impl PlayerView {
                                                                 .text_size(px(12.0))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(rgb(ACCENT_AMBER))
-                                                                .child(SharedString::from(t_str)),
+                                                                .child(t_str),
                                                         )
                                                         .when_some(ch, |tip, title| {
                                                             tip.child(
@@ -4713,15 +4898,29 @@ impl PlayerView {
                                                         )),
                                                 )
                                             })
-                                            .children(chapters_for_ticks.into_iter().map(|r| {
-                                                div()
-                                                    .absolute()
-                                                    .top_0()
-                                                    .bottom_0()
-                                                    .left(gpui::relative(r))
-                                                    .w(px(2.0))
-                                                    .bg(rgba(0x0000_00B3))
-                                            }))
+                                            .when(
+                                                duration > 1.0 && !self.chapters.is_empty(),
+                                                |bar| {
+                                                    bar.children(self.chapters.iter().filter_map(
+                                                        |c| {
+                                                            let r = (c.time_secs / duration) as f32;
+                                                            if r > 0.01 && r < 0.99 {
+                                                                Some(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .top_0()
+                                                                        .bottom_0()
+                                                                        .left(gpui::relative(r))
+                                                                        .w(px(2.0))
+                                                                        .bg(rgba(0x0000_00B3)),
+                                                                )
+                                                            } else {
+                                                                None
+                                                            }
+                                                        },
+                                                    ))
+                                                },
+                                            )
                                             .when_some(
                                                 self.ab_loop_ui.filter(|_| duration > 1.0),
                                                 |bar, (a_s, b_opt)| {
@@ -4838,7 +5037,7 @@ impl PlayerView {
         };
         let lang = self.config.lang();
         let subtitle: SharedString = match (s.artist.is_empty(), s.album.is_empty()) {
-            (false, false) => SharedString::from(format!("{} · {}", s.artist, s.album)),
+            (false, false) => self.cached_music_subtitle.2.clone(),
             (false, true) => s.artist.clone(),
             (true, false) => s.album.clone(),
             (true, true) => SharedString::new_static(lang.tr("本地音频", "Local Audio")),
@@ -5844,28 +6043,11 @@ impl PlayerView {
         let top_margin = if show_video_chrome { 54.0 } else { 24.0 };
         let max_line_w = (win_w * 0.88).max(240.0);
 
-        let top_cues: Vec<_> = self
-            .active_sub_cues
-            .iter()
-            .filter(|c| c.align.is_top())
-            .cloned()
-            .collect();
-        let mid_cues: Vec<_> = self
-            .active_sub_cues
-            .iter()
-            .filter(|c| c.align.is_middle())
-            .cloned()
-            .collect();
-        let bot_cues: Vec<_> = self
-            .active_sub_cues
-            .iter()
-            .filter(|c| !c.align.is_top() && !c.align.is_middle())
-            .cloned()
-            .collect();
+        let top_cues = &self.sub_layout_cache.top;
+        let mid_cues = &self.sub_layout_cache.mid;
+        let bot_cues = &self.sub_layout_cache.bot;
 
-        let render_cue_transparent = |cue: crate::rust_subtitle::ActiveSubtitleCue,
-                                      fpx: f32,
-                                      max_w: f32| {
+        let render_cue_transparent = |cue: &CachedSubtitleCue, fpx: f32, max_w: f32| {
             let text_col = cue.color_rgb.map_or(rgb(0x00FA_FBFD), rgb);
             let align_row = match cue.align {
                 SubtitleAlign::TopLeft | SubtitleAlign::MidLeft | SubtitleAlign::BottomLeft => {
@@ -5910,15 +6092,15 @@ impl PlayerView {
                 el.child(line_text)
             };
 
-            // 100% transparent background (no dark box) with crisp 4-direction cinema halo + drop shadow
+            // 100% transparent background (no dark box) with crisp 4-direction cinema halo + drop shadow.
+            // Zero per-frame String/Vec allocations: borrows pre-split `SharedString` lines from cache!
             let mut stack = div()
                 .max_w(px(max_w))
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(2.0));
-            for raw_line in cue.text.lines() {
-                let shared = SharedString::from(raw_line.to_string());
+            for shared in &cue.lines {
                 let outline_col = rgba(0x0000_00B8);
                 let shadow_col = rgba(0x0000_00E6);
                 let line_box = div()
@@ -5952,7 +6134,11 @@ impl PlayerView {
                             .left(px(-1.0))
                             .w_full(),
                     )
-                    .child(make_text_layer(shared, text_col).relative().w_full());
+                    .child(
+                        make_text_layer(shared.clone(), text_col)
+                            .relative()
+                            .w_full(),
+                    );
                 stack = stack.child(line_box);
             }
             align_row.child(stack)
@@ -6160,8 +6346,9 @@ impl PlayerView {
                                                         let (cg, tg) = eng.subtitle_state_gens();
                                                         this.last_sub_cue_gen = cg;
                                                         this.last_sub_tracks_gen = tg;
-                                                        this.active_sub_cues =
-                                                            eng.active_subtitle_cues();
+                                                        this.set_active_sub_cues(
+                                                            eng.active_subtitle_cues(),
+                                                        );
                                                     }
                                                     this.active_popover = ActivePopover::None;
                                                     let msg = this
@@ -6207,8 +6394,9 @@ impl PlayerView {
                                                         let (cg, tg) = eng.subtitle_state_gens();
                                                         this.last_sub_cue_gen = cg;
                                                         this.last_sub_tracks_gen = tg;
-                                                        this.active_sub_cues =
-                                                            eng.active_subtitle_cues();
+                                                        this.set_active_sub_cues(
+                                                            eng.active_subtitle_cues(),
+                                                        );
                                                     }
                                                     this.active_popover = ActivePopover::None;
                                                     cx.stop_propagation();
@@ -7593,13 +7781,55 @@ impl PlayerView {
                     format!("{} · v{v}", lang.tr("已是最新版本", "Up to date")),
                     rgb(0x34D399),
                 ),
-                UpdateUiState::Available { version, .. } => (
-                    format!(
-                        "{} v{version} · {}",
-                        lang.tr("发现新版本", "Update available"),
+                UpdateUiState::Available(avail) => {
+                    let action = if avail.supports_in_app_self_update() {
+                        lang.tr("一键更新", "Install Now")
+                    } else {
                         lang.tr("点击下载", "Download")
+                    };
+                    (
+                        format!(
+                            "{} v{} · {action}",
+                            lang.tr("发现新版本", "Update available"),
+                            avail.version
+                        ),
+                        rgb(ACCENT_INK),
+                    )
+                }
+                UpdateUiState::Downloading {
+                    version,
+                    downloaded,
+                    total,
+                } => {
+                    let dl_mb = (*downloaded as f64) / (1024.0 * 1024.0);
+                    let txt = if let Some(tot) = total.filter(|&t| t > 0) {
+                        let tot_mb = (tot as f64) / (1024.0 * 1024.0);
+                        let pct = ((*downloaded as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+                        format!(
+                            "{} v{version} · {pct:.0}% ({dl_mb:.1} / {tot_mb:.1} MB)",
+                            lang.tr("正在下载", "Downloading")
+                        )
+                    } else {
+                        format!(
+                            "{} v{version} · {dl_mb:.1} MB",
+                            lang.tr("正在下载", "Downloading")
+                        )
+                    };
+                    (txt, rgb(ACCENT_AMBER))
+                }
+                UpdateUiState::Verifying { version } => (
+                    format!(
+                        "{} v{version} (SHA-256)…",
+                        lang.tr("正在校验签名", "Verifying")
                     ),
-                    rgb(ACCENT_INK),
+                    rgb(ACCENT_AMBER),
+                ),
+                UpdateUiState::Installing { version } => (
+                    format!(
+                        "{} v{version}…",
+                        lang.tr("校验通过 · 正在安装并重启", "Verified · Installing")
+                    ),
+                    rgb(0x34D399),
                 ),
                 UpdateUiState::Offline(err) => (
                     format!(
@@ -7731,14 +7961,28 @@ impl PlayerView {
                         .child(icon(icons::UPDATE_ARROW, 14.0, status_color))
                         .child(SharedString::from(status_text))
                 } else {
-                    let is_checking = upd == UpdateUiState::Checking;
-                    let is_uptodate = matches!(upd, UpdateUiState::UpToDate(_));
-                    let avail_url = match &upd {
-                        UpdateUiState::Available { url, .. } => Some(url.clone()),
+                    let is_scanning = matches!(
+                        upd,
+                        UpdateUiState::Checking | UpdateUiState::Verifying { .. }
+                    );
+                    let is_uptodate = matches!(
+                        upd,
+                        UpdateUiState::UpToDate(_) | UpdateUiState::Installing { .. }
+                    );
+                    let dl_progress: Option<f32> = match &upd {
+                        UpdateUiState::Downloading {
+                            downloaded, total, ..
+                        } => Some(total.filter(|&t| t > 0).map_or(0.15, |t| {
+                            (*downloaded as f64 / t as f64).clamp(0.02, 1.0) as f32
+                        })),
                         _ => None,
                     };
-                    let has_avail = avail_url.is_some();
-                    // Oscillating 2px amber laser-scan position (0.0 ..= 0.65) while Checking
+                    let avail_update = match &upd {
+                        UpdateUiState::Available(avail) => Some(avail.clone()),
+                        _ => None,
+                    };
+                    let has_avail = avail_update.is_some();
+                    // Oscillating 2px amber laser-scan position (0.0 ..= 0.65) while Checking/Verifying
                     let laser_left = self.update_scan_started_at.map_or(0.0_f32, |t| {
                         let phase = (t.elapsed().as_secs_f32() / 0.68) % 2.0;
                         let tri = if phase <= 1.0 { phase } else { 2.0 - phase };
@@ -7765,7 +8009,7 @@ impl PlayerView {
                             rgba(0xFFE4_ACFF)
                         } else if is_uptodate {
                             rgba(0x34D3_997A)
-                        } else if is_checking {
+                        } else if is_scanning || dl_progress.is_some() {
                             rgba(0xFFB5_4773)
                         } else {
                             rgba(0xFFFF_FF21)
@@ -7781,8 +8025,8 @@ impl PlayerView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(ref dl) = avail_url {
-                                    open_external_url(dl);
+                                if let Some(ref avail) = avail_update {
+                                    this.trigger_update_install(avail.clone(), cx);
                                 } else {
                                     this.trigger_update_check(cx);
                                 }
@@ -7791,7 +8035,18 @@ impl PlayerView {
                         )
                         .child(icon(icons::UPDATE_ARROW, 14.0, status_color))
                         .child(SharedString::from(status_text))
-                        .when(is_checking, |btn| {
+                        .when_some(dl_progress, |btn, pct| {
+                            btn.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(gpui::relative(pct))
+                                    .h(px(2.5))
+                                    .bg(rgb(ACCENT_AMBER)),
+                            )
+                        })
+                        .when(is_scanning, |btn| {
                             btn.child(
                                 div()
                                     .absolute()
@@ -7832,7 +8087,7 @@ impl PlayerView {
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
                         lang.tr("媒体内核", "Media Core"),
-                        "libmpv (vo=gpu-next · d3d11va Zero-Copy)",
+                        "Pure-Rust MF/D3D11 Optical + libmpv Fallback",
                     ))
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
@@ -8415,7 +8670,7 @@ impl PlayerView {
                               ceil_floor: f32,
                               base_hex: u32,
                               crest_hex: u32,
-                              text: String| {
+                              text: SharedString| {
             let mut raw = [0.0_f32; 64];
             let count = ring.copy_chronological(&mut raw);
             let window_start = count.saturating_sub(GRAPH_SAMPLES);
@@ -8482,75 +8737,82 @@ impl PlayerView {
                         .flex_1()
                         .truncate()
                         .text_color(rgb(0xF1F5F9))
-                        .child(SharedString::from(text)),
+                        .child(text),
                 )
         };
 
         // Contiguous 0-gap dark activity pulse strip (`Network / Disk Activity`) — 100% stack-allocated!
-        let activity_strip_row = |label: &'static str, ring: &TelemetryRing<64>, text: String| {
-            let mut raw = [0.0_f32; 64];
-            let count = ring.copy_chronological(&mut raw);
-            let window_start = count.saturating_sub(GRAPH_SAMPLES);
-            let slice = &raw[window_start..count];
-            let peak = slice.iter().copied().fold(64.0_f32, f32::max);
-            let pad = GRAPH_SAMPLES.saturating_sub(slice.len());
-            let mut heights = [0.0_f32; GRAPH_SAMPLES];
-            for (i, &v) in slice.iter().enumerate() {
-                let h = if v <= 0.2 {
-                    0.0
-                } else {
-                    ((v / peak).clamp(0.0, 1.0).sqrt() * STRIP_H).clamp(3.0, STRIP_H)
-                };
-                heights[pad + i] = h;
-            }
+        let activity_strip_row =
+            |label: &'static str, ring: &TelemetryRing<64>, text: SharedString| {
+                let mut raw = [0.0_f32; 64];
+                let count = ring.copy_chronological(&mut raw);
+                let window_start = count.saturating_sub(GRAPH_SAMPLES);
+                let slice = &raw[window_start..count];
+                let peak = slice.iter().copied().fold(64.0_f32, f32::max);
+                let pad = GRAPH_SAMPLES.saturating_sub(slice.len());
+                let mut heights = [0.0_f32; GRAPH_SAMPLES];
+                for (i, &v) in slice.iter().enumerate() {
+                    let h = if v <= 0.2 {
+                        0.0
+                    } else {
+                        ((v / peak).clamp(0.0, 1.0).sqrt() * STRIP_H).clamp(3.0, STRIP_H)
+                    };
+                    heights[pad + i] = h;
+                }
 
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .text_size(px(11.5))
-                .line_height(px(15.5))
-                .child(
-                    div()
-                        .w(px(LABEL_W))
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xF1F5F9))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .w(px(STRIP_W))
-                        .h(px(STRIP_H))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .bg(rgb(0x030508))
-                        .flex()
-                        .items_end()
-                        .children(
-                            heights
-                                .into_iter()
-                                .map(|bh| div().w(px(4.0)).h(px(bh)).bg(rgb(0x5EC2B7))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .text_color(rgb(0xF1F5F9))
-                        .child(SharedString::from(text)),
-                )
-        };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .text_size(px(11.5))
+                    .line_height(px(15.5))
+                    .child(
+                        div()
+                            .w(px(LABEL_W))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF1F5F9))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .w(px(STRIP_W))
+                            .h(px(STRIP_H))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .bg(rgb(0x030508))
+                            .flex()
+                            .items_end()
+                            .children(
+                                heights
+                                    .into_iter()
+                                    .map(|bh| div().w(px(4.0)).h(px(bh)).bg(rgb(0x5EC2B7))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgb(0xF1F5F9))
+                            .child(text),
+                    )
+            };
 
         let bitrate_text = if s.total_bitrate_kbps > 0.5 {
-            format!("{:.0} Kbps", s.total_bitrate_kbps)
+            SharedString::from(format_u64_unit_stack(
+                s.total_bitrate_kbps.round() as u64,
+                " Kbps",
+            ))
         } else {
-            "0 Kbps".into()
+            SharedString::new_static("0 Kbps")
         };
-        let read_text = format!("{:.0} KB/s", s.read_speed_kbs);
-        let buf_text = format!("{:.2} s", s.cache_ahead_secs);
+        let read_text = SharedString::from(format_u64_unit_stack(
+            s.read_speed_kbs.max(0.0).round() as u64,
+            " KB/s",
+        ));
+        let buf_text = SharedString::from(format_secs_2dp_stack(s.cache_ahead_secs));
 
         div()
             .id("stats-overlay")
@@ -8674,6 +8936,23 @@ impl Render for PlayerView {
 
         // Synchronize Auto Windows HDR & Fullscreen Refresh Rate (`0` syscalls unless state changed!)
         self.sync_display_hardware_for_window(window.is_fullscreen());
+
+        // Cache Music Mode `"Artist · Album"` line once per track change (`0` allocs on 165Hz render!)
+        if self.snapshot.is_audio_only
+            && !self.snapshot.artist.is_empty()
+            && !self.snapshot.album.is_empty()
+            && (self.cached_music_subtitle.0 != self.snapshot.artist
+                || self.cached_music_subtitle.1 != self.snapshot.album)
+        {
+            self.cached_music_subtitle = (
+                self.snapshot.artist.clone(),
+                self.snapshot.album.clone(),
+                SharedString::from(format!(
+                    "{} · {}",
+                    self.snapshot.artist, self.snapshot.album
+                )),
+            );
+        }
 
         let has_media = self.snapshot.has_media;
         let is_audio = self.snapshot.is_audio_only;
@@ -9061,10 +9340,22 @@ impl Render for PlayerView {
             })
             // Pinned Top-Center Amber Hold-to-Boost Capsule (`长按左键 / →` 瞬时倍速快进)
             .when(self.hold_boost_prev_speed.is_some(), |el| {
-                let boost_val = self.hold_boost_active_speed;
-                let boost_txt = match self.config.lang() {
-                    UiLang::ZhCn => format!("{boost_val:.1}× 倍速快进中"),
-                    UiLang::En => format!("{boost_val:.1}× Speed Boost"),
+                let boost_tenths = (self.hold_boost_active_speed * 10.0).round() as i32;
+                let boost_txt: SharedString = match (self.config.lang(), boost_tenths) {
+                    (UiLang::ZhCn, 20) => SharedString::new_static("2.0× 倍速快进中"),
+                    (UiLang::ZhCn, 25) => SharedString::new_static("2.5× 倍速快进中"),
+                    (UiLang::ZhCn, 30) => SharedString::new_static("3.0× 倍速快进中"),
+                    (UiLang::En, 20) => SharedString::new_static("2.0× Speed Boost"),
+                    (UiLang::En, 25) => SharedString::new_static("2.5× Speed Boost"),
+                    (UiLang::En, 30) => SharedString::new_static("3.0× Speed Boost"),
+                    (UiLang::ZhCn, _) => SharedString::from(format!(
+                        "{:.1}× 倍速快进中",
+                        self.hold_boost_active_speed
+                    )),
+                    (UiLang::En, _) => SharedString::from(format!(
+                        "{:.1}× Speed Boost",
+                        self.hold_boost_active_speed
+                    )),
                 };
                 el.child(
                     div()
@@ -9092,7 +9383,7 @@ impl Render for PlayerView {
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(ACCENT_AMBER))
-                                        .child(SharedString::from(boost_txt)),
+                                        .child(boost_txt),
                                 ),
                         ),
                 )

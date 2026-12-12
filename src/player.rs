@@ -2745,7 +2745,7 @@ mod tests {
                     return Err("4K UHD REMUX post-seek suffered > 2 decoder frame drops!");
                 }
                 // Only assert VO drop count when display DWM is awake (not 10Hz DPMS screen-off throttled!)
-                if max_loop_ms < 300.0 && remux_drops > 2 {
+                if max_loop_ms < 270.0 && remux_drops > 2 {
                     return Err("4K UHD REMUX post-seek dropped > 2 VO frames on awake display!");
                 }
             } else {

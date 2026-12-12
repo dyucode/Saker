@@ -1,8 +1,17 @@
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.0.0",
+    [switch]$Pgo,
+    [string]$PgoSample = ""
 )
 
 $ErrorActionPreference = "Stop"
+if (Test-Path "$env:USERPROFILE\.mingw64\mingw64\bin") {
+    $env:PATH = "$env:USERPROFILE\.mingw64\mingw64\bin;$env:PATH"
+}
+if (Test-Path "$env:USERPROFILE\.cargo\bin") {
+    $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $distDir = Join-Path $repoRoot "dist"
 $iss = Join-Path $repoRoot "installer\Saker.iss"
@@ -19,15 +28,113 @@ $fxcPath = & (Join-Path $PSScriptRoot "ensure-fxc.ps1")
 $env:GPUI_FXC_PATH = $fxcPath
 Write-Host "Using HLSL compiler GPUI_FXC_PATH = $fxcPath" -ForegroundColor Cyan
 
-Write-Host "Building optimized Saker v$Version release binary..." -ForegroundColor Cyan
 Push-Location $repoRoot
 try {
-    if (-not $env:RUSTFLAGS) {
-        $env:RUSTFLAGS = "-Ctarget-cpu=x86-64-v3"
+    $baseFlags = if ($env:RUSTFLAGS) { $env:RUSTFLAGS } else { "-Ctarget-cpu=x86-64-v3" }
+
+    if ($Pgo) {
+        Write-Host "=== 2-Stage LLVM PGO Build Enabled ===" -ForegroundColor Magenta
+        $sysroot = (& rustc --print sysroot).Trim()
+        $hasProfilerRuntime = [bool](Get-ChildItem -Path $sysroot -Recurse -Filter "*profiler_builtins*" -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $llvmProfdata = Get-ChildItem -Path $sysroot -Recurse -Filter "llvm-profdata.exe" -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+        if (-not $hasProfilerRuntime -or -not $llvmProfdata) {
+            Write-Host "[PGO] Active Rust toolchain ($sysroot) lacks profiler_builtins or llvm-profdata (upstream windows-gnu omits profiler_builtins; windows-msvc / CI supports full PGO). Falling back to AVX2/FMA (-Ctarget-cpu=x86-64-v3) + Fat-LTO..." -ForegroundColor Yellow
+            $env:RUSTFLAGS = $baseFlags
+            Write-Host "Active RUSTFLAGS = $($env:RUSTFLAGS)" -ForegroundColor Cyan
+            cargo build --release
+            if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
+        }
+        else {
+            Write-Host "Found llvm-profdata: $llvmProfdata" -ForegroundColor Cyan
+
+            $pgoDir = Join-Path $repoRoot "target\pgo-data"
+            if (Test-Path $pgoDir) { Remove-Item $pgoDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $pgoDir | Out-Null
+            $profData = Join-Path $pgoDir "merged.profdata"
+            $pgoDirSlash = $pgoDir.Replace('\', '/')
+            $profDataSlash = $profData.Replace('\', '/')
+
+            # Stage 1: Instrumented build + representative training workload
+            Write-Host "[PGO Stage 1/2] Building instrumented training binary..." -ForegroundColor Cyan
+            $env:RUSTFLAGS = "$baseFlags -Cprofile-generate=$pgoDirSlash"
+            $env:LLVM_PROFILE_FILE = (Join-Path $pgoDir "saker-%p-%m.profraw")
+            cargo build --release
+            if ($LASTEXITCODE -ne 0) { throw "PGO Stage 1 cargo build failed." }
+
+            $instExe = Join-Path $repoRoot "target\release\saker.exe"
+            Copy-Item $libmpv (Join-Path $repoRoot "target\release\libmpv-2.dll") -Force
+            $trainSample = $PgoSample
+            if (-not $trainSample) {
+                $autoCandidates = @(
+                    "\\192.168.0.99\Movie\E04.mkv",
+                    "\\192.168.0.99\Movie\E04 (high).mp4"
+                )
+                foreach ($cand in $autoCandidates) {
+                    if (Test-Path -LiteralPath $cand -ErrorAction SilentlyContinue) {
+                        $trainSample = $cand
+                        break
+                    }
+                }
+            }
+
+            Write-Host "[PGO Stage 1/2] Running live UI/media profile training..." -ForegroundColor Cyan
+            $tmpData = Join-Path $pgoDir "profile-data"
+            New-Item -ItemType Directory -Force -Path $tmpData | Out-Null
+            $env:SAKER_NO_SINGLE_INSTANCE = "1"
+            $env:SAKER_DATA_DIR = $tmpData
+            $runArgs = if ($trainSample) { @($trainSample) } else { @() }
+            $proc = if ($runArgs.Count -gt 0) {
+                Start-Process -FilePath $instExe -ArgumentList $runArgs -PassThru
+            } else {
+                Start-Process -FilePath $instExe -PassThru
+            }
+            Start-Sleep -Seconds $(if ($trainSample) { 6 } else { 3 })
+            if (-not $proc.HasExited) {
+                $null = $proc.CloseMainWindow()
+                if (-not $proc.WaitForExit(5000)) {
+                    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Remove-Item Env:\SAKER_NO_SINGLE_INSTANCE -ErrorAction SilentlyContinue
+            Remove-Item Env:\SAKER_DATA_DIR -ErrorAction SilentlyContinue
+
+            # Also train hot Rust kernel benchmarks (WSOLA AVX2, Optical Shader, Ring Buffer, CNG SHA-256)
+            Write-Host "[PGO Stage 1/2] Training Rust kernel hot-path benchmarks..." -ForegroundColor Cyan
+            cargo test --release -- --test-threads=1 `
+                test_precompiled_dxbc_optical_shaders_load_and_dispatch_4k_p010 `
+                test_wsola `
+                test_telemetry_ring_and_stack_timestamp_formatting `
+                test_spsc_ring_bulk_push_slice_wraparound `
+                test_windows_cng_bcrypt_streaming_sha256_nist_vectors
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Warning: Some PGO training tests returned non-zero; continuing with collected profiles." -ForegroundColor Yellow
+            }
+
+            $rawProfiles = Get-ChildItem -Path $pgoDir -Filter "*.profraw" -ErrorAction SilentlyContinue
+            if (-not $rawProfiles -or $rawProfiles.Count -eq 0) {
+                throw "No .profraw files generated during PGO Stage 1 training!"
+            }
+            Write-Host "[PGO Merge] Merging $($rawProfiles.Count) .profraw profile(s) -> $profData" -ForegroundColor Cyan
+            & $llvmProfdata merge -o $profData ($rawProfiles | ForEach-Object { $_.FullName })
+            if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed." }
+
+            # Stage 2: Final PGO-optimized release binary
+            Write-Host "[PGO Stage 2/2] Building PGO-optimized Saker v$Version release binary..." -ForegroundColor Magenta
+            Remove-Item Env:\LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
+            $env:RUSTFLAGS = "$baseFlags -Cprofile-use=$profDataSlash -Cllvm-args=-pgo-warn-missing-function=false"
+            Write-Host "Active RUSTFLAGS = $($env:RUSTFLAGS)" -ForegroundColor Cyan
+            cargo build --release
+            if ($LASTEXITCODE -ne 0) { throw "PGO Stage 2 cargo build --release failed." }
+        }
     }
-    Write-Host "Active RUSTFLAGS = $($env:RUSTFLAGS)" -ForegroundColor Cyan
-    cargo build --release
-    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
+    else {
+        Write-Host "Building optimized Saker v$Version release binary..." -ForegroundColor Cyan
+        $env:RUSTFLAGS = $baseFlags
+        Write-Host "Active RUSTFLAGS = $($env:RUSTFLAGS)" -ForegroundColor Cyan
+        cargo build --release
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
+    }
 }
 finally {
     Pop-Location

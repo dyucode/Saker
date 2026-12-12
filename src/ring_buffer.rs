@@ -275,6 +275,21 @@ impl<const CAP: usize> InlineStr<CAP> {
     }
 
     #[inline]
+    pub fn push_str(&mut self, s: &str) {
+        let mut idx = self.len as usize;
+        for ch in s.chars() {
+            let mut tmp = [0_u8; 4];
+            let enc = ch.encode_utf8(&mut tmp).as_bytes();
+            if idx + enc.len() > CAP {
+                break;
+            }
+            self.buf[idx..idx + enc.len()].copy_from_slice(enc);
+            idx += enc.len();
+        }
+        self.len = idx as u8;
+    }
+
+    #[inline]
     fn push_ascii(&mut self, b: u8) {
         let idx = self.len as usize;
         if idx < CAP {
@@ -292,7 +307,7 @@ impl<const CAP: usize> InlineStr<CAP> {
     }
 
     #[inline]
-    fn push_u64(&mut self, mut v: u64) {
+    pub fn push_u64(&mut self, mut v: u64) {
         if v == 0 {
             self.push_ascii(b'0');
             return;
@@ -307,6 +322,31 @@ impl<const CAP: usize> InlineStr<CAP> {
         while n > 0 {
             n -= 1;
             self.push_ascii(tmp[n]);
+        }
+    }
+
+    /// Formats a non-negative finite number with 1 or 2 decimal places purely via integer math.
+    #[inline]
+    pub fn push_fixed(&mut self, val: f64, decimals: u8) {
+        let clamped = if val.is_finite() && val > 0.0 {
+            val
+        } else {
+            0.0
+        };
+        match decimals {
+            0 => self.push_u64(clamped.round() as u64),
+            1 => {
+                let scaled = (clamped * 10.0).round() as u64;
+                self.push_u64(scaled / 10);
+                self.push_ascii(b'.');
+                self.push_ascii(b'0' + (scaled % 10) as u8);
+            }
+            _ => {
+                let scaled = (clamped * 100.0).round() as u64;
+                self.push_u64(scaled / 100);
+                self.push_ascii(b'.');
+                self.push_2digits(scaled % 100);
+            }
         }
     }
 }
@@ -408,6 +448,59 @@ pub fn format_timestamp_shared(
         arr[slot] = (key, shared.clone());
         shared
     })
+}
+
+/// Zero-allocation static/stack formatter for playback speed badges (`0.5×`, `1.2×`, `1.5×`, `2.0×`, …).
+#[must_use]
+pub fn format_speed_shared(val: f64) -> gpui::SharedString {
+    let hundredths = (val * 100.0).round() as i32;
+    let static_hit = match hundredths {
+        25 => Some("0.25×"),
+        50 => Some("0.5×"),
+        75 => Some("0.75×"),
+        80 => Some("0.8×"),
+        100 => Some("1.0×"),
+        120 => Some("1.2×"),
+        125 => Some("1.25×"),
+        150 => Some("1.5×"),
+        175 => Some("1.75×"),
+        200 => Some("2.0×"),
+        250 => Some("2.5×"),
+        300 => Some("3.0×"),
+        400 => Some("4.0×"),
+        _ => None,
+    };
+    if let Some(s) = static_hit {
+        return gpui::SharedString::new_static(s);
+    }
+    let mut out = InlineStr::<16>::new();
+    if ((val * 10.0).round() - val * 10.0).abs() < 0.05 {
+        out.push_fixed(val, 1);
+    } else {
+        out.push_fixed(val, 2);
+    }
+    out.push_str("×");
+    gpui::SharedString::from(out)
+}
+
+/// Stack-formats an integer metric + unit suffix (e.g., `"42800 Kbps"`, `"128 KB/s"`) without `std::fmt`.
+#[inline]
+#[must_use]
+pub fn format_u64_unit_stack(val: u64, unit: &str) -> InlineStr<24> {
+    let mut out = InlineStr::<24>::new();
+    out.push_u64(val);
+    out.push_str(unit);
+    out
+}
+
+/// Stack-formats a 2-decimal-place second metric (e.g., `"12.45 s"`) without `std::fmt`.
+#[inline]
+#[must_use]
+pub fn format_secs_2dp_stack(val: f64) -> InlineStr<24> {
+    let mut out = InlineStr::<24>::new();
+    out.push_fixed(val, 2);
+    out.push_str(" s");
+    out
 }
 
 #[cfg(test)]
@@ -515,6 +608,17 @@ mod tests {
         }
         if format_timestamp_stack(295.0, true, true).as_str() != "-04:55" {
             return Err("negative remaining timestamp mismatch");
+        }
+        if format_speed_shared(1.5).as_ref() != "1.5×"
+            || format_speed_shared(1.25).as_ref() != "1.25×"
+            || format_speed_shared(1.33).as_ref() != "1.33×"
+        {
+            return Err("format_speed_shared mismatch");
+        }
+        if format_u64_unit_stack(42800, " Kbps").as_str() != "42800 Kbps"
+            || format_secs_2dp_stack(3.05).as_str() != "3.05 s"
+        {
+            return Err("stack metric formatter mismatch");
         }
         Ok(())
     }

@@ -3205,8 +3205,8 @@ fn video_decode_present_loop(
                     let target_hns = (start_pos * 10_000_000.0).round() as i64;
                     let half_frame_hns =
                         ((0.45 / stream.fps.max(24.0)) * 10_000_000.0).round() as i64;
-                    let resume_chase_deadline = Instant::now() + Duration::from_millis(130);
-                    for _ in 0..160 {
+                    let resume_chase_deadline = Instant::now() + Duration::from_millis(180);
+                    for _ in 0..220 {
                         let Ok((Some(s), ts, _)) = read_next_video_sample(&mut stream) else {
                             break;
                         };
@@ -3437,12 +3437,15 @@ fn video_decode_present_loop(
                                     let half_frame_hns =
                                         ((0.45 / p_fps.max(24.0)) * 10_000_000.0).round() as i64;
                                     if seek_mf_reader_all_hns(&reader, target_hns) {
+                                        // P2-3: IDR Frame 0 preview is already presented at ~6 ms;
+                                        // 260 frames / 240 ms covers 4.3s long-GOP 60fps streams cleanly
+                                        // while remaining immediately preemptible by newer drags!
                                         let chase_deadline =
-                                            Instant::now() + Duration::from_millis(180);
+                                            Instant::now() + Duration::from_millis(240);
                                         let mut sent_idr_preview = false;
                                         let mut settled: Option<(IMFSample, i64)> = None;
 
-                                        for _ in 0..160 {
+                                        for _ in 0..260 {
                                             if p_seek.has_newer(seen_seek_seq)
                                                 || p_stop.load(Ordering::Acquire)
                                             {
@@ -3748,11 +3751,11 @@ fn video_decode_present_loop(
                                 }
                             }
 
-                            let aud_target = 8_192_usize; // ~170 ms tight interleaved audio cushion
+                            let aud_target = 16_384_usize; // ~340 ms interleaved audio cushion (max_reads=2 keeps video first!)
                             if p_has_audio
-                                && !p_aeof.load(Ordering::Acquire)
-                                && p_pring.len() < aud_target
-                                && p_overflow.is_empty()
+                                && (!p_overflow.is_empty()
+                                    || (!p_aeof.load(Ordering::Acquire)
+                                        && p_pring.len() < aud_target))
                             {
                                 let before = p_pring.len();
                                 top_up_audio_ring_raw(

@@ -37,6 +37,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern dynamic
 DisableProgramGroupPage=yes
+CloseApplications=yes
+CloseApplicationsFilter=saker.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -105,4 +107,11 @@ Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueNa
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
 Filename: "ms-settings:defaultapps?registeredAppUser={#MyAppName}"; Description: "Open Windows Default Apps settings to set Saker as default"; Flags: shellexec postinstall skipifsilent unchecked; Tasks: associate
+
+[Code]
+function ShouldRelaunchAfterSilentUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

@@ -303,7 +303,9 @@ pub struct D3d11OpticalPipeline {
         ID3D11ShaderResourceView,
     )>,
     direct_zero_copy_active: bool,
-    cached_backbuf_rtv: Option<(usize, ID3D11RenderTargetView)>,
+    last_frame_skipped_clear: bool,
+    last_frame_native_1to1: bool,
+    cached_backbuf_rtv: Option<(usize, u32, u32, ID3D11RenderTargetView)>,
     hdr_measure_frame_idx: u64,
 }
 
@@ -504,6 +506,8 @@ impl D3d11OpticalPipeline {
                 staging: None,
                 direct_srv_cache: Vec::with_capacity(32),
                 direct_zero_copy_active: false,
+                last_frame_skipped_clear: false,
+                last_frame_native_1to1: false,
                 cached_backbuf_rtv: None,
                 hdr_measure_frame_idx: 0,
             })
@@ -834,13 +838,15 @@ impl D3d11OpticalPipeline {
             }
 
             // Pass 2: Cinema Optical Pixel Shader directly onto Flip SwapChain backbuffer RTV
-            // (caches `ID3D11RenderTargetView` by backbuffer pointer -> `0` per-frame COM allocs!)
+            // (caches `(ptr, width, height, ID3D11RenderTargetView)` -> `0` per-frame COM allocs!)
             let bb_key = windows::core::Interface::as_raw(backbuffer) as usize;
-            let rtv = if let Some((k, ref cached)) = self.cached_backbuf_rtv
+            let (rtv, bb_w, bb_h) = if let Some((k, w, h, ref cached)) = self.cached_backbuf_rtv
                 && k == bb_key
             {
-                cached.clone()
+                (cached.clone(), w, h)
             } else {
+                let mut bb_desc = D3D11_TEXTURE2D_DESC::default();
+                backbuffer.GetDesc(&raw mut bb_desc);
                 let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
                 if device
                     .CreateRenderTargetView(backbuffer, None, Some(&raw mut rtv_opt))
@@ -851,19 +857,46 @@ impl D3d11OpticalPipeline {
                 let Some(created) = rtv_opt else {
                     return false;
                 };
-                self.cached_backbuf_rtv = Some((bb_key, created.clone()));
-                created
+                self.cached_backbuf_rtv =
+                    Some((bb_key, bb_desc.Width, bb_desc.Height, created.clone()));
+                (created, bb_desc.Width, bb_desc.Height)
             };
 
-            let obsidian = [9.0 / 255.0, 10.0 / 255.0, 13.0 / 255.0, 1.0];
-            ctx.ClearRenderTargetView(&rtv, &obsidian);
+            // P2-2: Skip 8.3M-pixel `ClearRenderTargetView` when the active video viewport covers
+            // the entire SwapChain backbuffer (e.g., native 16:9 4K fullscreen -> zero letterbox)!
+            let fills_backbuffer = params.letterbox_rect.left <= 0
+                && params.letterbox_rect.top <= 0
+                && params.letterbox_rect.right >= bb_w as i32
+                && params.letterbox_rect.bottom >= bb_h as i32;
+            self.last_frame_skipped_clear = fills_backbuffer;
+            if !fills_backbuffer {
+                let obsidian = [9.0 / 255.0, 10.0 / 255.0, 13.0 / 255.0, 1.0];
+                ctx.ClearRenderTargetView(&rtv, &obsidian);
+            }
 
             let coded_w = coded_w_u32.max(1) as f32;
             let coded_h = coded_h_u32.max(1) as f32;
-            let vis_w = params.src_w.min(coded_w_u32).max(1) as f32;
-            let vis_h = params.src_h.min(coded_h_u32).max(1) as f32;
+            let vis_w_u32 = params.src_w.min(coded_w_u32).max(1);
+            let vis_h_u32 = params.src_h.min(coded_h_u32).max(1);
+            let vis_w = vis_w_u32 as f32;
+            let vis_h = vis_h_u32 as f32;
+            let dst_w_u32 =
+                (params.letterbox_rect.right - params.letterbox_rect.left).max(1) as u32;
+            let dst_h_u32 =
+                (params.letterbox_rect.bottom - params.letterbox_rect.top).max(1) as u32;
+            let rot = params.rotation_quadrant & 3;
+            let (eff_src_w, eff_src_h) = if rot == 1 || rot == 3 {
+                (vis_h_u32, vis_w_u32)
+            } else {
+                (vis_w_u32, vis_h_u32)
+            };
+            // P2-2: 1:1 native resolution bypass — Catmull-Rom at exact integer pixel alignment
+            // equals the center texel; switching to 1-tap saves 4 luma texture fetches per pixel!
+            let is_native_1to1 = dst_w_u32 == eff_src_w && dst_h_u32 == eff_src_h;
+            self.last_frame_native_1to1 = is_native_1to1;
+
             let mut qflags = 0_u32;
-            if params.hq_scaling {
+            if params.hq_scaling && !is_native_1to1 {
                 qflags |= 1;
             }
             if params.dither {
@@ -872,7 +905,7 @@ impl D3d11OpticalPipeline {
             if params.is_p010 {
                 qflags |= 4;
             }
-            qflags |= (params.rotation_quadrant & 3) << 3;
+            qflags |= rot << 3;
 
             // Active crop ratio prevents 16px macroblock padding lines (e.g., 1080->1088, 2160->2176)
             // from ever bleeding into the visible letterbox frame!
@@ -1086,6 +1119,11 @@ mod tests {
                     "Expected zero-copy direct Texture2DArray SRV path on BIND_SHADER_RESOURCE P010",
                 );
             }
+            if !pipe.last_frame_skipped_clear || !pipe.last_frame_native_1to1 {
+                return Err(
+                    "Expected 4K->4K full-viewport render to skip RTV clear and use 1:1 bypass",
+                );
+            }
 
             let t_warm = std::time::Instant::now();
             for i in 0..20_u32 {
@@ -1095,8 +1133,27 @@ mod tests {
             }
             ctx.Flush();
             let warm_avg_ms = (t_warm.elapsed().as_secs_f64() * 1000.0) / 20.0;
+
+            // Verify letterboxed scaled path re-enables both RTV clear and 5-tap Catmull-Rom
+            let scaled_params = OpticalRenderParams {
+                letterbox_rect: RECT {
+                    left: 0,
+                    top: 270,
+                    right: 3840,
+                    bottom: 1890,
+                },
+                ..params
+            };
+            if !pipe.render_to_backbuffer(&dev, &ctx, &src_tex, 0, &rt_tex, scaled_params) {
+                return Err("Letterboxed scaled 4K P010 optical render failed");
+            }
+            if pipe.last_frame_skipped_clear || pipe.last_frame_native_1to1 {
+                return Err(
+                    "Expected letterboxed scaled frame to clear bars and enable Catmull-Rom",
+                );
+            }
             println!(
-                "[Stage2 Optical Bench] 4K->4K P010 Direct Zero-Copy DPB SRV ({}) + BT.2390 Catmull-Rom + Dither: cold={cold_ms:.2} ms | warm_avg={warm_avg_ms:.3} ms/frame",
+                "[Stage2 Optical Bench] 4K->4K P010 Direct Zero-Copy DPB SRV ({}) + 1:1 Fast-Path + Skip-Clear + Fast-PQ: cold={cold_ms:.2} ms | warm_avg={warm_avg_ms:.3} ms/frame",
                 pipe.direct_zero_copy_active
             );
         }
