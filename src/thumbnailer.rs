@@ -249,6 +249,37 @@ impl ThumbnailEngine {
         }
     }
 
+    /// Immediately cancels any pending hover/speculative thumbnail decode so post-seek playback
+    /// gets 100% exclusive GPU NVDEC and NAS SMB bandwidth (`0` competing random seeks!).
+    #[inline]
+    pub fn cancel_hover(&self) {
+        self.hover_secs_bits.store(NO_HOVER_BITS, Ordering::Release);
+    }
+
+    /// Lock-light cached-only lookup (`0` background decode triggered) used during active seek drags
+    /// and the post-seek stabilization window so preview thumbs never contend with 4K playback.
+    #[must_use]
+    pub fn lookup_cached_only(
+        &self,
+        hover_secs: f64,
+        duration_secs: f64,
+    ) -> Option<Arc<RenderImage>> {
+        if !hover_secs.is_finite() || duration_secs <= 1.5 {
+            return None;
+        }
+        let clamped = hover_secs.clamp(0.0, duration_secs);
+        let cur_gen = self.active_gen.load(Ordering::Acquire);
+        if cur_gen == 0 {
+            return None;
+        }
+        let c = self.cache.lock();
+        if c.file_gen != cur_gen {
+            return None;
+        }
+        let bucket = secs_to_bucket(clamped, c.step_secs);
+        c.lookup_nearest(cur_gen, bucket, 4).map(|(img, _)| img)
+    }
+
     /// Single-consumer drain for evicted D3D11 atlas textures (`0` locks, `< 8 ns` when empty).
     #[inline]
     pub fn pop_evicted_texture(&self) -> Option<Arc<RenderImage>> {
@@ -704,12 +735,20 @@ fn thumbnail_worker_loop(
 
             let h_secs = f64::from_bits(h_bits).clamp(0.0, current_duration);
             let center_b = secs_to_bucket(h_secs, current_step).min(max_bucket);
-            let offsets: [i32; 5] = [0, 1, -1, 2, -2];
+            // On NAS/SMB/network paths, ONLY decode the exact hovered bucket `[0]` — never trigger
+            // 4 extra speculative 4K random-seek decodes `[+1, -1, +2, -2]` that fight playback I/O!
+            let is_local_ssd =
+                crate::mmap_io::is_local_fixed_drive(std::path::Path::new(&current_path));
+            let offsets: &[i32] = if is_local_ssd {
+                &[0, 1, -1, 2, -2]
+            } else {
+                &[0]
+            };
             let mut decoded_any = false;
 
-            for off in offsets {
+            for &off in offsets {
                 let latest_bits = hover_secs_bits.load(Ordering::Acquire);
-                if latest_bits != h_bits && off != 0 {
+                if latest_bits == NO_HOVER_BITS || (latest_bits != h_bits && off != 0) {
                     break;
                 }
                 let cand_i64 = i64::from(center_b) + i64::from(off);

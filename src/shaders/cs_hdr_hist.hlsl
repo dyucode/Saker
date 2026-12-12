@@ -2,7 +2,7 @@
 // Inspired by Aleksoid1978 MPC Video Renderer 0.11.1 (`cs_hdr_hist`).
 // Uses group-shared 128-bin reduction to minimize global VRAM atomic contention (< 0.08 ms @ 4K60!).
 
-Texture2D<float> tex_y : register(t0);
+Texture2DArray<float> tex_y : register(t0);
 RWByteAddressBuffer hist_buf : register(u0);
 
 cbuffer MeasureCB : register(b0) {
@@ -26,7 +26,7 @@ void main(uint3 gid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
     if (px < width && py < height) {
         // P010 stores 10-bit studio-range luma [64..940] in the upper 10 bits of R16_UNORM:
         // raw normalized range is [64/1024 = 0.0625 .. 940/1024 = 0.91796875], span = 0.85546875.
-        float y_raw = tex_y.Load(int3(px, py, 0));
+        float y_raw = tex_y.Load(int4(px, py, 0, 0));
         float y_norm = saturate((y_raw - 0.0625) * 1.1689498);
         uint bin = min(127u, (uint)(y_norm * 127.0 + 0.5));
         InterlockedAdd(s_hist[bin], 1u);

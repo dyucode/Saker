@@ -1875,6 +1875,68 @@ fn wsola_dot_and_norm(nat: &[[f32; 2]], cand: &[[f32; 2]]) -> (f32, f32) {
     }
 }
 
+/// AVX2 / NEON bulk stereo gain pass over an interleaved `f32` WASAPI DMA buffer (`8` floats / cycle
+/// on AVX2). When `gain == 1.0`, executes `0` floating-point instructions (bit-exact passthrough!).
+#[inline]
+fn simd_scale_f32_inplace(samples: &mut [f32], gain: f32) {
+    if (gain - 1.0).abs() < 1e-6 {
+        return;
+    }
+    if gain <= 1e-6 {
+        samples.fill(0.0);
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::{_mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps};
+        let n = samples.len();
+        let chunks = n / 8;
+        let ptr = samples.as_mut_ptr();
+        // SAFETY: `ptr` points to `n` valid `f32` elements; `chunks * 8 <= n`.
+        unsafe {
+            let vg = _mm256_set1_ps(gain);
+            for i in 0..chunks {
+                let p = ptr.add(i * 8);
+                let v = _mm256_loadu_ps(p);
+                _mm256_storeu_ps(p, _mm256_mul_ps(v, vg));
+            }
+        }
+        for s in &mut samples[(chunks * 8)..] {
+            *s *= gain;
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+        let n = samples.len();
+        let chunks = n / 4;
+        let ptr = samples.as_mut_ptr();
+        // SAFETY: `ptr` points to `n` valid `f32` elements; `chunks * 4 <= n`.
+        unsafe {
+            let vg = vdupq_n_f32(gain);
+            for i in 0..chunks {
+                let p = ptr.add(i * 4);
+                let v = vld1q_f32(p);
+                vst1q_f32(p, vmulq_f32(v, vg));
+            }
+        }
+        for s in &mut samples[(chunks * 4)..] {
+            *s *= gain;
+        }
+        return;
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        target_arch = "aarch64"
+    )))]
+    {
+        for s in samples {
+            *s *= gain;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wasapi_render_loop(
     hot: &Arc<HotPlaybackState>,
@@ -2096,6 +2158,44 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                     let _ = resampler.prime_one(&pop_source_frame);
                 }
                 slice.fill(0.0);
+            } else if !use_wsola
+                && want_rate == dev_rate
+                && out_ch == 2
+                && fade_in_rem == 0
+                && !resampler.is_primed_for_pause()
+            {
+                // P1 #3 Bit-Exact Zero-Resampling Bulk Fast Path:
+                // 1 single `active_epoch.load`, 0 closures, 0 Lagrange math, AVX2 bulk gain (or 0-op at 100%)!
+                let target_ep = active_epoch.load(Ordering::Acquire);
+                let mut written_frames = 0_usize;
+                for frame_idx in 0..(avail as usize) {
+                    let mut got = None;
+                    while let Some(f) = pcm_ring.try_pop() {
+                        if f.epoch == target_ep {
+                            popped_epoch_cell.set(target_ep);
+                            if f.pts_secs >= 0.0 {
+                                latest_pts_cell.set(f.pts_secs);
+                            }
+                            got = Some([f.l, f.r]);
+                            break;
+                        }
+                    }
+                    let base = frame_idx * 2;
+                    if let Some([l, r]) = got {
+                        slice[base] = l;
+                        slice[base + 1] = r;
+                        written_frames += 1;
+                    } else {
+                        hit_underrun = true;
+                        slice[base..].fill(0.0);
+                        break;
+                    }
+                }
+                if written_frames > 0 {
+                    simd_scale_f32_inplace(&mut slice[..written_frames * 2], gain);
+                    played_source_frames = written_frames as f64;
+                    written_dev_frames = written_frames as u32;
+                }
             } else {
                 for frame_idx in 0..(avail as usize) {
                     let maybe_lr = if use_wsola {
@@ -2610,6 +2710,16 @@ mod tests {
         let (dot_ref, norm_ref) = wsola_dot_and_norm_scalar(&nat, &cand);
         if (dot_simd - dot_ref).abs() > 1e-3 || (norm_simd - norm_ref).abs() > 1e-3 {
             return Err("WSOLA SIMD dot/norm diverged from scalar reference");
+        }
+        let mut buf = [
+            0.25_f32, -0.5, 0.75, -0.1, 0.33, -0.8, 0.12, 0.99, -0.42, 0.17,
+        ];
+        let expected: Vec<f32> = buf.iter().map(|&v| v * 0.65).collect();
+        simd_scale_f32_inplace(&mut buf, 0.65);
+        for (a, b) in buf.iter().zip(expected.iter()) {
+            if (a - b).abs() > 1e-6 {
+                return Err("SIMD bulk audio gain diverged from scalar");
+            }
         }
         Ok(())
     }

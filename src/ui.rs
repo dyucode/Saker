@@ -309,6 +309,7 @@ pub struct PlayerView {
     last_scrub_dispatch: Instant,
     last_scrub_secs: f64,
     seek_settle_target: Option<(f64, Instant)>,
+    post_seek_quiet_until: Option<Instant>,
     is_dragging_volume: bool,
 
     // Bluetooth / USB / HDMI audio hot-plug auto-recovery (0-polling, event-driven)
@@ -469,6 +470,7 @@ impl PlayerView {
             last_scrub_dispatch: Instant::now(),
             last_scrub_secs: -1.0,
             seek_settle_target: None,
+            post_seek_quiet_until: None,
             is_dragging_volume: false,
             last_audio_hotplug_gen: crate::video_host::device_change_gen(),
             last_default_audio_endpoint: crate::video_host::query_default_audio_render_endpoint_id(
@@ -2526,6 +2528,7 @@ impl PlayerView {
         self.seek_drag_ratio = Some(clamped);
         self.seek_hover_ratio = Some(clamped);
         self.seek_settle_target = None;
+        self.thumbnailer.cancel_hover();
         let duration = self.snapshot.duration;
         if duration > 0.1 {
             let target = (f64::from(clamped) * duration).clamp(0.0, duration);
@@ -2583,6 +2586,8 @@ impl PlayerView {
     /// the progress bar never twitches backward to an earlier GOP keyframe.
     fn finish_seek_drag(&mut self, cx: &mut Context<Self>) {
         self.is_dragging_seek = false;
+        self.thumbnailer.cancel_hover();
+        self.post_seek_quiet_until = Some(Instant::now() + Duration::from_millis(2200));
         if let Some(rel) = self.seek_drag_ratio.take() {
             let duration = self.snapshot.duration;
             if duration > 0.1 {
@@ -4531,9 +4536,17 @@ impl PlayerView {
                                             let ch = self
                                                 .chapter_title_at(hover_secs)
                                                 .map(ToString::to_string);
-                                            let thumb = self
-                                                .thumbnailer
-                                                .request_and_get(hover_secs, duration);
+                                            let suppress_thumb_decode = self.is_dragging_seek
+                                                || self
+                                                    .post_seek_quiet_until
+                                                    .is_some_and(|t| Instant::now() < t);
+                                            let thumb = if suppress_thumb_decode {
+                                                self.thumbnailer
+                                                    .lookup_cached_only(hover_secs, duration)
+                                            } else {
+                                                self.thumbnailer
+                                                    .request_and_get(hover_secs, duration)
+                                            };
 
                                             if let Some(frame_img) = thumb {
                                                 let smooth_hr =
@@ -5850,49 +5863,100 @@ impl PlayerView {
             .cloned()
             .collect();
 
-        let render_cue_pill =
-            |cue: crate::rust_subtitle::ActiveSubtitleCue, fpx: f32, max_w: f32| {
-                let text_col = cue.color_rgb.map_or(rgb(0x00FA_FBFD), rgb);
-                let align_row = match cue.align {
-                    SubtitleAlign::TopLeft | SubtitleAlign::MidLeft | SubtitleAlign::BottomLeft => {
-                        div().w_full().flex().justify_start()
-                    }
-                    SubtitleAlign::TopRight
-                    | SubtitleAlign::MidRight
-                    | SubtitleAlign::BottomRight => div().w_full().flex().justify_end(),
-                    SubtitleAlign::TopCenter
-                    | SubtitleAlign::MidCenter
-                    | SubtitleAlign::BottomCenter => div().w_full().flex().justify_center(),
-                };
-                let pill_lines: Vec<String> = cue.text.lines().map(ToString::to_string).collect();
-                let mut pill = div()
-                    .max_w(px(max_w))
-                    .px(px((fpx * 0.42).clamp(8.0, 18.0)))
-                    .py(px((fpx * 0.16).clamp(3.0, 8.0)))
-                    .rounded(px(6.0))
-                    .bg(rgba(0x0608_0EB8))
-                    .shadow(subtle_shadow())
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(2.0));
-                for line in pill_lines {
-                    let mut line_el = div()
-                        .text_size(px(fpx))
-                        .line_height(px(fpx * 1.28))
-                        .font_weight(if cue.bold {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::SEMIBOLD
-                        })
-                        .text_color(text_col);
-                    if cue.italic {
-                        line_el = line_el.italic();
-                    }
-                    pill = pill.child(line_el.child(SharedString::from(line)));
+        let render_cue_transparent = |cue: crate::rust_subtitle::ActiveSubtitleCue,
+                                      fpx: f32,
+                                      max_w: f32| {
+            let text_col = cue.color_rgb.map_or(rgb(0x00FA_FBFD), rgb);
+            let align_row = match cue.align {
+                SubtitleAlign::TopLeft | SubtitleAlign::MidLeft | SubtitleAlign::BottomLeft => {
+                    div().w_full().flex().justify_start()
                 }
-                align_row.child(pill)
+                SubtitleAlign::TopRight | SubtitleAlign::MidRight | SubtitleAlign::BottomRight => {
+                    div().w_full().flex().justify_end()
+                }
+                SubtitleAlign::TopCenter
+                | SubtitleAlign::MidCenter
+                | SubtitleAlign::BottomCenter => div().w_full().flex().justify_center(),
             };
+            let align_mode = match cue.align {
+                SubtitleAlign::TopLeft | SubtitleAlign::MidLeft | SubtitleAlign::BottomLeft => 0_u8,
+                SubtitleAlign::TopRight | SubtitleAlign::MidRight | SubtitleAlign::BottomRight => {
+                    2_u8
+                }
+                SubtitleAlign::TopCenter
+                | SubtitleAlign::MidCenter
+                | SubtitleAlign::BottomCenter => 1_u8,
+            };
+            let weight = if cue.bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::SEMIBOLD
+            };
+            let italic = cue.italic;
+            let make_text_layer = |line_text: SharedString, col: gpui::Rgba| {
+                let mut el = div()
+                    .text_size(px(fpx))
+                    .line_height(px(fpx * 1.28))
+                    .font_weight(weight)
+                    .text_color(col);
+                el = match align_mode {
+                    0 => el.text_left(),
+                    2 => el.text_right(),
+                    _ => el.text_center(),
+                };
+                if italic {
+                    el = el.italic();
+                }
+                el.child(line_text)
+            };
+
+            // 100% transparent background (no dark box) with crisp 4-direction cinema halo + drop shadow
+            let mut stack = div()
+                .max_w(px(max_w))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0));
+            for raw_line in cue.text.lines() {
+                let shared = SharedString::from(raw_line.to_string());
+                let outline_col = rgba(0x0000_00B8);
+                let shadow_col = rgba(0x0000_00E6);
+                let line_box = div()
+                    .relative()
+                    .max_w(px(max_w))
+                    .child(
+                        make_text_layer(shared.clone(), shadow_col)
+                            .absolute()
+                            .top(px(1.8))
+                            .left(px(1.2))
+                            .w_full(),
+                    )
+                    .child(
+                        make_text_layer(shared.clone(), outline_col)
+                            .absolute()
+                            .top(px(-1.0))
+                            .left(px(-1.0))
+                            .w_full(),
+                    )
+                    .child(
+                        make_text_layer(shared.clone(), outline_col)
+                            .absolute()
+                            .top(px(-1.0))
+                            .left(px(1.0))
+                            .w_full(),
+                    )
+                    .child(
+                        make_text_layer(shared.clone(), outline_col)
+                            .absolute()
+                            .top(px(1.0))
+                            .left(px(-1.0))
+                            .w_full(),
+                    )
+                    .child(make_text_layer(shared, text_col).relative().w_full());
+                stack = stack.child(line_box);
+            }
+            align_row.child(stack)
+        };
 
         div()
             .absolute()
@@ -5907,7 +5971,7 @@ impl PlayerView {
                     .flex_col()
                     .gap(px(6.0));
                 for c in top_cues {
-                    col = col.child(render_cue_pill(
+                    col = col.child(render_cue_transparent(
                         c,
                         (base_font_px * 0.88).max(14.0),
                         max_line_w,
@@ -5926,7 +5990,7 @@ impl PlayerView {
                     .justify_center()
                     .gap(px(6.0));
                 for c in mid_cues {
-                    col = col.child(render_cue_pill(c, base_font_px, max_line_w));
+                    col = col.child(render_cue_transparent(c, base_font_px, max_line_w));
                 }
                 root.child(col)
             })
@@ -5940,7 +6004,7 @@ impl PlayerView {
                     .flex_col()
                     .gap(px(6.0));
                 for c in bot_cues {
-                    col = col.child(render_cue_pill(c, base_font_px, max_line_w));
+                    col = col.child(render_cue_transparent(c, base_font_px, max_line_w));
                 }
                 root.child(col)
             })

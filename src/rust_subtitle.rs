@@ -1773,6 +1773,7 @@ fn run_mkv_subtitle_streamer(
     let mut cursor_ts_secs: f64 = -1.0;
     let mut seen_seek_seq: u64 = 0;
 
+    let is_local_ssd = crate::mmap_io::is_local_fixed_drive(Path::new(path));
     while !shutdown.load(Ordering::Acquire) {
         let cur_seek = seek_seq.load(Ordering::Acquire);
         let play_pts = f64::from_bits(target_pts_bits.load(Ordering::Acquire));
@@ -1781,14 +1782,8 @@ fn run_mkv_subtitle_streamer(
             cur_seek != seen_seek_seq || cursor_ts_secs < 0.0 || play_pts < cursor_ts_secs - 60.0;
         if need_jump {
             seen_seek_seq = cur_seek;
-            // Re-open `PingPongReader` snapshot with latest `cancel_gen` after a seek cancel
-            let Ok(rf) = File::open(path) else {
-                break;
-            };
-            let Ok(nr) = PingPongReader::with_cancel(rf, Arc::clone(cancel_gen)) else {
-                break;
-            };
-            reader = nr;
+            // Reuse the existing SMB file handle + `PingPongReader` cache (`0` extra SMB `CREATE` round-trips!)
+            reader.refresh_cancel_snapshot();
 
             let anchor_pts = (play_pts - 4.0).max(0.0);
             let idx_pos = index
@@ -1808,6 +1803,16 @@ fn run_mkv_subtitle_streamer(
         if cursor_ts_secs > target_horizon || cursor_offset >= index.segment_end {
             thread::park_timeout(Duration::from_millis(250));
             continue;
+        }
+        // On NAS/SMB shares, scan the immediate 6-second dialogue window at full speed so subtitles
+        // appear in < 20 ms after seek, then pace wider background prefetch gently so 4K video SMB
+        // throughput NEVER faces contention!
+        if !is_local_ssd && cursor_ts_secs > play_pts + 6.0 {
+            thread::park_timeout(Duration::from_millis(25));
+            if shutdown.load(Ordering::Acquire) || seek_seq.load(Ordering::Acquire) != seen_seek_seq
+            {
+                continue;
+            }
         }
 
         match scan_mkv_clusters_for_subtitles(

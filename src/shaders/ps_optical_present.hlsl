@@ -6,8 +6,8 @@
 // 4. Exact BT.2020 -> BT.709 Primary Gamut Mapping with Highlight Desaturation;
 // 5. Triangular-PDF Interleaved Gradient Noise Ordered Dithering (zero 8-bit contour banding!).
 
-Texture2D<float> tex_y : register(t0);
-Texture2D<float2> tex_uv : register(t1);
+Texture2DArray<float> tex_y : register(t0);
+Texture2DArray<float2> tex_uv : register(t1);
 StructuredBuffer<float4> hdr_state : register(t2);
 SamplerState samp_linear : register(s0);
 
@@ -46,11 +46,11 @@ float sample_y_catmull_rom(float2 uv) {
     float2 tc3 = clamp((tc1 + 2.0) * inv_src_size, float2(0.0, 0.0), uv_max);
     float2 tc12 = clamp((tc1 + w2 / max(w12, 1e-5)) * inv_src_size, float2(0.0, 0.0), uv_max);
 
-    float s0 = tex_y.SampleLevel(samp_linear, float2(tc12.x, tc0.y), 0.0);
-    float s1 = tex_y.SampleLevel(samp_linear, float2(tc0.x, tc12.y), 0.0);
-    float s2 = tex_y.SampleLevel(samp_linear, float2(tc12.x, tc12.y), 0.0);
-    float s3 = tex_y.SampleLevel(samp_linear, float2(tc3.x, tc12.y), 0.0);
-    float s4 = tex_y.SampleLevel(samp_linear, float2(tc12.x, tc3.y), 0.0);
+    float s0 = tex_y.SampleLevel(samp_linear, float3(tc12.x, tc0.y, 0.0), 0.0);
+    float s1 = tex_y.SampleLevel(samp_linear, float3(tc0.x, tc12.y, 0.0), 0.0);
+    float s2 = tex_y.SampleLevel(samp_linear, float3(tc12.x, tc12.y, 0.0), 0.0);
+    float s3 = tex_y.SampleLevel(samp_linear, float3(tc3.x, tc12.y, 0.0), 0.0);
+    float s4 = tex_y.SampleLevel(samp_linear, float3(tc12.x, tc3.y, 0.0), 0.0);
 
     float cw0 = w12.x * w0.y;
     float cw1 = w0.x  * w12.y;
@@ -162,8 +162,8 @@ float4 main(PSIn inp) : SV_TARGET {
     float2 uv = min(ruv * uv_scale, uv_max);
     float y_raw = ((quality_flags & 1u) != 0u)
         ? sample_y_catmull_rom(uv)
-        : tex_y.SampleLevel(samp_linear, uv, 0.0);
-    float2 uv_raw = tex_uv.SampleLevel(samp_linear, uv, 0.0);
+        : tex_y.SampleLevel(samp_linear, float3(uv, 0.0), 0.0);
+    float2 uv_raw = tex_uv.SampleLevel(samp_linear, float3(uv, 0.0), 0.0);
 
     // Exact studio-range YCbCr unpacking for 10-bit P010 vs 8-bit NV12
     float y;

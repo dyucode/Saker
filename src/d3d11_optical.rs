@@ -26,7 +26,7 @@ use windows::{
             Direct3D::{
                 D3D_SRV_DIMENSION_BUFFER as D3D11_SRV_DIMENSION_BUFFER,
                 D3D_SRV_DIMENSION_BUFFEREX as D3D11_SRV_DIMENSION_BUFFEREX,
-                D3D_SRV_DIMENSION_TEXTURE2D as D3D11_SRV_DIMENSION_TEXTURE2D,
+                D3D_SRV_DIMENSION_TEXTURE2DARRAY as D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
                 D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             },
             Direct3D11::{
@@ -36,7 +36,7 @@ use windows::{
                 D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
                 D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
-                D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV,
+                D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_ARRAY_SRV,
                 D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_BUFFER,
                 D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC_0,
                 D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer, ID3D11ComputeShader,
@@ -296,6 +296,13 @@ pub struct D3d11OpticalPipeline {
     hdr_state_uav: ID3D11UnorderedAccessView,
     hdr_state_srv: ID3D11ShaderResourceView,
     staging: Option<CachedYuvStaging>,
+    direct_srv_cache: Vec<(
+        usize,
+        u32,
+        ID3D11ShaderResourceView,
+        ID3D11ShaderResourceView,
+    )>,
+    direct_zero_copy_active: bool,
     cached_backbuf_rtv: Option<(usize, ID3D11RenderTargetView)>,
     hdr_measure_frame_idx: u64,
 }
@@ -495,6 +502,8 @@ impl D3d11OpticalPipeline {
                 hdr_state_uav,
                 hdr_state_srv,
                 staging: None,
+                direct_srv_cache: Vec::with_capacity(32),
+                direct_zero_copy_active: false,
                 cached_backbuf_rtv: None,
                 hdr_measure_frame_idx: 0,
             })
@@ -557,11 +566,13 @@ impl D3d11OpticalPipeline {
 
             let y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: y_fmt,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
                 Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
+                    Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
                         MostDetailedMip: 0,
                         MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: 1,
                     },
                 },
             };
@@ -578,11 +589,13 @@ impl D3d11OpticalPipeline {
 
             let uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: uv_fmt,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
                 Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
+                    Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
                         MostDetailedMip: 0,
                         MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: 1,
                     },
                 },
             };
@@ -609,14 +622,96 @@ impl D3d11OpticalPipeline {
         }
     }
 
-    /// Releases the cached backbuffer RTV before swapchain `ResizeBuffers` or shutdown.
+    /// Attempts zero-copy direct `Texture2DArray` SRV binding straight onto the GPU hardware
+    /// decoder's DPB `P010`/`NV12` surface (`0` `CopySubresourceRegion`, saves ~1 GB/s VRAM bandwidth
+    /// at 4K60 P010!). Returns `None` gracefully on drivers lacking `D3D11_BIND_SHADER_RESOURCE`.
+    fn try_direct_dpb_srvs(
+        &mut self,
+        device: &ID3D11Device,
+        src_tex: &ID3D11Texture2D,
+        src_desc: &D3D11_TEXTURE2D_DESC,
+        subresource: u32,
+    ) -> Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)> {
+        let fmt = src_desc.Format;
+        if fmt != DXGI_FORMAT_P010 && fmt != DXGI_FORMAT_NV12 {
+            return None;
+        }
+        if (src_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) == 0 {
+            return None;
+        }
+        if subresource >= src_desc.ArraySize.max(1) {
+            return None;
+        }
+        let tex_key = windows::core::Interface::as_raw(src_tex) as usize;
+        if let Some((_, _, y_srv, uv_srv)) = self
+            .direct_srv_cache
+            .iter()
+            .find(|&&(k, sub, _, _)| k == tex_key && sub == subresource)
+        {
+            return Some((y_srv.clone(), uv_srv.clone()));
+        }
+
+        let (y_fmt, uv_fmt) = if fmt == DXGI_FORMAT_P010 {
+            (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+        } else {
+            (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+        };
+        let y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: y_fmt,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    FirstArraySlice: subresource,
+                    ArraySize: 1,
+                },
+            },
+        };
+        let uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: uv_fmt,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    FirstArraySlice: subresource,
+                    ArraySize: 1,
+                },
+            },
+        };
+
+        // SAFETY: `src_tex` advertises `D3D11_BIND_SHADER_RESOURCE` and `subresource < ArraySize`.
+        unsafe {
+            let mut y_opt = None;
+            device
+                .CreateShaderResourceView(src_tex, Some(&raw const y_desc), Some(&raw mut y_opt))
+                .ok()?;
+            let y_srv = y_opt?;
+            let mut uv_opt = None;
+            device
+                .CreateShaderResourceView(src_tex, Some(&raw const uv_desc), Some(&raw mut uv_opt))
+                .ok()?;
+            let uv_srv = uv_opt?;
+            if self.direct_srv_cache.len() >= 32 {
+                self.direct_srv_cache.clear();
+            }
+            self.direct_srv_cache
+                .push((tex_key, subresource, y_srv.clone(), uv_srv.clone()));
+            Some((y_srv, uv_srv))
+        }
+    }
+
+    /// Releases cached backbuffer RTV & direct DPB SRVs before swapchain `ResizeBuffers` or teardown.
     pub fn invalidate_backbuffer_rtv(&mut self) {
         self.cached_backbuf_rtv = None;
+        self.direct_srv_cache.clear();
     }
 
     /// Resets dynamic HDR scene-cut peak tracking state (call on file load / major seek).
     pub fn reset_hdr_measurement(&mut self, ctx: &ID3D11DeviceContext) {
         self.hdr_measure_frame_idx = 0;
+        self.direct_srv_cache.clear();
         let init_state: [f32; 4] = [1000.0, 1000.0, 0.5, 0.0];
         // SAFETY: Updates the 16-byte GPU-resident `hdr_state` buffer cleanly on the video thread.
         unsafe {
@@ -649,16 +744,26 @@ impl D3d11OpticalPipeline {
         unsafe {
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             src_tex.GetDesc(&raw mut src_desc);
-            if !self.ensure_staging_for_source(device, &src_desc) {
-                return false;
-            }
-            let Some(ref st) = self.staging else {
-                return false;
-            };
 
-            // 0.06 ms VRAM-to-VRAM slice copy (zero PCIe, works on both ArraySize>1 DPB pools and
-            // decoder-only textures lacking `D3D11_BIND_SHADER_RESOURCE`!).
-            ctx.CopySubresourceRegion(&st.tex, 0, 0, 0, 0, src_tex, subresource, None);
+            // P0 #1: Prefer zero-copy direct `Texture2DArray` SRV sampling straight from the hardware
+            // decoder's DPB texture (`0` `CopySubresourceRegion`, saves ~1 GB/s VRAM bandwidth @ 4K60!).
+            // Automatically falls back to cached 1-slice VRAM copy on drivers without `BIND_SHADER_RESOURCE`.
+            let (y_srv, uv_srv, coded_w_u32, coded_h_u32) = if let Some((dy, duv)) =
+                self.try_direct_dpb_srvs(device, src_tex, &src_desc, subresource)
+            {
+                self.direct_zero_copy_active = true;
+                (dy, duv, src_desc.Width, src_desc.Height)
+            } else {
+                self.direct_zero_copy_active = false;
+                if !self.ensure_staging_for_source(device, &src_desc) {
+                    return false;
+                }
+                let Some(ref st) = self.staging else {
+                    return false;
+                };
+                ctx.CopySubresourceRegion(&st.tex, 0, 0, 0, 0, src_tex, subresource, None);
+                (st.y_srv.clone(), st.uv_srv.clone(), st.width, st.height)
+            };
 
             // Pass 1: Dynamic HDR peak measurement (`PQ -> SDR` only, `< 0.06 ms` avg @ 4K!).
             // Runs immediately on frame 0 after load/seek and every 2nd frame thereafter (30 Hz at 60fps),
@@ -669,8 +774,8 @@ impl D3d11OpticalPipeline {
                 if run_measure {
                     let stride = if params.src_w >= 2560 { 8_u32 } else { 4_u32 };
                     let measure_cb = MeasureCb {
-                        width: params.src_w.min(st.width),
-                        height: params.src_h.min(st.height),
+                        width: params.src_w.min(coded_w_u32),
+                        height: params.src_h.min(coded_h_u32),
                         stride,
                         is_hlg: 0,
                     };
@@ -687,7 +792,7 @@ impl D3d11OpticalPipeline {
                     let hist_uav_opt = Some(self.hist_uav.clone());
                     ctx.CSSetShader(Some(&self.cs_hdr_hist), None);
                     ctx.CSSetConstantBuffers(0, Some(&[Some(self.cb_measure.clone())]));
-                    ctx.CSSetShaderResources(0, Some(&[Some(st.y_srv.clone())]));
+                    ctx.CSSetShaderResources(0, Some(&[Some(y_srv.clone())]));
                     ctx.CSSetUnorderedAccessViews(0, 1, Some(&raw const hist_uav_opt), None);
 
                     let sampled_w = measure_cb.width.div_ceil(stride);
@@ -753,10 +858,10 @@ impl D3d11OpticalPipeline {
             let obsidian = [9.0 / 255.0, 10.0 / 255.0, 13.0 / 255.0, 1.0];
             ctx.ClearRenderTargetView(&rtv, &obsidian);
 
-            let coded_w = st.width.max(1) as f32;
-            let coded_h = st.height.max(1) as f32;
-            let vis_w = params.src_w.min(st.width).max(1) as f32;
-            let vis_h = params.src_h.min(st.height).max(1) as f32;
+            let coded_w = coded_w_u32.max(1) as f32;
+            let coded_h = coded_h_u32.max(1) as f32;
+            let vis_w = params.src_w.min(coded_w_u32).max(1) as f32;
+            let vis_h = params.src_h.min(coded_h_u32).max(1) as f32;
             let mut qflags = 0_u32;
             if params.hq_scaling {
                 qflags |= 1;
@@ -810,11 +915,7 @@ impl D3d11OpticalPipeline {
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb_present.clone())]));
             ctx.PSSetShaderResources(
                 0,
-                Some(&[
-                    Some(st.y_srv.clone()),
-                    Some(st.uv_srv.clone()),
-                    Some(self.hdr_state_srv.clone()),
-                ]),
+                Some(&[Some(y_srv), Some(uv_srv), Some(self.hdr_state_srv.clone())]),
             );
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler_linear.clone())]));
             ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
@@ -912,7 +1013,7 @@ mod tests {
                 Width: 3840,
                 Height: 2160,
                 MipLevels: 1,
-                ArraySize: 1,
+                ArraySize: 4,
                 Format: DXGI_FORMAT_P010,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
@@ -936,8 +1037,8 @@ mod tests {
             };
 
             let rt_desc = D3D11_TEXTURE2D_DESC {
-                Width: 1920,
-                Height: 1080,
+                Width: 3840,
+                Height: 2160,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -969,28 +1070,34 @@ mod tests {
                 letterbox_rect: RECT {
                     left: 0,
                     top: 0,
-                    right: 1920,
-                    bottom: 1080,
+                    right: 3840,
+                    bottom: 2160,
                 },
             };
             let t_cold = std::time::Instant::now();
-            let ok = pipe.render_to_backbuffer(&dev, &ctx, &src_tex, 0, &rt_tex, params);
+            let ok = pipe.render_to_backbuffer(&dev, &ctx, &src_tex, 2, &rt_tex, params);
             ctx.Flush();
             let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
             if !ok {
                 return Err("D3d11OpticalPipeline::render_to_backbuffer failed on 4K P010");
             }
+            if !pipe.direct_zero_copy_active {
+                return Err(
+                    "Expected zero-copy direct Texture2DArray SRV path on BIND_SHADER_RESOURCE P010",
+                );
+            }
 
             let t_warm = std::time::Instant::now();
-            for _ in 0..20 {
-                if !pipe.render_to_backbuffer(&dev, &ctx, &src_tex, 0, &rt_tex, params) {
+            for i in 0..20_u32 {
+                if !pipe.render_to_backbuffer(&dev, &ctx, &src_tex, i % 4, &rt_tex, params) {
                     return Err("Warm 4K P010 optical render failed");
                 }
             }
             ctx.Flush();
             let warm_avg_ms = (t_warm.elapsed().as_secs_f64() * 1000.0) / 20.0;
             println!(
-                "[Stage2 Optical Bench] 4K P010 Compute HDR + BT.2390 Catmull-Rom + Dither: cold={cold_ms:.2} ms | warm_avg={warm_avg_ms:.3} ms/frame"
+                "[Stage2 Optical Bench] 4K->4K P010 Direct Zero-Copy DPB SRV ({}) + BT.2390 Catmull-Rom + Dither: cold={cold_ms:.2} ms | warm_avg={warm_avg_ms:.3} ms/frame",
+                pipe.direct_zero_copy_active
             );
         }
         Ok(())

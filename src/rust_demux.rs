@@ -128,6 +128,15 @@ impl<R: Read + Seek> PingPongReader<R> {
         self.cache_hits
     }
 
+    /// Re-synchronizes `expected_gen` to the latest cancel counter so an existing `PingPongReader`
+    /// can resume scanning at a new seek offset without re-opening the underlying SMB file handle!
+    #[inline]
+    pub fn refresh_cancel_snapshot(&mut self) {
+        if let Some(ref cancel) = self.cancel_gen {
+            self.expected_gen = cancel.load(Ordering::Acquire);
+        }
+    }
+
     #[inline]
     fn check_cancelled(&self) -> io::Result<()> {
         if let Some(ref cancel) = self.cancel_gen

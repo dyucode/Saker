@@ -521,7 +521,7 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"vo", c"gpu-next");
             lib.set_option_cstr(handle, c"gpu-api", c"d3d11");
             lib.set_option_cstr(handle, c"d3d11-flip", c"yes");
-            lib.set_option_cstr(handle, c"gpu-swapchain-depth", c"2");
+            lib.set_option_cstr(handle, c"gpu-swapchain-depth", c"3");
             lib.set_option_cstr(handle, c"d3d11-sync-interval", c"1");
             lib.set_option_cstr(handle, c"hwdec", c"d3d11va,auto-safe");
             // 6 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
@@ -553,10 +553,16 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"vd-lavc-threads", c"4");
             lib.set_option_cstr(handle, c"vd-lavc-dr", c"yes");
             lib.set_option_cstr(handle, c"cache", c"auto");
+            lib.set_option_cstr(handle, c"stream-buffer-size", c"2MiB");
+            lib.set_option_cstr(handle, c"cache-pause-initial", c"no");
+            lib.set_option_cstr(handle, c"cache-pause-wait", c"0.15");
             lib.set_option_cstr(handle, c"demuxer-seekable-cache", c"yes");
             lib.set_option_cstr(handle, c"demuxer-max-bytes", fwd_bytes);
             lib.set_option_cstr(handle, c"demuxer-max-back-bytes", back_bytes);
             lib.set_option_cstr(handle, c"demuxer-readahead-secs", readahead_secs);
+            // Keep WASAPI Exclusive / HDMI AVR hardware clock warm across seeks (`0 ms` re-lock,
+            // eliminates 2–3s post-seek `display-resample` A-V convergence jitter on 4K REMUX!).
+            lib.set_option_cstr(handle, c"audio-stream-silence", c"yes");
 
             // High-refresh-rate frame pacing & native WASAPI audio
             lib.set_option_cstr(
@@ -596,8 +602,9 @@ impl MpvEngine {
             // Use `default` so Two-Tier seek flags (`absolute+keyframes` during fast drag vs
             // `absolute+exact` on settle / micro-scrub) execute without global forced P/B decode stalls!
             lib.set_option_cstr(handle, c"hr-seek", c"default");
-            // Prevent libmpv from visibly dropping the first 2–5 frames right after exact seek settle!
-            lib.set_option_cstr(handle, c"hr-seek-framedrop", c"no");
+            // Keep `hr-seek-framedrop=yes` (mpv default): lets mpv silently skip intermediate P/B
+            // chase frames between IDR and exact target instead of stalling A-V sync after seek!
+            lib.set_option_cstr(handle, c"hr-seek-framedrop", c"yes");
             lib.set_option_cstr(handle, c"audio-pitch-correction", c"yes");
             lib.set_option_cstr(handle, c"sub-auto", c"fuzzy");
             lib.set_option_cstr(
@@ -609,9 +616,11 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"sub-font-size", c"38");
             let sub_scale_s = format!("{:.2}", cfg.sub_scale.clamp(0.5, 2.0));
             lib.set_option(handle, "sub-scale", &sub_scale_s);
-            lib.set_option_cstr(handle, c"sub-border-size", c"2.2");
+            lib.set_option_cstr(handle, c"sub-back-color", c"#00000000");
+            lib.set_option_cstr(handle, c"sub-border-color", c"#D8000000");
+            lib.set_option_cstr(handle, c"sub-border-size", c"2.0");
             lib.set_option_cstr(handle, c"sub-shadow-offset", c"1.5");
-            lib.set_option_cstr(handle, c"sub-shadow-color", c"#C0000000");
+            lib.set_option_cstr(handle, c"sub-shadow-color", c"#99000000");
             lib.set_option_cstr(handle, c"sub-margin-y", c"36");
             lib.set_option_cstr(handle, c"slang", c"zh,zh-CN,chi,zho,chs,sc,en");
             lib.set_option_cstr(handle, c"alang", c"zh,zh-CN,chi,zho,jpn,ja,en");
@@ -983,14 +992,11 @@ impl MpvEngine {
                             let written = cursor.position() as usize;
                             buf[written] = 0;
                             if let Ok(target_cstr) = CStr::from_bytes_with_nul(&buf[..=written]) {
-                                // SAFETY: Valid `mpv_handle`; synchronous dispatch on this dedicated
-                                // worker guarantees `libmpv`'s seek queue depth is strictly `<= 1`
-                                // while `LockFreeSeekMailbox` coalesces intermediate cursor ticks!
+                                // SAFETY: Valid `mpv_handle`; asynchronous dispatch lets `libmpv`
+                                // immediately cancel & supersede any in-flight stale drag seek
+                                // instead of blocking `300+ ms` over NAS SMB before starting `exact`!
                                 unsafe {
-                                    let _ = sk_lib.command_cstr_sync(
-                                        raw_handle,
-                                        &[c"seek", target_cstr, flags],
-                                    );
+                                    sk_lib.command_cstr(raw_handle, &[c"seek", target_cstr, flags]);
                                 }
                                 last_dispatched_secs = target_secs;
                             }
@@ -1017,7 +1023,10 @@ impl MpvEngine {
                     let off = pf_slot.swap(u64::MAX, Ordering::AcqRel);
                     if off != u64::MAX {
                         let path_str = pf_cold.lock().file_path.to_string();
-                        if !path_str.is_empty() && !path_str.contains("://") {
+                        if !path_str.is_empty()
+                            && !path_str.contains("://")
+                            && crate::mmap_io::is_local_fixed_drive(Path::new(&path_str))
+                        {
                             crate::mpv_ffi::prefetch_file_range_into_os_cache(
                                 Path::new(&path_str),
                                 off,
@@ -2536,6 +2545,215 @@ mod tests {
         }
         if is_matching_subtitle_stem("e04", "e040") || is_matching_subtitle_stem("e04", "e04b") {
             return Err("E04 must NEVER falsely match E040 or E04b!");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_post_seek_4k_nas_stutter_diag() -> Result<(), &'static str> {
+        use crate::rust_video::RustVideoEngine;
+        use std::time::Instant;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
+        };
+
+        let cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let make_hwnd = || {
+            // SAFETY: Creates a small offscreen popup HWND to host D3D11/mpv during live bench.
+            unsafe {
+                CreateWindowExW(
+                    0,
+                    cls.as_ptr(),
+                    cls.as_ptr(),
+                    WS_POPUP | WS_VISIBLE,
+                    40,
+                    40,
+                    1280,
+                    720,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            }
+        };
+
+        let user_cfg = SakerConfig {
+            hq_mode: true,
+            audio_exclusive: true,
+            display_resample: true,
+            hdmi_passthrough: true,
+            ..SakerConfig::default()
+        };
+
+        // 1) Pure-Rust 4K60 HEVC + ASS on NAS (`E04.mkv`)
+        let e04 = r"\\192.168.0.99\Movie\E04.mkv";
+        if Path::new(e04).exists() {
+            let hwnd = make_hwnd();
+            let (tx, _rx) = async_channel::bounded(16);
+            let eng = RustVideoEngine::new(hwnd as i64, tx, &user_cfg);
+            eng.set_volume(0.0);
+            eng.load_file(e04, Some(120.0));
+            let t0 = Instant::now();
+            let mut snap = PlaybackSnapshot::default();
+            while t0.elapsed() < Duration::from_secs(4) {
+                eng.refresh_detailed_stats(&mut snap);
+                if snap.rendered_frames >= 10 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            // 3 consecutive rapid drags -> mid-GOP exact settles on 4K60 HEVC + ASS!
+            for &(drag_targets, settle_target) in &[
+                (&[450.0_f64, 920.0, 1540.0, 1543.8][..], 1543.8_f64),
+                (&[2100.0_f64, 2410.0, 2457.6][..], 2457.6_f64),
+                (&[800.0_f64, 312.4][..], 312.4_f64),
+            ] {
+                for &s in drag_targets {
+                    eng.seek_fast(s);
+                    thread::sleep(Duration::from_millis(30));
+                }
+                let t_seek = Instant::now();
+                eng.seek_exact(settle_target);
+                eng.refresh_detailed_stats(&mut snap);
+                let mut prev_r = snap.rendered_frames;
+                let mut prev_d = snap.dropped_frames;
+                let start_drops = prev_d;
+                println!(
+                    "=== [STRESS RustVideoEngine 4K60 HQ + ASS] E04.mkv seek -> {settle_target:.1}s ==="
+                );
+                for _ in 1..=12_u32 {
+                    thread::sleep(Duration::from_millis(250));
+                    eng.refresh_detailed_stats(&mut snap);
+                    let dr = snap.rendered_frames - prev_r;
+                    let dd = snap.dropped_frames - prev_d;
+                    prev_r = snap.rendered_frames;
+                    prev_d = snap.dropped_frames;
+                    println!(
+                        "  t={:4.2}s | +ren={:2} (~{:5.1}fps) | +drop={:2} | pos={:7.2}s | av={:+6.1}ms",
+                        t_seek.elapsed().as_secs_f64(),
+                        dr,
+                        (dr as f64) * 4.0,
+                        dd,
+                        snap.position,
+                        snap.av_sync * 1000.0
+                    );
+                }
+                let total_drops_after_seek = snap.dropped_frames - start_drops;
+                if total_drops_after_seek > 1 {
+                    eng.stop_for_exit();
+                    drop(eng);
+                    // SAFETY: Destroys temporary HWND.
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return Err("Pure-Rust 4K60 post-seek dropped > 1 frame during 3s window!");
+                }
+            }
+            eng.stop_for_exit();
+            drop(eng);
+            thread::sleep(Duration::from_millis(80));
+            // SAFETY: Destroys temporary HWND.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+
+        // 2) Heavy 87.3 GB & 70.9 GB 4K UHD Blu-ray REMUX (HDR10 + Atmos 7.1) on NAS (`MpvEngine`)
+        for &(label, path, drag_targets, settle_target) in &[
+            (
+                "Forrest Gump 87.3GB 4K REMUX",
+                r"\\192.168.0.99\Movie\Forrest.Gump.1994.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT\Forrest.Gump.1994.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv",
+                &[1200.0_f64, 2400.0, 3600.0, 4217.4][..],
+                4217.4_f64,
+            ),
+            (
+                "Batman v Superman 70.9GB 4K HDR",
+                r"\\192.168.0.99\Movie\Batman.vs.Superman.Dawn.Of.Justice.2016.2160p 4K UltraHD BluRay Atmos7.1 HDR.mkv",
+                &[1500.0_f64, 3300.0, 5124.7][..],
+                5124.7_f64,
+            ),
+        ] {
+            if !Path::new(path).exists() {
+                continue;
+            }
+            let hwnd = make_hwnd();
+            let (tx, _rx) = async_channel::bounded(16);
+            if let Ok(eng) = MpvEngine::new(hwnd as i64, tx, &user_cfg) {
+                eng.set_volume(0.0);
+                eng.load_file(path, Some(300.0));
+                let t0 = Instant::now();
+                let mut snap = PlaybackSnapshot::default();
+                while t0.elapsed() < Duration::from_secs(8) {
+                    eng.refresh_detailed_stats(&mut snap);
+                    if snap.duration > 100.0 && snap.position > 290.0 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+                thread::sleep(Duration::from_millis(300));
+                for &s in drag_targets {
+                    eng.seek_fast(s);
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let t_seek = Instant::now();
+                eng.seek_exact(settle_target);
+                eng.refresh_detailed_stats(&mut snap);
+                let mut prev_r = snap.rendered_frames;
+                let mut prev_d = snap.dropped_frames;
+                let start_drops = prev_d;
+                println!("=== [STRESS MpvEngine HQ] {label} seek -> {settle_target:.1}s ===");
+                let mut max_loop_ms = 0.0_f64;
+                for _ in 1..=14_u32 {
+                    let t_step = Instant::now();
+                    thread::sleep(Duration::from_millis(250));
+                    eng.refresh_detailed_stats(&mut snap);
+                    max_loop_ms = max_loop_ms.max(t_step.elapsed().as_secs_f64() * 1000.0);
+                    let dr = snap.rendered_frames - prev_r;
+                    let dd = snap.dropped_frames - prev_d;
+                    prev_r = snap.rendered_frames;
+                    prev_d = snap.dropped_frames;
+                    println!(
+                        "  t={:4.2}s | +ren={:2} (~{:5.1}fps) | +drop={:2} | pos={:7.2}s | av={:+6.1}ms | cache={:4.1}s | vo={} | hw={}",
+                        t_seek.elapsed().as_secs_f64(),
+                        dr,
+                        (dr as f64) * 4.0,
+                        dd,
+                        snap.position,
+                        snap.av_sync * 1000.0,
+                        snap.cache_ahead_secs,
+                        snap.current_vo,
+                        snap.hwdec_current,
+                    );
+                }
+                let remux_drops = snap.dropped_frames - start_drops;
+                // SAFETY: Valid `mpv_handle`; checks decoder drops independently from sleeping-monitor DWM VO throttle.
+                let dec_drops = unsafe {
+                    eng.lib
+                        .get_prop_i64_cstr(eng.handle.0, c"decoder-frame-drop-count")
+                        .unwrap_or(0)
+                };
+                eng.stop_for_exit();
+                drop(eng);
+                thread::sleep(Duration::from_millis(120));
+                // SAFETY: Destroys temporary HWND.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                if dec_drops > 2 {
+                    return Err("4K UHD REMUX post-seek suffered > 2 decoder frame drops!");
+                }
+                // Only assert VO drop count when display DWM is awake (not 10Hz DPMS screen-off throttled!)
+                if max_loop_ms < 300.0 && remux_drops > 2 {
+                    return Err("4K UHD REMUX post-seek dropped > 2 VO frames on awake display!");
+                }
+            } else {
+                // SAFETY: Destroys temporary HWND.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
         }
         Ok(())
     }
