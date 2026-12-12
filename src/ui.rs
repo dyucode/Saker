@@ -341,6 +341,12 @@ pub struct PlayerView {
     library_tab: LibraryTab,
     library_scanning: bool,
     music_queue: std::collections::VecDeque<String>,
+    secondary_sub_id: i64,
+    video_brightness: i32,
+    video_contrast: i32,
+    video_saturation: i32,
+    video_gamma: i32,
+    video_zoom: f64,
     album_art: Option<Arc<Image>>,
     focus_handle: FocusHandle,
     mark_amber: Arc<Image>,
@@ -523,6 +529,12 @@ impl PlayerView {
             library_tab: LibraryTab::Tracks,
             library_scanning: false,
             music_queue: std::collections::VecDeque::new(),
+            secondary_sub_id: 0,
+            video_brightness: 0,
+            video_contrast: 0,
+            video_saturation: 0,
+            video_gamma: 0,
+            video_zoom: 0.0,
             album_art: None,
             focus_handle,
             mark_amber,
@@ -730,6 +742,25 @@ impl PlayerView {
                             view.last_eof_count = eof_now;
                             if hot_audio {
                                 view.handle_music_track_ended(cx);
+                                return;
+                            } else if view.config.auto_next_episode
+                                && view.playlist_index + 1 < view.playlist.len()
+                            {
+                                let next_idx = view.playlist_index + 1;
+                                let next_name = Path::new(&view.playlist[next_idx])
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                view.play_playlist_index(next_idx, false, cx);
+                                view.show_osd(
+                                    icons::NEXT,
+                                    format!(
+                                        "{}: {next_name}",
+                                        view.config.lang().tr("自动连播下一集", "Up Next")
+                                    ),
+                                    cx,
+                                );
                                 return;
                             }
                         }
@@ -1542,6 +1573,8 @@ impl PlayerView {
         self.last_sub_cue_gen = 0;
         self.last_sub_tracks_gen = 0;
         self.ab_loop_ui = None;
+        self.secondary_sub_id = 0;
+        self.video_zoom = 0.0;
         self.active_popover = ActivePopover::None;
         self.drawer_open = false;
         let _ = eng.sync_snapshot(&mut self.snapshot);
@@ -3362,6 +3395,28 @@ impl PlayerView {
             }
             "pageup" if self.snapshot.has_media => {
                 self.play_playlist_delta(-1, cx);
+            }
+            "n" if shift && self.snapshot.has_media && !self.snapshot.is_audio_only => {
+                if let Some(eng) = self.engine() {
+                    eng.seek_relative(85.0);
+                    self.show_osd(
+                        icons::NEXT,
+                        lang.tr("跳过片头 +85s", "Skip Intro +85s"),
+                        cx,
+                    );
+                }
+            }
+            "0" if ctrl && self.snapshot.has_media && !self.snapshot.is_audio_only => {
+                self.video_zoom = 0.0;
+                if let Some(eng) = self.engine() {
+                    eng.set_video_zoom(0.0);
+                }
+                self.show_osd(
+                    icons::HQ_OPTICAL_ON,
+                    lang.tr("画面缩放: 100%", "Video Zoom: 100%"),
+                    cx,
+                );
+                cx.notify();
             }
             "pagedown" | "n" if self.snapshot.has_media && self.playlist.len() > 1 => {
                 self.play_playlist_delta(1, cx);
@@ -7532,6 +7587,61 @@ impl PlayerView {
                                                     .truncate()
                                                     .child(SharedString::from(t.label)),
                                             )
+                                            .when(!sel, |r| {
+                                                let is_sec = self.secondary_sub_id == id;
+                                                r.child(
+                                                    div()
+                                                        .id(("sub-sec-btn", id as usize))
+                                                        .cursor_pointer()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(if is_sec {
+                                                            rgba(0xFFB5_4733)
+                                                        } else {
+                                                            rgba(0xFFFF_FF0C)
+                                                        })
+                                                        .hover(|st| st.bg(rgba(0xFFB5_4744)))
+                                                        .text_size(px(10.0))
+                                                        .text_color(if is_sec {
+                                                            rgb(ACCENT_AMBER)
+                                                        } else {
+                                                            rgb(TEXT_MUTED)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                let next_sec = if this.secondary_sub_id == id {
+                                                                    0
+                                                                } else {
+                                                                    id
+                                                                };
+                                                                this.secondary_sub_id = next_sec;
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.set_secondary_subtitle_track(next_sec);
+                                                                }
+                                                                this.show_osd(
+                                                                    icons::SUBTITLES,
+                                                                    if next_sec > 0 {
+                                                                        this.config.lang().tr(
+                                                                            "双语副字幕已开启",
+                                                                            "Secondary Subtitle ON",
+                                                                        )
+                                                                    } else {
+                                                                        this.config.lang().tr(
+                                                                            "双语副字幕已关闭",
+                                                                            "Secondary Subtitle OFF",
+                                                                        )
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child(lang.tr("副", "2nd")),
+                                                )
+                                            })
                                             .when(sel, |r| {
                                                 r.child(icon(icons::CHECK, 12.5, rgb(ACCENT_AMBER)))
                                             })
@@ -7964,6 +8074,136 @@ impl PlayerView {
                                         }),
                                     )
                                     .child(lang.tr("黑边", "Bar")),
+                            )
+                    }),
+            )
+            // Subtitle Delay Row: -0.1s / Reset / +0.1s (synced with Z/X shortcuts!)
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(2.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(lang.tr("字幕延迟", "Sub Delay")),
+                    )
+                    .child({
+                        let delay_s = self
+                            .engine()
+                            .map_or(0.0, |e| (e.sub_delay_ms() as f64) / 1000.0);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("sub-delay-minus")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xFFFF_FF0C))
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(eng) = this.engine()
+                                                && let Some(secs) = eng.adjust_sub_delay_ms(-100)
+                                            {
+                                                this.show_osd(
+                                                    icons::SUBTITLES,
+                                                    format!(
+                                                        "{}: {secs:+.1}s",
+                                                        this.config.lang().tr("字幕延迟", "Sub Delay")
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("-0.1s"),
+                            )
+                            .child(
+                                div()
+                                    .id("sub-delay-reset")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xFFFF_FF0C))
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(if delay_s.abs() > 0.01 {
+                                        rgb(ACCENT_AMBER)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(eng) = this.engine() {
+                                                let _ = eng.reset_sub_delay();
+                                            }
+                                            this.show_osd(
+                                                icons::SUBTITLES,
+                                                format!(
+                                                    "{}: 0.0s",
+                                                    this.config.lang().tr("字幕延迟", "Sub Delay")
+                                                ),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(format!("{delay_s:+.1}s")),
+                            )
+                            .child(
+                                div()
+                                    .id("sub-delay-plus")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xFFFF_FF0C))
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(eng) = this.engine()
+                                                && let Some(secs) = eng.adjust_sub_delay_ms(100)
+                                            {
+                                                this.show_osd(
+                                                    icons::SUBTITLES,
+                                                    format!(
+                                                        "{}: {secs:+.1}s",
+                                                        this.config.lang().tr("字幕延迟", "Sub Delay")
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+0.1s"),
                             )
                     }),
             )
@@ -9177,6 +9417,176 @@ impl PlayerView {
                                         cx.stop_propagation();
                                     }),
                                 ))
+                                .child(self.setting_toggle_row(
+                                    "sw-auto-next",
+                                    icons::NEXT,
+                                    lang.tr("追剧自动连播下一集", "Auto-Next Episode"),
+                                    lang.tr(
+                                        "视频播完自动续播同目录下一集（Shift+N 一键跳片头 +85s）",
+                                        "Auto-plays next video in folder (Shift+N skips intro +85s)",
+                                    ),
+                                    cfg.auto_next_episode,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.auto_next_episode =
+                                            !this.config.auto_next_episode;
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                // Video Color Equalizer (Brightness / Contrast / Saturation / Gamma)
+                                .child({
+                                    let b = self.video_brightness;
+                                    let c = self.video_contrast;
+                                    let s = self.video_saturation;
+                                    let g = self.video_gamma;
+                                    let dirty = b != 0 || c != 0 || s != 0 || g != 0;
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(10.0))
+                                        .bg(rgba(0xFFFF_FF06))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .child(lang.tr(
+                                                            "画面色彩微调 (Video EQ)",
+                                                            "Video Color Equalizer",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("veq-reset")
+                                                        .cursor_pointer()
+                                                        .px(px(8.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(rgba(0xFFFF_FF0C))
+                                                        .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                                        .text_size(px(10.5))
+                                                        .text_color(if dirty {
+                                                            rgb(ACCENT_AMBER)
+                                                        } else {
+                                                            rgb(TEXT_MUTED)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.video_brightness = 0;
+                                                                this.video_contrast = 0;
+                                                                this.video_saturation = 0;
+                                                                this.video_gamma = 0;
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.set_video_eq(0, 0, 0, 0);
+                                                                }
+                                                                cx.notify();
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child(lang.tr("复位", "Reset")),
+                                                ),
+                                        )
+                                        .child(div().flex().items_center().justify_between().gap(px(4.0)).children(
+                                            [
+                                                (0_usize, lang.tr("亮度", "Brt"), b),
+                                                (1_usize, lang.tr("对比", "Con"), c),
+                                                (2_usize, lang.tr("饱和", "Sat"), s),
+                                                (3_usize, lang.tr("伽马", "Gam"), g),
+                                            ]
+                                            .into_iter()
+                                            .map(|(idx, lbl, val)| {
+                                                div()
+                                                    .flex_1()
+                                                    .px(px(6.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(0x0608_0DFF))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .id(("veq-m", idx))
+                                                            .cursor_pointer()
+                                                            .px(px(4.0))
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(TEXT_SECONDARY))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    match idx {
+                                                                        0 => this.video_brightness = (this.video_brightness - 5).clamp(-50, 50),
+                                                                        1 => this.video_contrast = (this.video_contrast - 5).clamp(-50, 50),
+                                                                        2 => this.video_saturation = (this.video_saturation - 5).clamp(-50, 50),
+                                                                        _ => this.video_gamma = (this.video_gamma - 5).clamp(-50, 50),
+                                                                    }
+                                                                    if let Some(eng) = this.engine() {
+                                                                        eng.set_video_eq(
+                                                                            this.video_brightness,
+                                                                            this.video_contrast,
+                                                                            this.video_saturation,
+                                                                            this.video_gamma,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                    cx.stop_propagation();
+                                                                }),
+                                                            )
+                                                            .child("-"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(if val != 0 {
+                                                                rgb(ACCENT_AMBER)
+                                                            } else {
+                                                                rgb(TEXT_MUTED)
+                                                            })
+                                                            .child(format!("{lbl}{val:+}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("veq-p", idx))
+                                                            .cursor_pointer()
+                                                            .px(px(4.0))
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(TEXT_SECONDARY))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    match idx {
+                                                                        0 => this.video_brightness = (this.video_brightness + 5).clamp(-50, 50),
+                                                                        1 => this.video_contrast = (this.video_contrast + 5).clamp(-50, 50),
+                                                                        2 => this.video_saturation = (this.video_saturation + 5).clamp(-50, 50),
+                                                                        _ => this.video_gamma = (this.video_gamma + 5).clamp(-50, 50),
+                                                                    }
+                                                                    if let Some(eng) = this.engine() {
+                                                                        eng.set_video_eq(
+                                                                            this.video_brightness,
+                                                                            this.video_contrast,
+                                                                            this.video_saturation,
+                                                                            this.video_gamma,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                    cx.stop_propagation();
+                                                                }),
+                                                            )
+                                                            .child("+"),
+                                                    )
+                                            }),
+                                        ))
+                                })
                                 .child(self.setting_toggle_row(
                                     "sw-auto-hdr",
                                     icons::HQ_OPTICAL_ON,
@@ -10840,6 +11250,25 @@ impl Render for PlayerView {
                     gpui::ScrollDelta::Lines(p) => p.y,
                     gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
                 };
+                // Ctrl+Wheel: Smooth GPU video zoom (`-0.5 ..= +1.5`, Ctrl+0 resets to 100%)
+                if ev.modifiers.control && !this.snapshot.is_audio_only {
+                    let step = if dy > 0.0 { 0.05 } else { -0.05 };
+                    this.video_zoom = (this.video_zoom + step).clamp(-0.5, 1.5);
+                    if let Some(eng) = this.engine() {
+                        eng.set_video_zoom(this.video_zoom);
+                    }
+                    let pct = (2.0_f64.powf(this.video_zoom) * 100.0).round();
+                    this.show_osd(
+                        icons::HQ_OPTICAL_ON,
+                        format!(
+                            "{}: {pct:.0}%",
+                            this.config.lang().tr("画面缩放", "Video Zoom")
+                        ),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
                 if let Some(eng) = this.engine() {
                     let delta = if dy > 0.0 { 5.0 } else { -5.0 };
                     eng.adjust_volume(delta);

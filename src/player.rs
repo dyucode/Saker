@@ -1688,6 +1688,56 @@ impl MpvEngine {
         }
     }
 
+    pub fn set_secondary_subtitle_track(&self, id: i64) {
+        // SAFETY: Valid `mpv_handle`; enables/disables bilingual secondary subtitle track (`secondary-sid`).
+        unsafe {
+            if id <= 0 {
+                self.lib
+                    .set_prop_cstr(self.handle.0, c"secondary-sid", c"no");
+            } else {
+                self.lib
+                    .set_prop_i64_async(self.handle.0, c"secondary-sid", id);
+            }
+        }
+    }
+
+    pub fn set_video_eq(&self, brightness: i32, contrast: i32, saturation: i32, gamma: i32) {
+        // SAFETY: Valid `mpv_handle`; zero-allocation async GPU shader uniform updates.
+        unsafe {
+            self.lib.set_prop_i64_async(
+                self.handle.0,
+                c"brightness",
+                i64::from(brightness.clamp(-50, 50)),
+            );
+            self.lib.set_prop_i64_async(
+                self.handle.0,
+                c"contrast",
+                i64::from(contrast.clamp(-50, 50)),
+            );
+            self.lib.set_prop_i64_async(
+                self.handle.0,
+                c"saturation",
+                i64::from(saturation.clamp(-50, 50)),
+            );
+            self.lib
+                .set_prop_i64_async(self.handle.0, c"gamma", i64::from(gamma.clamp(-50, 50)));
+        }
+    }
+
+    pub fn set_video_zoom(&self, zoom: f64) {
+        let clamped = zoom.clamp(-0.5, 1.5);
+        // SAFETY: Valid `mpv_handle`; zero-allocation async GPU viewport zoom.
+        unsafe {
+            self.lib
+                .set_prop_double_async(self.handle.0, c"video-zoom", clamped);
+        }
+    }
+
+    #[must_use]
+    pub fn sub_delay_ms(&self) -> i64 {
+        self.hot.sub_delay_ms.load(Ordering::Relaxed)
+    }
+
     pub fn adjust_audio_delay_ms(&self, delta_ms: i64) -> f64 {
         let next_ms =
             (self.hot.audio_delay_ms.load(Ordering::Relaxed) + delta_ms).clamp(-5_000, 5_000);
@@ -2320,6 +2370,33 @@ impl MediaBackend {
     pub fn set_sub_pos(&self, pos: i32) {
         if let Self::Mpv(e) = self {
             e.set_sub_pos(pos);
+        }
+    }
+
+    pub fn set_secondary_subtitle_track(&self, id: i64) {
+        if let Self::Mpv(e) = self {
+            e.set_secondary_subtitle_track(id);
+        }
+    }
+
+    pub fn set_video_eq(&self, brightness: i32, contrast: i32, saturation: i32, gamma: i32) {
+        if let Self::Mpv(e) = self {
+            e.set_video_eq(brightness, contrast, saturation, gamma);
+        }
+    }
+
+    pub fn set_video_zoom(&self, zoom: f64) {
+        if let Self::Mpv(e) = self {
+            e.set_video_zoom(zoom);
+        }
+    }
+
+    #[must_use]
+    pub fn sub_delay_ms(&self) -> i64 {
+        if let Self::Mpv(e) = self {
+            e.sub_delay_ms()
+        } else {
+            0
         }
     }
 

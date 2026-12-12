@@ -186,6 +186,8 @@ pub struct SakerConfig {
     pub display_resample: bool,
     pub auto_resume: bool,
     pub auto_folder_playlist: bool,
+    /// Automatically advances to the next video episode in the folder when playback ends.
+    pub auto_next_episode: bool,
     /// Automatically enables Windows HDR on HDR-capable monitors when playing HDR10/HLG fullscreen
     /// and restores SDR cleanly on stop/exit (never disables user-enabled HDR!).
     pub auto_hdr_switch: bool,
@@ -232,6 +234,7 @@ impl Default for SakerConfig {
             display_resample: false,
             auto_resume: true,
             auto_folder_playlist: true,
+            auto_next_episode: true,
             auto_hdr_switch: true,
             hdmi_passthrough: false,
             auto_refresh_rate: false,

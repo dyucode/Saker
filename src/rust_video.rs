@@ -360,7 +360,12 @@ impl RustVideoEngine {
         if !Self::supports_path(path) {
             return false;
         }
-        if crate::rust_demux::probe_container_requires_full_compat_ex(path, hdmi_passthrough) {
+        // Only force AC-3 / E-AC-3 onto `MpvEngine` for bitstream passthrough when an actual
+        // IEC-61937 AVR / eARC receiver is active; on Bluetooth, headphones, DACs & PC speakers,
+        // let Pure-Rust `RustVideoEngine` + Media Foundation decode AC-3/E-AC-3 at ~150 MB RAM!
+        let effective_passthrough = hdmi_passthrough
+            && !crate::video_host::default_audio_endpoint_spdif_codecs().is_empty();
+        if crate::rust_demux::probe_container_requires_full_compat_ex(path, effective_passthrough) {
             return false;
         }
         if crate::mmap_io::is_local_fixed_drive(Path::new(path))
