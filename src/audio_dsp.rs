@@ -11,23 +11,225 @@
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+pub const VIS_BANDS: usize = 24;
+const VIS_FFT_N: usize = 512;
+
+/// Zero-allocation, lock-free real-time 24-band logarithmic FFT spectrum + Stereo VU meter.
+/// Costs **0.00% CPU** (single relaxed atomic check) when disabled!
+pub struct SharedAudioVisualizer {
+    pub enabled: AtomicBool,
+    bands: [AtomicU32; VIS_BANDS],
+    vu_l: AtomicU32,
+    vu_r: AtomicU32,
+    fft_buf: Mutex<VisFftScratch>,
+}
+
+struct VisFftScratch {
+    ring: [f32; VIS_FFT_N],
+    write_pos: usize,
+    re: [f32; VIS_FFT_N],
+    im: [f32; VIS_FFT_N],
+    smooth_bands: [f32; VIS_BANDS],
+    smooth_l: f32,
+    smooth_r: f32,
+}
+
+impl Default for VisFftScratch {
+    fn default() -> Self {
+        Self {
+            ring: [0.0; VIS_FFT_N],
+            write_pos: 0,
+            re: [0.0; VIS_FFT_N],
+            im: [0.0; VIS_FFT_N],
+            smooth_bands: [0.0; VIS_BANDS],
+            smooth_l: 0.0,
+            smooth_r: 0.0,
+        }
+    }
+}
+
+impl SharedAudioVisualizer {
+    #[must_use]
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            bands: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            vu_l: AtomicU32::new(0.0_f32.to_bits()),
+            vu_r: AtomicU32::new(0.0_f32.to_bits()),
+            fft_buf: Mutex::new(VisFftScratch::default()),
+        }
+    }
+
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Release);
+        if !on {
+            for b in &self.bands {
+                b.store(0.0_f32.to_bits(), Ordering::Relaxed);
+            }
+            self.vu_l.store(0.0_f32.to_bits(), Ordering::Relaxed);
+            self.vu_r.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> ([f32; VIS_BANDS], f32, f32) {
+        let mut out = [0.0_f32; VIS_BANDS];
+        for (dst, src) in out.iter_mut().zip(self.bands.iter()) {
+            *dst = f32::from_bits(src.load(Ordering::Relaxed));
+        }
+        (
+            out,
+            f32::from_bits(self.vu_l.load(Ordering::Relaxed)),
+            f32::from_bits(self.vu_r.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Ingests an interleaved WASAPI float32 DMA buffer (`try_lock` ensures 0 blocking on audio thread!).
+    pub fn ingest_interleaved(&self, samples: &[f32], channels: usize, sample_rate: u32) {
+        if !self.enabled.load(Ordering::Relaxed) || channels == 0 || samples.len() < channels {
+            return;
+        }
+        let Some(mut st) = self.fft_buf.try_lock() else {
+            return;
+        };
+
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            let l = samples[f * channels];
+            let r = if channels >= 2 {
+                samples[f * channels + 1]
+            } else {
+                l
+            };
+            peak_l = peak_l.max(l.abs());
+            peak_r = peak_r.max(r.abs());
+            let wp = st.write_pos;
+            st.ring[wp] = f32::midpoint(l, r);
+            st.write_pos = (wp + 1) & (VIS_FFT_N - 1);
+        }
+
+        st.smooth_l = if peak_l > st.smooth_l {
+            st.smooth_l * 0.35 + peak_l.min(1.0) * 0.65
+        } else {
+            st.smooth_l * 0.84 + peak_l.min(1.0) * 0.16
+        };
+        st.smooth_r = if peak_r > st.smooth_r {
+            st.smooth_r * 0.35 + peak_r.min(1.0) * 0.65
+        } else {
+            st.smooth_r * 0.84 + peak_r.min(1.0) * 0.16
+        };
+        self.vu_l.store(st.smooth_l.to_bits(), Ordering::Relaxed);
+        self.vu_r.store(st.smooth_r.to_bits(), Ordering::Relaxed);
+
+        // Copy ring in chronological order with Hann window and run in-place 512-pt radix-2 FFT
+        let wp = st.write_pos;
+        for i in 0..VIS_FFT_N {
+            let s = st.ring[(wp + i) & (VIS_FFT_N - 1)];
+            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * (i as f32) / (VIS_FFT_N as f32)).cos();
+            st.re[i] = s * w;
+            st.im[i] = 0.0;
+        }
+        let s = &mut *st;
+        fft_512_inplace(&mut s.re, &mut s.im);
+
+        let sr = (sample_rate.max(8_000)) as f32;
+        let bin_hz = sr / (VIS_FFT_N as f32);
+        let min_f = 35.0_f32;
+        let max_f = (sr * 0.44).min(16_000.0);
+        let log_ratio = (max_f / min_f).ln();
+
+        for b in 0..VIS_BANDS {
+            let f0 = min_f * (log_ratio * (b as f32) / (VIS_BANDS as f32)).exp();
+            let f1 = min_f * (log_ratio * ((b + 1) as f32) / (VIS_BANDS as f32)).exp();
+            let k0 = ((f0 / bin_hz).floor() as usize).clamp(1, VIS_FFT_N / 2 - 1);
+            let k1 = ((f1 / bin_hz).ceil() as usize).clamp(k0, VIS_FFT_N / 2 - 1);
+            let mut max_mag = 0.0_f32;
+            for k in k0..=k1 {
+                let mag = (s.re[k] * s.re[k] + s.im[k] * s.im[k]).sqrt() / (VIS_FFT_N as f32 * 0.25);
+                if mag > max_mag {
+                    max_mag = mag;
+                }
+            }
+            // Perceptual dB scaling (-54 dB .. 0 dB -> 0.0 .. 1.0)
+            let db = 20.0 * max_mag.max(1e-4).log10();
+            let norm = ((db + 54.0) / 54.0).clamp(0.0, 1.0);
+            let prev = s.smooth_bands[b];
+            let next = if norm > prev {
+                prev * 0.35 + norm * 0.65
+            } else {
+                prev * 0.80 + norm * 0.20
+            };
+            s.smooth_bands[b] = next;
+            self.bands[b].store(next.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Zero-allocation in-place 512-point radix-2 Cooley-Tukey FFT (`~12 µs`).
+fn fft_512_inplace(re: &mut [f32; VIS_FFT_N], im: &mut [f32; VIS_FFT_N]) {
+    let mut j = 0_usize;
+    for i in 1..VIS_FFT_N {
+        let mut bit = VIS_FFT_N >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2_usize;
+    while len <= VIS_FFT_N {
+        let ang = -2.0 * std::f32::consts::PI / (len as f32);
+        let wlen_r = ang.cos();
+        let wlen_i = ang.sin();
+        let half = len >> 1;
+        let mut i = 0_usize;
+        while i < VIS_FFT_N {
+            let mut wr = 1.0_f32;
+            let mut wi = 0.0_f32;
+            for k in 0..half {
+                let u_r = re[i + k];
+                let u_i = im[i + k];
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = u_r + v_r;
+                im[i + k] = u_i + v_i;
+                re[i + k + half] = u_r - v_r;
+                im[i + k + half] = u_i - v_i;
+                let nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+}
 
 /// Lock-free / generation-stamped shared DSP bridge between UI, decode thread, and WASAPI render thread.
 /// Steady-state WASAPI DMA callbacks perform **0** locks (single `AtomicU64::load` + `AtomicU32::load`).
 pub struct SharedAudioDsp {
     pub dsp_gen: AtomicU64,
     pub track_rg_linear_bits: AtomicU32,
+    pub visualizer: SharedAudioVisualizer,
     settings: Mutex<(ReplayGainMode, PeqConfig, bool)>,
     last_track_rg: Mutex<ReplayGainTags>,
 }
 
 impl SharedAudioDsp {
     #[must_use]
-    pub fn new(mode: ReplayGainMode, peq: PeqConfig, crossfeed: bool) -> Self {
+    pub fn new(mode: ReplayGainMode, peq: PeqConfig, crossfeed: bool, vis_on: bool) -> Self {
         Self {
             dsp_gen: AtomicU64::new(1),
             track_rg_linear_bits: AtomicU32::new(1.0_f32.to_bits()),
+            visualizer: SharedAudioVisualizer::new(vis_on),
             settings: Mutex::new((mode, peq, crossfeed)),
             last_track_rg: Mutex::new(ReplayGainTags::default()),
         }

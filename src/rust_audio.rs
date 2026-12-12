@@ -198,7 +198,17 @@ impl RustAudioEngine {
         };
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "flac" | "mp3" | "wav" | "m4a" | "aac" | "ogg" | "alac" | "aiff" | "aif"
+            "flac"
+                | "mp3"
+                | "wav"
+                | "m4a"
+                | "aac"
+                | "ogg"
+                | "alac"
+                | "aiff"
+                | "aif"
+                | "dsf"
+                | "dff"
         )
     }
 
@@ -222,6 +232,7 @@ impl RustAudioEngine {
             cfg.replay_gain,
             cfg.peq.clone(),
             cfg.crossfeed,
+            cfg.audio_visualizer,
         ));
         let gapless_next: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let gapless_transition_count = Arc::new(AtomicU64::new(0));
@@ -468,6 +479,15 @@ impl RustAudioEngine {
         crossfeed: bool,
     ) {
         self.dsp.update_settings(mode, peq, crossfeed);
+    }
+
+    pub fn set_visualizer_enabled(&self, enabled: bool) {
+        self.dsp.visualizer.set_enabled(enabled);
+    }
+
+    #[must_use]
+    pub fn visualizer_snapshot(&self) -> ([f32; crate::audio_dsp::VIS_BANDS], f32, f32) {
+        self.dsp.visualizer.snapshot()
     }
 
     #[must_use]
@@ -785,6 +805,27 @@ fn decode_worker_loop(
             continue;
         };
         if req.gen_id != load_gen.load(Ordering::Acquire) {
+            continue;
+        }
+
+        // Pure-Rust Native DSD64 / DSD128 / DSD256 fast path (`.dsf` / `.dff`)
+        if crate::rust_dsd::DsdStreamDecoder::is_dsd_path(&req.path) {
+            run_dsd_decode_loop(
+                &req,
+                hot,
+                cold,
+                shutdown,
+                load_gen,
+                seek_mailbox,
+                active_epoch,
+                active_sample_rate,
+                active_channels,
+                decoder_eof,
+                dsp,
+                pcm_ring,
+                wake_tx,
+                &mut last_seek_seq,
+            );
             continue;
         }
 
@@ -1131,6 +1172,131 @@ fn open_symphonia_stream(path: &str) -> Result<OpenedAudioStream, String> {
         meta,
         tags.replay_gain,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dsd_decode_loop(
+    req: &LoadRequest,
+    hot: &Arc<HotPlaybackState>,
+    cold: &Arc<Mutex<RustAudioColdMeta>>,
+    shutdown: &Arc<AtomicBool>,
+    load_gen: &Arc<AtomicU64>,
+    seek_mailbox: &Arc<LockFreeSeekMailbox>,
+    active_epoch: &Arc<AtomicU32>,
+    active_sample_rate: &Arc<AtomicU32>,
+    active_channels: &Arc<AtomicU32>,
+    decoder_eof: &Arc<AtomicBool>,
+    dsp: &Arc<crate::audio_dsp::SharedAudioDsp>,
+    pcm_ring: &Arc<SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>>,
+    wake_tx: &Sender<WakeSignal>,
+    last_seek_seq: &mut u32,
+) {
+    let mut dsd = match crate::rust_dsd::DsdStreamDecoder::open(&req.path) {
+        Ok(d) => d,
+        Err(err_msg) => {
+            hot.has_media.store(false, Ordering::Release);
+            cold.lock().last_error = SharedString::from(err_msg);
+            hot.cold_gen.fetch_add(1, Ordering::Release);
+            let _ = wake_tx.try_send(WakeSignal::StateChanged);
+            return;
+        }
+    };
+
+    let sample_rate = dsd.header.pcm_sample_rate;
+    let channels = dsd.header.channels;
+    let duration_secs = dsd.header.duration_secs;
+    let bitrate_kbps = f64::from(dsd.header.dsd_sample_rate) * f64::from(channels) / 1000.0;
+
+    dsp.set_track_replay_gain(crate::audio_dsp::ReplayGainTags::default());
+    active_sample_rate.store(sample_rate, Ordering::Release);
+    active_channels.store(channels, Ordering::Release);
+    hot.audio_samplerate.store(sample_rate, Ordering::Relaxed);
+    hot.duration_bits
+        .store(duration_secs.to_bits(), Ordering::Relaxed);
+    {
+        let mut c = cold.lock();
+        c.audio_codec = SharedString::new_static(dsd.header.label);
+        c.audio_format = SharedString::new_static("dsd1→f32");
+        c.embedded_lyrics.clear();
+        c.audio_channels = channels;
+        c.audio_bitrate_kbps = bitrate_kbps;
+    }
+    hot.cold_gen.fetch_add(1, Ordering::Release);
+    let _ = wake_tx.try_send(WakeSignal::StateChanged);
+
+    if let Some(start_s) = req.start_secs {
+        let landed = dsd.seek_secs(start_s.max(0.0));
+        hot.position_bits.store(landed.to_bits(), Ordering::Relaxed);
+    }
+
+    let target_ring_frames = (sample_rate as usize / 60).clamp(512, AUDIO_RING_CAP / 4);
+    let mut cur_epoch = active_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let mut pending_epoch_publish = false;
+    let mut pcm_chunk: Vec<[f32; 2]> = Vec::with_capacity(512);
+
+    while !shutdown.load(Ordering::Acquire)
+        && req.gen_id == load_gen.load(Ordering::Acquire)
+        && hot.has_media.load(Ordering::Acquire)
+    {
+        if let Some((target_secs, _exact)) = seek_mailbox.take_if_newer(last_seek_seq) {
+            let landed = dsd.seek_secs(target_secs);
+            hot.position_bits.store(landed.to_bits(), Ordering::Relaxed);
+            decoder_eof.store(false, Ordering::Release);
+            cur_epoch = cur_epoch.wrapping_add(1);
+            if cur_epoch == active_epoch.load(Ordering::Acquire) {
+                cur_epoch = cur_epoch.wrapping_add(1);
+            }
+            pending_epoch_publish = true;
+            continue;
+        }
+        if decoder_eof.load(Ordering::Acquire) {
+            if pending_epoch_publish {
+                active_epoch.store(cur_epoch, Ordering::Release);
+                pending_epoch_publish = false;
+            }
+            thread::park_timeout(Duration::from_millis(60));
+            continue;
+        }
+        if !pending_epoch_publish && pcm_ring.len() >= target_ring_frames {
+            thread::park_timeout(Duration::from_millis(25));
+            continue;
+        }
+
+        let (n, start_pts) = dsd.decode_pcm_chunk(&mut pcm_chunk, 512);
+        if n == 0 {
+            if pending_epoch_publish {
+                active_epoch.store(cur_epoch, Ordering::Release);
+                pending_epoch_publish = false;
+            }
+            decoder_eof.store(true, Ordering::Release);
+            continue;
+        }
+
+        let mut published = !pending_epoch_publish;
+        for (i, &[l, r]) in pcm_chunk.iter().enumerate() {
+            let pts = if i == 0 { start_pts } else { -1.0 };
+            let frame = TaggedAudioFrame {
+                l,
+                r,
+                epoch: cur_epoch,
+                pts_secs: pts,
+            };
+            while pcm_ring.try_push(frame).is_err() {
+                if shutdown.load(Ordering::Acquire)
+                    || req.gen_id != load_gen.load(Ordering::Acquire)
+                    || seek_mailbox.has_newer(*last_seek_seq)
+                {
+                    break;
+                }
+                thread::park_timeout(Duration::from_millis(2));
+            }
+            if !published {
+                active_epoch.store(cur_epoch, Ordering::Release);
+                pending_epoch_publish = false;
+                published = true;
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -2399,6 +2565,11 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 }
             }
             last_popped_pts_secs = latest_pts_cell.get();
+            if let Some(dsp_ctrl) = shared_dsp {
+                dsp_ctrl
+                    .visualizer
+                    .ingest_interleaved(slice, out_ch, dev_rate);
+            }
 
             // SAFETY: Releases the exact `avail` frames requested from `GetBuffer`.
             if unsafe { sess.render.ReleaseBuffer(avail, 0) }.is_ok() {

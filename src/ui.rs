@@ -199,7 +199,15 @@ enum ActivePopover {
     Tracks,
     Settings,
     OpenUrl,
+    Library,
     ContextMenu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LibraryTab {
+    Tracks,
+    Albums,
+    Queue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,9 +332,15 @@ pub struct PlayerView {
     last_eof_count: u64,
     last_gapless_count: u64,
     gapless_queued_idx: Option<usize>,
+    gapless_from_queue: bool,
     active_cue: Option<crate::cue_sheet::CueSheet>,
     synced_lyrics: crate::lyrics::SyncedLyrics,
     lyrics_loaded_path: String,
+    library_tracks: Vec<crate::music_library::LibraryTrack>,
+    library_query: String,
+    library_tab: LibraryTab,
+    library_scanning: bool,
+    music_queue: std::collections::VecDeque<String>,
     album_art: Option<Arc<Image>>,
     focus_handle: FocusHandle,
     mark_amber: Arc<Image>,
@@ -500,9 +514,15 @@ impl PlayerView {
             last_eof_count: 0,
             last_gapless_count: 0,
             gapless_queued_idx: None,
+            gapless_from_queue: false,
             active_cue: None,
             synced_lyrics: crate::lyrics::SyncedLyrics::default(),
             lyrics_loaded_path: String::new(),
+            library_tracks: Vec::new(),
+            library_query: String::new(),
+            library_tab: LibraryTab::Tracks,
+            library_scanning: false,
+            music_queue: std::collections::VecDeque::new(),
             album_art: None,
             focus_handle,
             mark_amber,
@@ -610,13 +630,21 @@ impl PlayerView {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
-            let ep = cx
+            let (ep, cached_lib) = cx
                 .background_executor()
-                .spawn(async { crate::video_host::query_default_audio_render_endpoint_id() })
+                .spawn(async {
+                    (
+                        crate::video_host::query_default_audio_render_endpoint_id(),
+                        crate::music_library::load_library_cache(),
+                    )
+                })
                 .await;
             let _ = update_view_safe(ep_win, &this, cx, |view, _| {
                 if view.last_default_audio_endpoint.is_none() {
                     view.last_default_audio_endpoint = ep;
+                }
+                if view.library_tracks.is_empty() && !cached_lib.is_empty() {
+                    view.library_tracks = cached_lib;
                 }
             })
             .await;
@@ -650,7 +678,9 @@ impl PlayerView {
                             None
                         }
                     } else if view.snapshot.is_audio_only {
-                        if !view.show_chrome && !has_osd && !view.show_stats {
+                        if view.config.audio_visualizer {
+                            Some(33)
+                        } else if !view.show_chrome && !has_osd && !view.show_stats {
                             Some(1000)
                         } else {
                             Some(250)
@@ -709,7 +739,10 @@ impl PlayerView {
                         if gapless_now != view.last_gapless_count {
                             view.last_gapless_count = gapless_now;
                             let _ = eng.sync_snapshot(&mut view.snapshot);
-                            if let Some(next_i) = view.gapless_queued_idx.take()
+                            if view.gapless_from_queue {
+                                view.gapless_from_queue = false;
+                                let _ = view.music_queue.pop_front();
+                            } else if let Some(next_i) = view.gapless_queued_idx.take()
                                 && next_i < view.playlist.len()
                             {
                                 view.playlist_index = next_i;
@@ -1565,6 +1598,10 @@ impl PlayerView {
     }
 
     fn handle_music_track_ended(&mut self, cx: &mut Context<Self>) {
+        if let Some(queued_path) = self.music_queue.pop_front() {
+            self.open_media_path_ext(&queued_path, false, false, false, cx);
+            return;
+        }
         if self.playlist.is_empty() {
             return;
         }
@@ -1605,13 +1642,24 @@ impl PlayerView {
     fn refresh_gapless_next(&mut self) {
         let Some(eng) = self.engine() else {
             self.gapless_queued_idx = None;
+            self.gapless_from_queue = false;
             return;
         };
-        if !self.snapshot.is_audio_only
-            || self.active_cue.is_some()
-            || self.music_shuffle
-            || self.playlist.is_empty()
-        {
+        if !self.snapshot.is_audio_only || self.active_cue.is_some() {
+            self.gapless_queued_idx = None;
+            self.gapless_from_queue = false;
+            eng.set_gapless_next_track(None);
+            return;
+        }
+        // Priority 1: Play-Next Queue (`music_queue`) always transitions gaplessly first!
+        if let Some(queued) = self.music_queue.front() {
+            self.gapless_from_queue = true;
+            self.gapless_queued_idx = None;
+            eng.set_gapless_next_track(Some(queued.clone()));
+            return;
+        }
+        self.gapless_from_queue = false;
+        if self.music_shuffle || self.playlist.is_empty() {
             self.gapless_queued_idx = None;
             eng.set_gapless_next_track(None);
             return;
@@ -1626,6 +1674,87 @@ impl PlayerView {
         self.gapless_queued_idx = next_idx;
         let next_path = next_idx.and_then(|i| self.playlist.get(i).cloned());
         eng.set_gapless_next_track(next_path);
+    }
+
+    fn enqueue_play_next(&mut self, path: String, label: &str, cx: &mut Context<Self>) {
+        self.music_queue.push_back(path);
+        self.refresh_gapless_next();
+        let msg = format!(
+            "{}: {label}",
+            self.config.lang().tr("已加入下一首队列", "Queued Next")
+        );
+        self.show_osd(icons::MUSIC, msg, cx);
+        cx.notify();
+    }
+
+    fn start_library_scan(&mut self, cx: &mut Context<Self>) {
+        if self.library_scanning || self.config.library_folders.is_empty() {
+            return;
+        }
+        self.library_scanning = true;
+        let folders = self.config.library_folders.clone();
+        let win_handle = self.win_handle;
+        let (tx, rx) = async_channel::bounded::<Vec<crate::music_library::LibraryTrack>>(1);
+        let _ = std::thread::Builder::new()
+            .name("saker-lib-scan".into())
+            .spawn(move || {
+                crate::player::enable_current_thread_eco_qos();
+                let tracks = crate::music_library::scan_library_folders(&folders);
+                crate::music_library::save_library_cache(&tracks);
+                let _ = tx.try_send(tracks);
+            });
+        cx.spawn(async move |this, cx| {
+            if let Ok(tracks) = rx.recv().await {
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                    let count = tracks.len();
+                    view.library_tracks = tracks;
+                    view.library_scanning = false;
+                    let msg = match view.config.lang() {
+                        UiLang::ZhCn => format!("闪电曲库已索引 {count} 首音乐"),
+                        UiLang::En => format!("Indexed {count} music tracks"),
+                    };
+                    view.show_osd(icons::MUSIC, msg, cx);
+                    cx.notify();
+                })
+                .await;
+            }
+        })
+        .detach();
+    }
+
+    fn pick_library_folder(win_handle: AnyWindowHandle, lang: UiLang, cx: &mut Context<Self>) {
+        let title = lang
+            .tr("添加本地或 NAS 音乐目录", "Add Local or NAS Music Folder")
+            .to_string();
+        let (tx, rx) = async_channel::bounded::<Option<String>>(1);
+        let _ = std::thread::Builder::new()
+            .name("saker-lib-folder".into())
+            .spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .set_title(&title)
+                    .pick_folder()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let _ = tx.try_send(picked);
+            });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(folder)) = rx.recv().await {
+                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                    if !view
+                        .config
+                        .library_folders
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&folder))
+                    {
+                        view.config.library_folders.push(folder);
+                        save_config(&view.config);
+                    }
+                    view.start_library_scan(cx);
+                    cx.notify();
+                })
+                .await;
+            }
+        })
+        .detach();
     }
 
     fn refresh_synced_lyrics(&mut self, audio_path: &str, embedded: &str) {
@@ -3092,6 +3221,60 @@ impl PlayerView {
         let alt = ev.keystroke.modifiers.alt;
         let shift = ev.keystroke.modifiers.shift;
 
+        // Intercept keyboard input cleanly while the Lightning Music Library (`Ctrl+K`) is focused!
+        if self.active_popover == ActivePopover::Library {
+            match key {
+                "escape" => {
+                    self.active_popover = ActivePopover::None;
+                    cx.notify();
+                }
+                "enter" => {
+                    if let Some(first) = crate::music_library::search_tracks(
+                        &self.library_tracks,
+                        &self.library_query,
+                        1,
+                    )
+                    .first()
+                    {
+                        let p = first.path.clone();
+                        self.active_popover = ActivePopover::None;
+                        self.open_media_path(&p, false, true, cx);
+                    }
+                }
+                "backspace" => {
+                    self.library_query.pop();
+                    cx.notify();
+                }
+                "space" => {
+                    self.library_query.push(' ');
+                    cx.notify();
+                }
+                "k" if ctrl => {
+                    self.active_popover = ActivePopover::None;
+                    cx.notify();
+                }
+                "v" if ctrl => {
+                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        self.library_query.push_str(clip.trim());
+                        cx.notify();
+                    }
+                }
+                _ if !ctrl && !alt => {
+                    if let Some(ref ch) = ev.keystroke.key_char
+                        && !ch.chars().any(char::is_control)
+                    {
+                        self.library_query.push_str(ch);
+                        cx.notify();
+                    } else if key.chars().count() == 1 {
+                        self.library_query.push_str(key);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Intercept keyboard input cleanly while the Open URL Modal is focused!
         if self.active_popover == ActivePopover::OpenUrl {
             match key {
@@ -3156,6 +3339,10 @@ impl PlayerView {
             "f4" if alt => self.exit_app(window, cx),
             "v" if ctrl => self.paste_or_open_url(cx),
             "u" if ctrl => self.open_url_dialog(cx),
+            "k" if ctrl => {
+                self.library_query.clear();
+                self.toggle_popover(ActivePopover::Library, cx);
+            }
             "," if ctrl => self.toggle_popover(ActivePopover::Settings, cx),
             "o" => Self::open_file_dialog(self.win_handle, lang, cx),
             "i" if self.snapshot.has_media => self.toggle_stats_for_nerds(cx),
@@ -3793,6 +3980,7 @@ impl PlayerView {
     fn render_caption_buttons(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_max = self.is_window_maximized(window) || window.is_fullscreen();
         let settings_open = self.active_popover == ActivePopover::Settings;
+        let library_open = self.active_popover == ActivePopover::Library;
         let is_pip = self.is_pip;
 
         div()
@@ -3801,6 +3989,35 @@ impl PlayerView {
             .items_center()
             .when(!is_pip, |row| {
                 row.child(
+                    div()
+                        .id("win-library-btn")
+                        .occlude()
+                        .cursor_pointer()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|st| st.bg(rgba(0xFFFF_FF14)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.library_query.clear();
+                                this.toggle_popover(ActivePopover::Library, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(icon(
+                            icons::MUSIC,
+                            13.0,
+                            if library_open {
+                                rgb(ACCENT_AMBER)
+                            } else {
+                                rgb(TEXT_MUTED)
+                            },
+                        )),
+                )
+                .child(
                     div()
                         .id("win-settings-btn")
                         .occlude()
@@ -5670,6 +5887,85 @@ impl PlayerView {
                                             }
                                             box_el.child(lyr_col)
                                         })
+                                        // Optional 120fps Darkroom Amber FFT Spectrum + Stereo VU Meter (`0%` overhead when off!)
+                                        .when(self.config.audio_visualizer, |box_el| {
+                                            let (bands, vu_l, vu_r) = self.engine().map_or(
+                                                ([0.0; crate::audio_dsp::VIS_BANDS], 0.0, 0.0),
+                                                |e| e.visualizer_snapshot(),
+                                            );
+                                            box_el.child(
+                                                div()
+                                                    .mt(px(8.0))
+                                                    .w(px(ml.col_w))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(28.0))
+                                                            .px(px(6.0))
+                                                            .flex()
+                                                            .items_end()
+                                                            .justify_between()
+                                                            .gap(px(3.0))
+                                                            .children(bands.into_iter().map(|v| {
+                                                                let h_px = (2.0
+                                                                    + v.clamp(0.0, 1.0) * 26.0)
+                                                                    .clamp(2.0, 28.0);
+                                                                div()
+                                                                    .flex_1()
+                                                                    .h(px(h_px))
+                                                                    .rounded(px(2.0))
+                                                                    .bg(if v > 0.72 {
+                                                                        rgb(ACCENT_AMBER)
+                                                                    } else {
+                                                                        rgba(0xFFB5_47B8)
+                                                                    })
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .px(px(6.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .h(px(3.0))
+                                                                    .rounded(px(2.0))
+                                                                    .bg(rgba(0xFFFF_FF14))
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .w(gpui::relative(
+                                                                                vu_l.clamp(0.0, 1.0),
+                                                                            ))
+                                                                            .rounded(px(2.0))
+                                                                            .bg(rgb(ACCENT_AMBER)),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .h(px(3.0))
+                                                                    .rounded(px(2.0))
+                                                                    .bg(rgba(0xFFFF_FF14))
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .w(gpui::relative(
+                                                                                vu_r.clamp(0.0, 1.0),
+                                                                            ))
+                                                                            .rounded(px(2.0))
+                                                                            .bg(rgb(ACCENT_AMBER)),
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                        })
                                         // Unified Darkroom Optical Capsule (100% consistent with Video OSC!)
                                         .child(
                                             div()
@@ -6163,6 +6459,446 @@ impl PlayerView {
     // =========================================================================
     // Open URL Modal (`打开链接…` — Paste / Edit / Enter to Play)
     // =========================================================================
+    fn render_library_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.lang();
+        let tab = self.library_tab;
+        let q = self.library_query.as_str();
+        let q_display = if q.is_empty() {
+            lang.tr(
+                "输入歌名、歌手、专辑或格式 (FLAC / DSF / CUE) 搜索…",
+                "Search tracks, artists, albums, or format (FLAC / DSF / CUE)…",
+            )
+            .to_string()
+        } else {
+            format!("{q}▏")
+        };
+        let queue_len = self.music_queue.len();
+        let hits = crate::music_library::search_tracks(&self.library_tracks, q, 60);
+        let albums = crate::music_library::group_albums(&self.library_tracks);
+
+        div()
+            .id("library-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0000_0088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.active_popover = ActivePopover::None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("library-card")
+                    .w(px(580.0))
+                    .max_h(px(520.0))
+                    .p(px(16.0))
+                    .rounded(px(16.0))
+                    .bg(rgba(0x0E12_1AF2))
+                    .border_1()
+                    .border_color(rgba(GLASS_BORDER))
+                    .shadow(subtle_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header: Title + Add Folder + Rescan
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(icons::MUSIC, 15.0, rgb(ACCENT_AMBER)))
+                                    .child(
+                                        div()
+                                            .font(self.display_font.clone())
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(format!(
+                                                "{} ({})",
+                                                lang.tr("闪电音乐库", "Lightning Library"),
+                                                self.library_tracks.len()
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("lib-add-folder")
+                                            .cursor_pointer()
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .rounded(px(7.0))
+                                            .bg(rgba(0xFFB5_4722))
+                                            .border_1()
+                                            .border_color(rgba(0xFFB5_4755))
+                                            .hover(|st| st.bg(rgba(0xFFB5_4738)))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(ACCENT_AMBER))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    Self::pick_library_folder(
+                                                        this.win_handle,
+                                                        this.config.lang(),
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(lang.tr("+ 添加目录", "+ Add Folder")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("lib-rescan")
+                                            .cursor_pointer()
+                                            .h(px(26.0))
+                                            .px(px(9.0))
+                                            .rounded(px(7.0))
+                                            .bg(rgba(0xFFFF_FF0C))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.start_library_scan(cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(if self.library_scanning {
+                                                lang.tr("扫描中…", "Scanning…")
+                                            } else {
+                                                lang.tr("刷新", "Rescan")
+                                            }),
+                                    ),
+                            ),
+                    )
+                    // Search Bar (`Ctrl+K`)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(36.0))
+                            .px(px(12.0))
+                            .rounded(px(9.0))
+                            .bg(rgba(0x0608_0DFF))
+                            .border_1()
+                            .border_color(rgba(0xFFB5_4755))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(if q.is_empty() {
+                                        rgb(TEXT_MUTED)
+                                    } else {
+                                        rgb(TEXT_PRIMARY)
+                                    })
+                                    .truncate()
+                                    .child(q_display),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Ctrl+K"),
+                            ),
+                    )
+                    // Tabs: Tracks / Albums / Up Next Queue
+                    .child(
+                        div().flex().items_center().gap(px(6.0)).children(
+                            [
+                                (LibraryTab::Tracks, lang.tr("全部歌曲", "Tracks").to_string()),
+                                (
+                                    LibraryTab::Albums,
+                                    format!("{} ({})", lang.tr("专辑", "Albums"), albums.len()),
+                                ),
+                                (
+                                    LibraryTab::Queue,
+                                    format!("{} ({queue_len})", lang.tr("待播队列", "Queue")),
+                                ),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (t_val, lbl))| {
+                                let active = tab == t_val;
+                                div()
+                                    .id(("lib-tab", idx))
+                                    .cursor_pointer()
+                                    .h(px(26.0))
+                                    .px(px(11.0))
+                                    .rounded(px(7.0))
+                                    .bg(if active {
+                                        rgba(0xFFFF_FF1E)
+                                    } else {
+                                        rgba(0xFFFF_FF08)
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        rgba(0xFFB5_4766)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .text_color(if active {
+                                        rgb(ACCENT_AMBER)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.library_tab = t_val;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lbl)
+                            }),
+                        ),
+                    )
+                    // Body List
+                    .child(
+                        div()
+                            .id("lib-scroll-body")
+                            .w_full()
+                            .h(px(330.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .when(tab == LibraryTab::Tracks, |list| {
+                                if hits.is_empty() {
+                                    list.child(
+                                        div()
+                                            .py(px(40.0))
+                                            .text_center()
+                                            .text_size(px(12.5))
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child(lang.tr(
+                                                "点击右上角「+ 添加目录」扫描你的本地或 NAS 音乐文件夹",
+                                                "Click '+ Add Folder' above to index your local or NAS music",
+                                            )),
+                                    )
+                                } else {
+                                    list.children(hits.into_iter().enumerate().map(|(i, tr)| {
+                                        let play_path = tr.path.clone();
+                                        let queue_path = tr.path.clone();
+                                        let q_title = tr.title.clone();
+                                        let sub = if tr.artist.is_empty() {
+                                            format!("{} · {}", tr.album, tr.ext)
+                                        } else {
+                                            format!("{} · {} · {}", tr.artist, tr.album, tr.ext)
+                                        };
+                                        div()
+                                            .id(("lib-tr", i))
+                                            .w_full()
+                                            .px(px(10.0))
+                                            .py(px(7.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgba(0xFFFF_FF05))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .id(("lib-tr-play", i))
+                                                    .cursor_pointer()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.5))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.active_popover =
+                                                                ActivePopover::None;
+                                                            this.open_media_path(
+                                                                &play_path, false, true, cx,
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .text_color(rgb(TEXT_PRIMARY))
+                                                            .truncate()
+                                                            .child(tr.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(rgb(TEXT_MUTED))
+                                                            .truncate()
+                                                            .child(sub),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("lib-tr-q", i))
+                                                    .cursor_pointer()
+                                                    .h(px(22.0))
+                                                    .px(px(8.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(rgba(0xFFFF_FF0C))
+                                                    .hover(|st| st.bg(rgba(0xFFB5_4733)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.enqueue_play_next(
+                                                                queue_path.clone(),
+                                                                &q_title,
+                                                                cx,
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(lang.tr("+ 下一首", "+ Next")),
+                                            )
+                                    }))
+                                }
+                            })
+                            .when(tab == LibraryTab::Albums, |list| {
+                                list.children(albums.into_iter().enumerate().map(|(i, alb)| {
+                                    let p = alb.first_track_path;
+                                    div()
+                                        .id(("lib-alb", i))
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .px(px(10.0))
+                                        .py(px(8.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgba(0xFFFF_FF05))
+                                        .hover(|st| st.bg(rgba(0xFFFF_FF12)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.active_popover = ActivePopover::None;
+                                                this.open_media_path(&p, false, true, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .truncate()
+                                                .child(alb.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(ACCENT_AMBER))
+                                                .child(format!(
+                                                    "{} {}",
+                                                    alb.track_count,
+                                                    lang.tr("首", "tracks")
+                                                )),
+                                        )
+                                }))
+                            })
+                            .when(tab == LibraryTab::Queue, |list| {
+                                if self.music_queue.is_empty() {
+                                    list.child(
+                                        div()
+                                            .py(px(40.0))
+                                            .text_center()
+                                            .text_size(px(12.5))
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child(lang.tr(
+                                                "待播队列为空，可在曲库点击「+ 下一首」插队无缝播放",
+                                                "Queue is empty — click '+ Next' on any track for gapless playback",
+                                            )),
+                                    )
+                                } else {
+                                    list.children(self.music_queue.iter().enumerate().map(
+                                        |(i, qp)| {
+                                            let name = Path::new(qp)
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or(qp)
+                                                .to_string();
+                                            div()
+                                                .id(("lib-q-row", i))
+                                                .w_full()
+                                                .px(px(10.0))
+                                                .py(px(7.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgba(0xFFFF_FF06))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .truncate()
+                                                        .child(format!("{}. {name}", i + 1)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("lib-q-rm", i))
+                                                        .cursor_pointer()
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(rgba(0xFFFF_FF0C))
+                                                        .hover(|st| st.bg(rgba(0xFF44_4433)))
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                let _ = this.music_queue.remove(i);
+                                                                this.refresh_gapless_next();
+                                                                cx.notify();
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child(lang.tr("移除", "Remove")),
+                                                )
+                                        },
+                                    ))
+                                }
+                            }),
+                    ),
+            )
+    }
+
     fn render_open_url_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.config.lang();
         let has_text = !self.url_input.is_empty();
@@ -8419,6 +9155,29 @@ impl PlayerView {
                                     }),
                                 ))
                                 .child(self.setting_toggle_row(
+                                    "sw-visualizer",
+                                    icons::HQ_OPTICAL_ON,
+                                    lang.tr(
+                                        "暗房实时频谱与 VU 电平表",
+                                        "Darkroom FFT Spectrum & VU Meter",
+                                    ),
+                                    lang.tr(
+                                        "音乐沉浸页 24 频段琥珀频谱与双声道 VU（关闭时 0% 占用）",
+                                        "24-band amber FFT spectrum & stereo VU (0% overhead when off)",
+                                    ),
+                                    cfg.audio_visualizer,
+                                    cx.listener(|this, _, _, cx| {
+                                        let next = !this.config.audio_visualizer;
+                                        this.config.audio_visualizer = next;
+                                        save_config(&this.config);
+                                        if let Some(eng) = this.engine() {
+                                            eng.set_visualizer_enabled(next);
+                                        }
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
                                     "sw-auto-hdr",
                                     icons::HQ_OPTICAL_ON,
                                     lang.tr(
@@ -10246,6 +11005,10 @@ impl Render for PlayerView {
             // Open URL Modal (`打开链接…` or Ctrl+U)
             .when(self.active_popover == ActivePopover::OpenUrl, |el| {
                 el.child(self.render_open_url_modal(cx))
+            })
+            // Lightning Music Library & Play-Next Queue Modal (`Ctrl+K` or top-bar Music icon)
+            .when(self.active_popover == ActivePopover::Library, |el| {
+                el.child(self.render_library_modal(cx))
             })
             // Pinned Top-Center Amber Hold-to-Boost Capsule (`长按左键 / →` 瞬时倍速快进)
             .when(self.hold_boost_prev_speed.is_some(), |el| {

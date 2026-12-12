@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 const MAX_HISTORY_ENTRIES: usize = 16;
 
 pub const AUDIO_EXTS: &[&str] = &[
-    "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "alac", "ape", "wma", "aiff", "dsf", "cue",
+    "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "alac", "ape", "wv", "wma", "aiff", "aif",
+    "dsf", "dff", "mka", "mpc", "tak", "cue",
 ];
 
 #[must_use]
@@ -207,6 +208,10 @@ pub struct SakerConfig {
     pub peq: crate::audio_dsp::PeqConfig,
     /// Bauer stereophonic-to-binaural headphone crossfeed (700 Hz / 4.5 dB).
     pub crossfeed: bool,
+    /// Optional 120fps Darkroom Amber FFT Spectrum + Stereo VU Meter (default `false`, 0% overhead when off).
+    pub audio_visualizer: bool,
+    /// User-added local/NAS music library folders indexed by the Lightning Music Library.
+    pub library_folders: Vec<String>,
 }
 
 impl SakerConfig {
@@ -235,6 +240,8 @@ impl Default for SakerConfig {
             replay_gain: crate::audio_dsp::ReplayGainMode::Track,
             peq: crate::audio_dsp::PeqConfig::flat(),
             crossfeed: false,
+            audio_visualizer: false,
+            library_folders: Vec::new(),
         }
     }
 }

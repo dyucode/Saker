@@ -2334,6 +2334,21 @@ impl MediaBackend {
         }
     }
 
+    pub fn set_visualizer_enabled(&self, enabled: bool) {
+        if let Self::RustAudio(e) = self {
+            e.set_visualizer_enabled(enabled);
+        }
+    }
+
+    #[must_use]
+    pub fn visualizer_snapshot(&self) -> ([f32; crate::audio_dsp::VIS_BANDS], f32, f32) {
+        if let Self::RustAudio(e) = self {
+            e.visualizer_snapshot()
+        } else {
+            ([0.0; crate::audio_dsp::VIS_BANDS], 0.0, 0.0)
+        }
+    }
+
     #[must_use]
     pub fn embedded_lyrics(&self) -> String {
         if let Self::RustAudio(e) = self {
