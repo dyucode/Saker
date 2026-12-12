@@ -1158,13 +1158,22 @@ mod tests {
                     "browser_download_url": "https://github.com/dyucode/Saker/releases/download/v1.1.0/Saker-Setup-1.1.0-x64.exe"
                 },
                 {
+                    "name": "Saker-Setup-1.1.0-arm64.exe",
+                    "browser_download_url": "https://github.com/dyucode/Saker/releases/download/v1.1.0/Saker-Setup-1.1.0-arm64.exe"
+                },
+                {
                     "name": "SHA256SUMS.txt",
                     "browser_download_url": "https://github.com/dyucode/Saker/releases/download/v1.1.0/SHA256SUMS.txt"
                 }
             ]
         });
+        let expected_installer = if cfg!(target_arch = "aarch64") {
+            "Saker-Setup-1.1.0-arm64.exe"
+        } else {
+            "Saker-Setup-1.1.0-x64.exe"
+        };
         let (inst_url, inst_name, sums_url) = parse_release_assets(&mock_json);
-        if inst_name.as_deref() != Some("Saker-Setup-1.1.0-x64.exe")
+        if inst_name.as_deref() != Some(expected_installer)
             || inst_url.is_none()
             || sums_url.is_none()
         {

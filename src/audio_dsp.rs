@@ -457,12 +457,10 @@ impl KaiserSincResampler {
         let base0 = idx0 * SINC_TAPS;
         let base1 = (idx0 + 1) * SINC_TAPS;
 
-        let mut acc_l = 0.0_f32;
-        let mut acc_r = 0.0_f32;
         let t0 = &self.table[base0..base0 + SINC_TAPS];
         let t1 = &self.table[base1..base1 + SINC_TAPS];
         #[cfg(target_arch = "aarch64")]
-        {
+        let (acc_l, acc_r) = {
             use std::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vsubq_f32};
             // SAFETY: `t0`, `t1`, and `self.ring` all have exact length `SINC_TAPS == 32` (8×4 lanes).
             unsafe {
@@ -490,18 +488,20 @@ impl KaiserSincResampler {
                     sum_r = vfmaq_f32(sum_r, vld1q_f32(rr.as_ptr()), vw);
                     i += 4;
                 }
-                acc_l = vaddvq_f32(sum_l);
-                acc_r = vaddvq_f32(sum_r);
+                (vaddvq_f32(sum_l), vaddvq_f32(sum_r))
             }
-        }
+        };
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        let (acc_l, acc_r) = {
+            let mut l = 0.0_f32;
+            let mut r = 0.0_f32;
             for i in 0..SINC_TAPS {
                 let w = t0[i] + (t1[i] - t0[i]) * frac;
-                acc_l = self.ring[i][0].mul_add(w, acc_l);
-                acc_r = self.ring[i][1].mul_add(w, acc_r);
+                l = self.ring[i][0].mul_add(w, l);
+                r = self.ring[i][1].mul_add(w, r);
             }
-        }
+            (l, r)
+        };
 
         let step = f64::from(src_rate.max(1)) / f64::from(dst_rate.max(1));
         self.phase += step;

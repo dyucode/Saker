@@ -1,4 +1,4 @@
-name: CI (Strict Rust Lint, Tests & ARM64 Check)
+name: CI (Strict Rust Lint, Tests & Native ARM64)
 
 on:
   push:
@@ -28,23 +28,45 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Unit tests
-        run: cargo test
+        run: cargo test -- --test-threads=1
 
-  check-arm64:
-    name: Windows ARM64 (aarch64-pc-windows-msvc cross-check)
-    runs-on: windows-latest
+  test-arm64-native:
+    name: Windows 11 ARM64 Native (Real ARM64 Silicon · NEON Tests · Smoke Run)
+    runs-on: windows-11-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust stable (aarch64-pc-windows-msvc)
+      - name: Verify Native ARM64 Environment
+        shell: pwsh
+        run: |
+          Write-Host "OS Arch   : $env:PROCESSOR_ARCHITECTURE"
+          Write-Host "CPU       : $((Get-CimInstance Win32_Processor).Name)"
+          Write-Host "OS        : $((Get-CimInstance Win32_OperatingSystem).Caption)"
+
+      - name: Setup Rust stable (native aarch64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-pc-windows-msvc
           components: clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: ARM64 NEON strict clippy check
-        run: cargo clippy --target aarch64-pc-windows-msvc -- -D warnings
+      - name: ARM64 NEON strict static analysis (clippy -D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Native ARM64 unit & NEON SIMD test suite (51 tests)
+        run: cargo test -- --test-threads=1
+
+      - name: Fetch win-arm64 libmpv-2.dll & verify PE ARM64 architecture
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          .\scripts\fetch-libmpv.ps1 -Arch arm64
+          $dll = "native\win-arm64\libmpv-2.dll"
+          $bytes = [System.IO.File]::ReadAllBytes($dll)
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+          Write-Host ("libmpv-2.dll PE Machine = 0x{0:X4} (expected 0xAA64 = ARM64)" -f $machine)
+          if ($machine -ne 0xAA64) { throw "libmpv-2.dll is NOT an ARM64 binary!" }

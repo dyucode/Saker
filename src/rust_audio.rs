@@ -2050,6 +2050,17 @@ impl WsolaStretcher {
         target_arch = "aarch64"
     ))
 ))]
+#[cfg(any(
+    test,
+    not(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ),
+        target_arch = "aarch64"
+    ))
+))]
 #[inline]
 fn wsola_dot_and_norm_scalar(nat: &[[f32; 2]], cand: &[[f32; 2]]) -> (f32, f32) {
     let n = nat.len().min(cand.len());
@@ -2204,7 +2215,6 @@ fn simd_scale_f32_inplace(samples: &mut [f32], gain: f32) {
         for s in &mut samples[(chunks * 4)..] {
             *s *= gain;
         }
-        return;
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
