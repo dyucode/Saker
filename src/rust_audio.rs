@@ -2492,36 +2492,32 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                     };
                     if let Some(lr) = maybe_lr {
                         let ramp = if fade_in_rem > 0 {
-                            let r = (128 - fade_in_rem) as f32 / 128.0;
                             fade_in_rem -= 1;
-                            r
+                            1.0 - (fade_in_rem as f32 / 128.0)
                         } else {
                             1.0_f32
                         };
-                        let g = gain * ramp;
-                        *frame = [lr[0] * g, lr[1] * g];
+                        let eff_gain = gain * ramp;
+                        let mut lr_proc = lr;
+                        if peq.is_enabled() {
+                            lr_proc = peq.process_stereo(lr_proc);
+                        }
+                        if crossfeed.is_enabled() {
+                            lr_proc = crossfeed.process_stereo(lr_proc);
+                        }
+                        let (l, r) = if dsp_active {
+                            (
+                                crate::audio_dsp::soft_limit_sample(lr_proc[0] * eff_gain),
+                                crate::audio_dsp::soft_limit_sample(lr_proc[1] * eff_gain),
+                            )
+                        } else {
+                            (lr_proc[0] * eff_gain, lr_proc[1] * eff_gain)
+                        };
+                        *frame = [l, r];
                         played_source_frames += source_advance_per_out;
                     } else {
                         hit_underrun = true;
                         break;
-                    }
-                }
-                if dsp_active && played_source_frames > 0.0 {
-                    let mut interleaved = [0.0_f32; 2048];
-                    for (i, &[l, r]) in stereo_buf[..avail].iter().enumerate() {
-                        interleaved[i * 2] = l;
-                        interleaved[i * 2 + 1] = r;
-                    }
-                    let slice = &mut interleaved[..avail * 2];
-                    if peq.is_enabled() {
-                        peq.process_interleaved(slice, 2);
-                    }
-                    if crossfeed.is_enabled() {
-                        crossfeed.process_interleaved(slice, 2);
-                    }
-                    crate::audio_dsp::apply_soft_limiter_interleaved(slice);
-                    for (i, frame) in stereo_buf[..avail].iter_mut().enumerate() {
-                        *frame = [slice[i * 2], slice[i * 2 + 1]];
                     }
                 }
                 if let Some(dsp_ctrl) = shared_dsp
