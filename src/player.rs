@@ -654,6 +654,10 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"sub-font-size", c"38");
             let sub_scale_s = format!("{:.2}", cfg.sub_scale.clamp(0.5, 2.0));
             lib.set_option(handle, "sub-scale", &sub_scale_s);
+            lib.set_option_cstr(handle, c"sub-use-margins", c"yes");
+            lib.set_option_cstr(handle, c"sub-ass-force-margins", c"yes");
+            let sub_pos_s = format!("{}", cfg.sub_pos.clamp(50, 120));
+            lib.set_option(handle, "sub-pos", &sub_pos_s);
             lib.set_option_cstr(handle, c"sub-back-color", c"#00000000");
             lib.set_option_cstr(handle, c"sub-border-color", c"#D8000000");
             lib.set_option_cstr(handle, c"sub-border-size", c"2.0");
@@ -1675,6 +1679,15 @@ impl MpvEngine {
         }
     }
 
+    pub fn set_sub_pos(&self, pos: i32) {
+        let clamped = i64::from(pos.clamp(50, 120));
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property write (works on SRT/ASS/PGS!).
+        unsafe {
+            self.lib
+                .set_prop_i64_async(self.handle.0, c"sub-pos", clamped);
+        }
+    }
+
     pub fn adjust_audio_delay_ms(&self, delta_ms: i64) -> f64 {
         let next_ms =
             (self.hot.audio_delay_ms.load(Ordering::Relaxed) + delta_ms).clamp(-5_000, 5_000);
@@ -2301,6 +2314,12 @@ impl MediaBackend {
     pub fn set_sub_scale(&self, scale: f32) {
         if let Self::Mpv(e) = self {
             e.set_sub_scale(scale);
+        }
+    }
+
+    pub fn set_sub_pos(&self, pos: i32) {
+        if let Self::Mpv(e) = self {
+            e.set_sub_pos(pos);
         }
     }
 

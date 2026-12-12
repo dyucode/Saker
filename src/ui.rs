@@ -3086,6 +3086,40 @@ impl PlayerView {
                     cx.notify();
                 }
             }
+            "up" if (alt || shift)
+                && self.snapshot.has_media
+                && !self.snapshot.is_audio_only =>
+            {
+                let next = (self.config.sub_pos - 2).clamp(50, 120);
+                self.config.sub_pos = next;
+                save_config(&self.config);
+                if let Some(eng) = self.engine() {
+                    eng.set_sub_pos(next);
+                }
+                self.show_osd(
+                    icons::SUBTITLES,
+                    format!("{}: {next}%", lang.tr("字幕位置", "Sub Position")),
+                    cx,
+                );
+                cx.notify();
+            }
+            "down" if (alt || shift)
+                && self.snapshot.has_media
+                && !self.snapshot.is_audio_only =>
+            {
+                let next = (self.config.sub_pos + 2).clamp(50, 120);
+                self.config.sub_pos = next;
+                save_config(&self.config);
+                if let Some(eng) = self.engine() {
+                    eng.set_sub_pos(next);
+                }
+                self.show_osd(
+                    icons::SUBTITLES,
+                    format!("{}: {next}%", lang.tr("字幕位置", "Sub Position")),
+                    cx,
+                );
+                cx.notify();
+            }
             "up" => {
                 if let Some(eng) = self.engine()
                     && self.snapshot.has_media
@@ -6052,13 +6086,15 @@ impl PlayerView {
         let win_w = f32::from(vp.width).max(320.0);
         let base_font_px =
             (win_h * 0.033 * self.config.sub_scale.clamp(0.5, 2.0)).clamp(13.0, 54.0);
-        let bottom_margin = if show_video_chrome {
+        let base_bottom_margin = if show_video_chrome {
             if self.is_pip { 78.0 } else { 116.0 }
         } else if self.is_pip {
             16.0
         } else {
             36.0
         };
+        let sub_pos_offset = ((100 - self.config.sub_pos.clamp(50, 120)) as f32) * (win_h * 0.008);
+        let bottom_margin = (base_bottom_margin + sub_pos_offset).clamp(6.0, win_h * 0.75);
         let top_margin = if show_video_chrome { 54.0 } else { 24.0 };
         let max_line_w = (win_w * 0.88).max(240.0);
 
@@ -6654,6 +6690,215 @@ impl PlayerView {
                             }),
                         ),
                     ),
+            )
+            // Subtitle Vertical Position Row: Up / Reset (%) / Down / Black-Bar Preset (108%)
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(lang.tr("字幕位置", "Subtitle Pos")),
+                    )
+                    .child({
+                        let cur_pos = self.config.sub_pos.clamp(50, 120);
+                        let is_bar = cur_pos >= 106;
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("sub-pos-up")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xFFFF_FF0C))
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = (this.config.sub_pos - 2).clamp(50, 120);
+                                            this.config.sub_pos = next;
+                                            save_config(&this.config);
+                                            if let Some(eng) = this.engine() {
+                                                eng.set_sub_pos(next);
+                                            }
+                                            this.show_osd(
+                                                icons::SUBTITLES,
+                                                format!(
+                                                    "{}: {next}%",
+                                                    this.config
+                                                        .lang()
+                                                        .tr("字幕位置", "Sub Position")
+                                                ),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("↑"),
+                            )
+                            .child(
+                                div()
+                                    .id("sub-pos-reset")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(if cur_pos == 100 {
+                                        rgba(0xFFFF_FF1F)
+                                    } else {
+                                        rgba(0xFFFF_FF0C)
+                                    })
+                                    .border_1()
+                                    .border_color(if cur_pos == 100 {
+                                        rgba(0xFFB5_4766)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(if cur_pos == 100 {
+                                        rgb(ACCENT_AMBER)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.config.sub_pos = 100;
+                                            save_config(&this.config);
+                                            if let Some(eng) = this.engine() {
+                                                eng.set_sub_pos(100);
+                                            }
+                                            this.show_osd(
+                                                icons::SUBTITLES,
+                                                format!(
+                                                    "{}: 100%",
+                                                    this.config
+                                                        .lang()
+                                                        .tr("字幕位置", "Sub Position")
+                                                ),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(format!("{cur_pos}%")),
+                            )
+                            .child(
+                                div()
+                                    .id("sub-pos-down")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xFFFF_FF0C))
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = (this.config.sub_pos + 2).clamp(50, 120);
+                                            this.config.sub_pos = next;
+                                            save_config(&this.config);
+                                            if let Some(eng) = this.engine() {
+                                                eng.set_sub_pos(next);
+                                            }
+                                            this.show_osd(
+                                                icons::SUBTITLES,
+                                                format!(
+                                                    "{}: {next}%",
+                                                    this.config
+                                                        .lang()
+                                                        .tr("字幕位置", "Sub Position")
+                                                ),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("↓"),
+                            )
+                            .child(
+                                div()
+                                    .id("sub-pos-blackbar")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(if is_bar {
+                                        rgba(0xFFFF_FF1F)
+                                    } else {
+                                        rgba(0xFFFF_FF0C)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_bar {
+                                        rgba(0xFFB5_4766)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(if is_bar {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_bar {
+                                        rgb(ACCENT_AMBER)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.config.sub_pos = 108;
+                                            save_config(&this.config);
+                                            if let Some(eng) = this.engine() {
+                                                eng.set_sub_pos(108);
+                                            }
+                                            this.show_osd(
+                                                icons::SUBTITLES,
+                                                this.config.lang().tr(
+                                                    "字幕位置: 底部黑边 (108%)",
+                                                    "Sub Position: Black Bar (108%)",
+                                                ),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.tr("黑边", "Bar")),
+                            )
+                    }),
             )
             // Bottom Footer: Playback Speed Quick Pills
             .child(

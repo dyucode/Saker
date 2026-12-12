@@ -197,6 +197,10 @@ pub struct SakerConfig {
     /// Subtitle font scale multiplier (`0.50 .. 2.00`, default `1.00`), synced across both
     /// pure-Rust DirectWrite subtitles and `libmpv`.
     pub sub_scale: f32,
+    /// Subtitle vertical position percentage (`50 ..= 120`, default `100`): `< 100` moves up,
+    /// `> 100` (e.g. `108`) shifts subtitles down into the bottom black letterbox bar across
+    /// both `libmpv` (SRT / ASS / PGS) and pure-Rust DirectWrite subtitles.
+    pub sub_pos: i32,
 }
 
 impl SakerConfig {
@@ -221,6 +225,7 @@ impl Default for SakerConfig {
             hdmi_passthrough: false,
             auto_refresh_rate: false,
             sub_scale: 1.0,
+            sub_pos: 100,
         }
     }
 }
