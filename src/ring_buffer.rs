@@ -14,8 +14,10 @@ use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-/// Aligns `T` to a 64-byte CPU cache line boundary so adjacent atomic cursors never share a cache line.
-#[repr(align(64))]
+/// Aligns `T` to a CPU cache line boundary (`128` bytes on `aarch64` / Apple Silicon / Snapdragon X,
+/// `64` bytes on `x86_64`) so adjacent atomic cursors never suffer MESI false sharing.
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 #[derive(Debug, Default)]
 pub struct CachePadded<T>(pub T);
 

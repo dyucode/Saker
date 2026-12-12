@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
 use windows::{
     Win32::{
-        Foundation::{HMODULE, HWND as WinHwnd, RECT},
+        Foundation::{CloseHandle, HANDLE, HMODULE, HWND as WinHwnd, RECT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             Direct3D10::ID3D10Multithread,
@@ -88,8 +88,9 @@ use windows::{
                 DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_MWA_NO_ALT_ENTER,
                 DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
-                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter,
-                IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain3, IDXGISwapChain4,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2,
+                IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain4,
             },
         },
         Media::MediaFoundation::{
@@ -342,10 +343,18 @@ impl RustVideoEngine {
     /// or cinema bitstream audio (`DTS-HD / TrueHD`).
     #[must_use]
     pub fn can_play_pure_rust_now(path: &str) -> bool {
+        Self::can_play_pure_rust_with_config(path, false)
+    }
+
+    /// Smart Stage 3 Dual-Engine Fast-Lane Selector with codec-aware HDMI passthrough:
+    /// even when `hdmi_passthrough` is enabled, standard `AAC/Opus/FLAC` videos stay 100% Pure-Rust
+    /// (`0` `libmpv-2.dll`, `~150 MB` RAM); only actual `AC-3/E-AC-3/DTS/TrueHD` streams route to AVR!
+    #[must_use]
+    pub fn can_play_pure_rust_with_config(path: &str, hdmi_passthrough: bool) -> bool {
         if !Self::supports_path(path) {
             return false;
         }
-        if crate::rust_demux::probe_container_requires_full_compat(path) {
+        if crate::rust_demux::probe_container_requires_full_compat_ex(path, hdmi_passthrough) {
             return false;
         }
         if crate::mmap_io::is_local_fixed_drive(Path::new(path))
@@ -1040,6 +1049,8 @@ struct D3d11FlipPresenter {
     aspect_mode: u32,
     rotation_quadrant: u32,
     allow_tearing: bool,
+    has_waitable_flag: bool,
+    latency_waitable: Option<HANDLE>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1147,14 +1158,14 @@ impl D3d11FlipPresenter {
                 DXGI_FORMAT_B8G8R8A8_UNORM
             };
 
-            let allow_tearing = crate::display_ctrl::probe_dxgi_vrr_supported();
-            let swap_flags = if allow_tearing {
-                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
-            } else {
-                0
-            };
+            let mut allow_tearing = crate::display_ctrl::probe_dxgi_vrr_supported();
+            let mut has_waitable_flag = true;
+            let mut swap_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+            if allow_tearing {
+                swap_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
+            }
             let (init_w, init_h) = query_hwnd_client_size(hwnd_ptr);
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: init_w,
                 Height: init_h,
                 Format: swap_fmt,
@@ -1171,15 +1182,44 @@ impl D3d11FlipPresenter {
                 Flags: swap_flags,
             };
 
-            let swapchain = factory2
-                .CreateSwapChainForHwnd(
+            let swapchain = if let Ok(sc) = factory2.CreateSwapChainForHwnd(
+                &core.d3d_device,
+                WinHwnd(hwnd_ptr),
+                &raw const desc,
+                None,
+                None,
+            ) {
+                sc
+            } else {
+                // Graceful fallback if driver rejects `WAITABLE_OBJECT | ALLOW_TEARING` on child HWND
+                has_waitable_flag = false;
+                desc.Flags = if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                };
+                if let Ok(sc) = factory2.CreateSwapChainForHwnd(
                     &core.d3d_device,
                     WinHwnd(hwnd_ptr),
                     &raw const desc,
                     None,
                     None,
-                )
-                .map_err(|e| format!("CreateSwapChainForHwnd failed: {e}"))?;
+                ) {
+                    sc
+                } else {
+                    allow_tearing = false;
+                    desc.Flags = 0;
+                    factory2
+                        .CreateSwapChainForHwnd(
+                            &core.d3d_device,
+                            WinHwnd(hwnd_ptr),
+                            &raw const desc,
+                            None,
+                            None,
+                        )
+                        .map_err(|e| format!("CreateSwapChainForHwnd failed: {e}"))?
+                }
+            };
             let _ = factory2.MakeWindowAssociation(
                 WinHwnd(hwnd_ptr),
                 DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES,
@@ -1197,6 +1237,16 @@ impl D3d11FlipPresenter {
                     let _ = sc3.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
                 }
             }
+
+            let latency_waitable = if has_waitable_flag {
+                swapchain.cast::<IDXGISwapChain2>().ok().and_then(|sc2| {
+                    let _ = sc2.SetMaximumFrameLatency(1);
+                    let h = sc2.GetFrameLatencyWaitableObject();
+                    if h.is_invalid() { None } else { Some(h) }
+                })
+            } else {
+                None
+            };
 
             let optical = D3d11OpticalPipeline::create(&core.d3d_device).ok();
 
@@ -1217,6 +1267,8 @@ impl D3d11FlipPresenter {
                 aspect_mode: 0,
                 rotation_quadrant: 0,
                 allow_tearing,
+                has_waitable_flag,
+                latency_waitable,
             })
         }
     }
@@ -1256,11 +1308,17 @@ impl D3d11FlipPresenter {
 
         self.intermediate_rt = None;
         self.direct_backbuf_vpov_supported = None;
-        let resize_flags = if self.allow_tearing {
-            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-        } else {
-            DXGI_SWAP_CHAIN_FLAG(0)
-        };
+        if let Some(ref mut opt) = self.optical {
+            opt.invalidate_backbuffer_rtv();
+        }
+        let mut rf = 0_i32;
+        if self.has_waitable_flag {
+            rf |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+        }
+        if self.allow_tearing {
+            rf |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+        }
+        let resize_flags = DXGI_SWAP_CHAIN_FLAG(rf);
         // SAFETY: Releases bound views and resizes the 2-buffer Flip swapchain.
         unsafe {
             self.core.d3d_ctx.ClearState();
@@ -1535,7 +1593,7 @@ impl D3d11FlipPresenter {
                 bg_keyframes: Arc::new(Mutex::new(KeyframeIndex::default())),
             };
             self.apply_vp_quality(&mut stream, hq_mode);
-            if let Some(ref opt) = self.optical {
+            if let Some(ref mut opt) = self.optical {
                 opt.reset_hdr_measurement(&self.core.d3d_ctx);
             }
             Ok(stream)
@@ -1703,6 +1761,11 @@ impl D3d11FlipPresenter {
                     &backbuffer,
                     opt_params,
                 ) {
+                    if sync_interval > 0
+                        && let Some(h) = self.latency_waitable
+                    {
+                        let _ = windows::Win32::System::Threading::WaitForSingleObject(h, 32);
+                    }
                     let present_flags = if sync_interval == 0 && self.allow_tearing {
                         DXGI_PRESENT_ALLOW_TEARING
                     } else {
@@ -1931,6 +1994,11 @@ impl D3d11FlipPresenter {
             if !blt_ok {
                 return false;
             }
+            if sync_interval > 0
+                && let Some(h) = self.latency_waitable
+            {
+                let _ = windows::Win32::System::Threading::WaitForSingleObject(h, 32);
+            }
             let present_flags = if sync_interval == 0 && self.allow_tearing {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
@@ -2120,6 +2188,17 @@ const fn classify_mf_video_subtype(fourcc: u32) -> &'static str {
 impl Drop for D3d11FlipPresenter {
     fn drop(&mut self) {
         self.intermediate_rt = None;
+        if let Some(ref mut opt) = self.optical {
+            opt.invalidate_backbuffer_rtv();
+        }
+        if let Some(h) = self.latency_waitable.take()
+            && !h.is_invalid()
+        {
+            // SAFETY: Closes the Win32 waitable object returned by `GetFrameLatencyWaitableObject`.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
         // SAFETY: Unbinds swapchain views and flushes D3D11 command buffer before returning
         // the healthy hardware video core back to `WARM_VIDEO_CORE` for `0.0 ms` reuse!
         unsafe {
@@ -2899,6 +2978,10 @@ fn video_decode_present_loop(
                 pending_epoch_publish = false;
             }
             let mut post_seek_grace_frames: u8 = 4;
+            // 3-frame zero-copy GPU VRAM decode-ahead queue (`0` extra VRAM copies, `0` extra COM threads):
+            // pre-decodes upcoming frames during VSync/deadline waits to absorb 20–40 ms NAS SMB jitter!
+            let mut decoded_video_q: VecDeque<(IMFSample, i64)> = VecDeque::with_capacity(3);
+            let mut video_stream_eof = false;
 
             // Spawn low-priority `EcoQoS` background indexer AFTER Frame 0 is already glowing on screen!
             {
@@ -2974,6 +3057,8 @@ fn video_decode_present_loop(
                     };
 
                     if exact {
+                        decoded_video_q.clear();
+                        video_stream_eof = false;
                         audio_overflow.clear();
                         audio_eof.store(!has_audio, Ordering::Release);
                         // Publish a silent barrier epoch immediately so stale pre-seek WASAPI audio
@@ -2988,7 +3073,7 @@ fn video_decode_present_loop(
                         let half_frame_hns =
                             ((0.45 / stream.fps.max(24.0)) * 10_000_000.0).round() as i64;
                         if seek_mf_reader_all_hns(&stream.reader, target_hns) {
-                            if let Some(ref opt) = pres.optical {
+                            if let Some(ref mut opt) = pres.optical {
                                 opt.reset_hdr_measurement(&pres.core.d3d_ctx);
                             }
                             let hq = hot.hq_mode.load(Ordering::Relaxed);
@@ -3062,6 +3147,8 @@ fn video_decode_present_loop(
                     } else {
                         // Fast drag scrub: silence stale pre-drag audio immediately and snap via
                         // background `O(log N)` keyframe table straight to IDR -> 1 frame!
+                        decoded_video_q.clear();
+                        video_stream_eof = false;
                         audio_overflow.clear();
                         let silent_ep = cur_epoch.wrapping_add(1);
                         active_epoch.store(silent_ep, Ordering::Release);
@@ -3099,7 +3186,15 @@ fn video_decode_present_loop(
                 if let Some(cmd) = step_cmd.lock().take() {
                     match cmd {
                         VideoStepCmd::NextFrame => {
-                            if let Ok((Some(s), ts, _)) = read_next_video_sample(&mut stream) {
+                            let next_step = if let Some((s, ts)) = decoded_video_q.pop_front() {
+                                Some((s, ts))
+                            } else if let Ok((Some(s), ts, _)) = read_next_video_sample(&mut stream)
+                            {
+                                Some((s, ts))
+                            } else {
+                                None
+                            };
+                            if let Some((s, ts)) = next_step {
                                 let hq = hot.hq_mode.load(Ordering::Relaxed);
                                 let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &s, hq, 0);
                                 rendered_frames.fetch_add(1, Ordering::Relaxed);
@@ -3232,10 +3327,18 @@ fn video_decode_present_loop(
                     &mut audio_overflow,
                 );
 
-                let Ok((sample_opt, ts_hns, is_eof)) = read_next_video_sample(&mut stream) else {
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                };
+                let (sample_opt, ts_hns, is_eof) =
+                    if let Some((queued_s, queued_ts)) = decoded_video_q.pop_front() {
+                        (Some(queued_s), queued_ts, false)
+                    } else if video_stream_eof {
+                        (None, 0, true)
+                    } else {
+                        let Ok(res) = read_next_video_sample(&mut stream) else {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        };
+                        res
+                    };
 
                 if is_eof && sample_opt.is_none() {
                     hot.eof_reached.store(true, Ordering::Release);
@@ -3328,7 +3431,8 @@ fn video_decode_present_loop(
                         break;
                     }
 
-                    // Keep audio ring topped up while holding long video frames (24fps / 30fps / high-Hz monitors)!
+                    // Keep audio ring topped up AND pre-decode up to 3 zero-copy GPU VRAM frames
+                    // during deadline waits (> 8 ms ahead) to absorb NAS SMB 20–40 ms burst jitter!
                     top_up_audio_ring_from_reader(
                         &stream,
                         min_audio_pts_secs,
@@ -3339,6 +3443,21 @@ fn video_decode_present_loop(
                         pcm_ring,
                         &mut audio_overflow,
                     );
+                    if diff > 0.008 && !video_stream_eof && decoded_video_q.len() < 3 {
+                        match read_next_video_sample(&mut stream) {
+                            Ok((Some(ahead_s), ahead_ts, ahead_eof)) => {
+                                decoded_video_q.push_back((ahead_s, ahead_ts));
+                                if ahead_eof {
+                                    video_stream_eof = true;
+                                }
+                            }
+                            Ok((None, _, true)) => {
+                                video_stream_eof = true;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
 
                     let sleep_s = ((diff - 0.004) / speed).clamp(0.001, 0.012);
                     thread::park_timeout(Duration::from_secs_f64(sleep_s));

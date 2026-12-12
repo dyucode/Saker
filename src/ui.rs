@@ -812,12 +812,12 @@ impl PlayerView {
         force_mpv: bool,
     ) -> Option<MediaBackend> {
         let want_rust_audio = !force_mpv && RustAudioEngine::supports_path(path);
-        // When HDMI Bitstream Passthrough (Dolby Atmos / DTS:X) is enabled, route videos cleanly
-        // through `MpvEngine`'s WASAPI Exclusive IEC-61937 bitstream muxer to light up the AVR!
+        // Codec-aware HDMI Bitstream Passthrough: only route actual AC-3/E-AC-3/DTS/TrueHD
+        // cinema audio tracks to `MpvEngine` for IEC-61937 AVR bitstreaming; keep AAC/Opus/FLAC
+        // videos 100% on the Pure-Rust `RustVideoEngine` (`0` `libmpv-2.dll`, `~150 MB` RAM)!
         let want_rust_video = !force_mpv
-            && !self.config.hdmi_passthrough
             && !want_rust_audio
-            && RustVideoEngine::can_play_pure_rust_now(path);
+            && RustVideoEngine::can_play_pure_rust_with_config(path, self.config.hdmi_passthrough);
 
         if let Some(existing) = self.engine() {
             let matches = match &existing {
@@ -1122,6 +1122,7 @@ impl PlayerView {
         self.show_chrome = true;
         self.history = load_history();
         self.switch_window_mode(WindowMode::Welcome, true, cx);
+        crate::video_host::trim_process_working_set();
         let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
         cx.notify();
     }
@@ -5819,7 +5820,7 @@ impl PlayerView {
         let win_h = f32::from(vp.height).max(240.0);
         let win_w = f32::from(vp.width).max(320.0);
         let base_font_px =
-            (win_h * 0.044 * self.config.sub_scale.clamp(0.5, 2.0)).clamp(14.0, 68.0);
+            (win_h * 0.033 * self.config.sub_scale.clamp(0.5, 2.0)).clamp(13.0, 54.0);
         let bottom_margin = if show_video_chrome {
             if self.is_pip { 78.0 } else { 116.0 }
         } else if self.is_pip {
@@ -6292,6 +6293,96 @@ impl PlayerView {
                                 ),
                         )
                     }),
+            )
+            // Subtitle Size Preset Row: Small / Medium / Large (synced with `sub_scale` + persisted!)
+            .child(
+                div()
+                    .my(px(7.0))
+                    .mx(px(6.0))
+                    .h(px(1.0))
+                    .bg(rgba(0xFFFF_FF14)),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(lang.tr("字幕大小", "Subtitle Size")),
+                    )
+                    .child(
+                        div().flex().items_center().gap(px(4.0)).children(
+                            [
+                                (0_usize, 0.78_f32, lang.tr("小", "Small")),
+                                (1_usize, 1.00_f32, lang.tr("中", "Medium")),
+                                (2_usize, 1.30_f32, lang.tr("大", "Large")),
+                            ]
+                            .into_iter()
+                            .map(|(idx, preset_scale, label)| {
+                                let cur_s = self.config.sub_scale;
+                                let active = match idx {
+                                    0 => cur_s < 0.89,
+                                    1 => (0.89..=1.14).contains(&cur_s),
+                                    _ => cur_s > 1.14,
+                                };
+                                div()
+                                    .id(("sub-size-preset", idx))
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(if active {
+                                        rgba(0xFFFF_FF1F)
+                                    } else {
+                                        rgba(0xFFFF_FF0C)
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        rgba(0xFFB5_4766)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        rgb(ACCENT_AMBER)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.config.sub_scale = preset_scale;
+                                            save_config(&this.config);
+                                            if let Some(eng) = this.engine() {
+                                                eng.set_sub_scale(preset_scale);
+                                            }
+                                            let msg = format!(
+                                                "{}: {label}",
+                                                this.config.lang().tr("字幕大小", "Subtitle")
+                                            );
+                                            this.show_osd(icons::SUBTITLES, msg, cx);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(label)
+                            }),
+                        ),
+                    ),
             )
             // Bottom Footer: Playback Speed Quick Pills
             .child(

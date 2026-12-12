@@ -1350,3 +1350,18 @@ pub fn format_local_stats_date() -> String {
     }
     "—".into()
 }
+
+/// Requests Windows to trim unused pages from the process working set (`K32EmptyWorkingSet`)
+/// when returning to the idle Welcome screen, minimizing idle RSS without freeing live objects.
+pub fn trim_process_working_set() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: `GetCurrentProcess()` returns the valid pseudo-handle `-1`; `K32EmptyWorkingSet`
+        // safely hints the OS memory manager to trim cold pages from the current process.
+        unsafe {
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+}

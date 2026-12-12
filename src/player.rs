@@ -606,7 +606,7 @@ impl MpvEngine {
                 c"Subs;Sub;subs;sub;Subtitles;subtitles",
             );
             lib.set_option_cstr(handle, c"sub-font", c"Noto Sans SC");
-            lib.set_option_cstr(handle, c"sub-font-size", c"46");
+            lib.set_option_cstr(handle, c"sub-font-size", c"38");
             let sub_scale_s = format!("{:.2}", cfg.sub_scale.clamp(0.5, 2.0));
             lib.set_option(handle, "sub-scale", &sub_scale_s);
             lib.set_option_cstr(handle, c"sub-border-size", c"2.2");

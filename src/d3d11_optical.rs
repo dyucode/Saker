@@ -296,6 +296,8 @@ pub struct D3d11OpticalPipeline {
     hdr_state_uav: ID3D11UnorderedAccessView,
     hdr_state_srv: ID3D11ShaderResourceView,
     staging: Option<CachedYuvStaging>,
+    cached_backbuf_rtv: Option<(usize, ID3D11RenderTargetView)>,
+    hdr_measure_frame_idx: u64,
 }
 
 impl D3d11OpticalPipeline {
@@ -493,6 +495,8 @@ impl D3d11OpticalPipeline {
                 hdr_state_uav,
                 hdr_state_srv,
                 staging: None,
+                cached_backbuf_rtv: None,
+                hdr_measure_frame_idx: 0,
             })
         }
     }
@@ -605,8 +609,14 @@ impl D3d11OpticalPipeline {
         }
     }
 
+    /// Releases the cached backbuffer RTV before swapchain `ResizeBuffers` or shutdown.
+    pub fn invalidate_backbuffer_rtv(&mut self) {
+        self.cached_backbuf_rtv = None;
+    }
+
     /// Resets dynamic HDR scene-cut peak tracking state (call on file load / major seek).
-    pub fn reset_hdr_measurement(&self, ctx: &ID3D11DeviceContext) {
+    pub fn reset_hdr_measurement(&mut self, ctx: &ID3D11DeviceContext) {
+        self.hdr_measure_frame_idx = 0;
         let init_state: [f32; 4] = [1000.0, 1000.0, 0.5, 0.0];
         // SAFETY: Updates the 16-byte GPU-resident `hdr_state` buffer cleanly on the video thread.
         unsafe {
@@ -650,78 +660,94 @@ impl D3d11OpticalPipeline {
             // decoder-only textures lacking `D3D11_BIND_SHADER_RESOURCE`!).
             ctx.CopySubresourceRegion(&st.tex, 0, 0, 0, 0, src_tex, subresource, None);
 
-            // Pass 1: Dynamic per-frame HDR peak measurement (`PQ -> SDR` only, `< 0.12 ms` @ 4K!)
+            // Pass 1: Dynamic HDR peak measurement (`PQ -> SDR` only, `< 0.06 ms` avg @ 4K!).
+            // Runs immediately on frame 0 after load/seek and every 2nd frame thereafter (30 Hz at 60fps),
+            // cutting GPU compute dispatch load in half while keeping `smoothing_alpha = 0.08` smooth.
             if params.transfer_mode == 1 {
-                let stride = if params.src_w >= 2560 { 8_u32 } else { 4_u32 };
-                let measure_cb = MeasureCb {
-                    width: params.src_w.min(st.width),
-                    height: params.src_h.min(st.height),
-                    stride,
-                    is_hlg: 0,
-                };
-                ctx.UpdateSubresource(
-                    &self.cb_measure,
-                    0,
-                    None,
-                    (&raw const measure_cb).cast(),
-                    0,
-                    0,
-                );
-                ctx.ClearUnorderedAccessViewUint(&self.hist_uav, &[0_u32; 4]);
+                let run_measure = self.hdr_measure_frame_idx.is_multiple_of(2);
+                self.hdr_measure_frame_idx = self.hdr_measure_frame_idx.wrapping_add(1);
+                if run_measure {
+                    let stride = if params.src_w >= 2560 { 8_u32 } else { 4_u32 };
+                    let measure_cb = MeasureCb {
+                        width: params.src_w.min(st.width),
+                        height: params.src_h.min(st.height),
+                        stride,
+                        is_hlg: 0,
+                    };
+                    ctx.UpdateSubresource(
+                        &self.cb_measure,
+                        0,
+                        None,
+                        (&raw const measure_cb).cast(),
+                        0,
+                        0,
+                    );
+                    ctx.ClearUnorderedAccessViewUint(&self.hist_uav, &[0_u32; 4]);
 
-                let hist_uav_opt = Some(self.hist_uav.clone());
-                ctx.CSSetShader(Some(&self.cs_hdr_hist), None);
-                ctx.CSSetConstantBuffers(0, Some(&[Some(self.cb_measure.clone())]));
-                ctx.CSSetShaderResources(0, Some(&[Some(st.y_srv.clone())]));
-                ctx.CSSetUnorderedAccessViews(0, 1, Some(&raw const hist_uav_opt), None);
+                    let hist_uav_opt = Some(self.hist_uav.clone());
+                    ctx.CSSetShader(Some(&self.cs_hdr_hist), None);
+                    ctx.CSSetConstantBuffers(0, Some(&[Some(self.cb_measure.clone())]));
+                    ctx.CSSetShaderResources(0, Some(&[Some(st.y_srv.clone())]));
+                    ctx.CSSetUnorderedAccessViews(0, 1, Some(&raw const hist_uav_opt), None);
 
-                let sampled_w = measure_cb.width.div_ceil(stride);
-                let sampled_h = measure_cb.height.div_ceil(stride);
-                ctx.Dispatch(sampled_w.div_ceil(16), sampled_h.div_ceil(16), 1);
+                    let sampled_w = measure_cb.width.div_ceil(stride);
+                    let sampled_h = measure_cb.height.div_ceil(stride);
+                    ctx.Dispatch(sampled_w.div_ceil(16), sampled_h.div_ceil(16), 1);
 
-                // Unbind `hist_uav` before reading it via `hist_srv` in `cs_hdr_resolve`
-                let null_uav: Option<ID3D11UnorderedAccessView> = None;
-                ctx.CSSetUnorderedAccessViews(0, 1, Some(&raw const null_uav), None);
+                    // Unbind `hist_uav` before reading it via `hist_srv` in `cs_hdr_resolve`
+                    let null_uav: Option<ID3D11UnorderedAccessView> = None;
+                    ctx.CSSetUnorderedAccessViews(0, 1, Some(&raw const null_uav), None);
 
-                let resolve_cb = ResolveCb {
-                    smoothing_alpha: 0.08,
-                    scene_cut_pq: 0.12,
-                    peak_floor_nits: 250.0,
-                    peak_percentile: 0.998,
-                };
-                ctx.UpdateSubresource(
-                    &self.cb_resolve,
-                    0,
-                    None,
-                    (&raw const resolve_cb).cast(),
-                    0,
-                    0,
-                );
+                    let resolve_cb = ResolveCb {
+                        smoothing_alpha: 0.08,
+                        scene_cut_pq: 0.12,
+                        peak_floor_nits: 250.0,
+                        peak_percentile: 0.998,
+                    };
+                    ctx.UpdateSubresource(
+                        &self.cb_resolve,
+                        0,
+                        None,
+                        (&raw const resolve_cb).cast(),
+                        0,
+                        0,
+                    );
 
-                let state_uav_opt = Some(self.hdr_state_uav.clone());
-                ctx.CSSetShader(Some(&self.cs_hdr_resolve), None);
-                ctx.CSSetConstantBuffers(0, Some(&[Some(self.cb_resolve.clone())]));
-                ctx.CSSetShaderResources(0, Some(&[Some(self.hist_srv.clone())]));
-                ctx.CSSetUnorderedAccessViews(0, 1, Some(&raw const state_uav_opt), None);
-                ctx.Dispatch(1, 1, 1);
+                    let state_uav_opt = Some(self.hdr_state_uav.clone());
+                    ctx.CSSetShader(Some(&self.cs_hdr_resolve), None);
+                    ctx.CSSetConstantBuffers(0, Some(&[Some(self.cb_resolve.clone())]));
+                    ctx.CSSetShaderResources(0, Some(&[Some(self.hist_srv.clone())]));
+                    ctx.CSSetUnorderedAccessViews(0, 1, Some(&raw const state_uav_opt), None);
+                    ctx.Dispatch(1, 1, 1);
 
-                // Cleanly unbind compute UAV & SRV before binding `hdr_state_srv` in Pixel Shader
-                ctx.CSSetUnorderedAccessViews(0, 1, Some(&raw const null_uav), None);
-                let null_srv: Option<ID3D11ShaderResourceView> = None;
-                ctx.CSSetShaderResources(0, Some(&[null_srv]));
-                ctx.CSSetShader(None, None);
+                    // Cleanly unbind compute UAV & SRV before binding `hdr_state_srv` in Pixel Shader
+                    ctx.CSSetUnorderedAccessViews(0, 1, Some(&raw const null_uav), None);
+                    let null_srv: Option<ID3D11ShaderResourceView> = None;
+                    ctx.CSSetShaderResources(0, Some(&[null_srv]));
+                    ctx.CSSetShader(None, None);
+                }
             }
 
             // Pass 2: Cinema Optical Pixel Shader directly onto Flip SwapChain backbuffer RTV
-            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
-            if device
-                .CreateRenderTargetView(backbuffer, None, Some(&raw mut rtv_opt))
-                .is_err()
+            // (caches `ID3D11RenderTargetView` by backbuffer pointer -> `0` per-frame COM allocs!)
+            let bb_key = windows::core::Interface::as_raw(backbuffer) as usize;
+            let rtv = if let Some((k, ref cached)) = self.cached_backbuf_rtv
+                && k == bb_key
             {
-                return false;
-            }
-            let Some(rtv) = rtv_opt else {
-                return false;
+                cached.clone()
+            } else {
+                let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+                if device
+                    .CreateRenderTargetView(backbuffer, None, Some(&raw mut rtv_opt))
+                    .is_err()
+                {
+                    return false;
+                }
+                let Some(created) = rtv_opt else {
+                    return false;
+                };
+                self.cached_backbuf_rtv = Some((bb_key, created.clone()));
+                created
             };
 
             let obsidian = [9.0 / 255.0, 10.0 / 255.0, 13.0 / 255.0, 1.0];

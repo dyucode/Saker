@@ -2418,6 +2418,15 @@ fn is_pure_rust_text_subtitle_codec(codec: &str) -> bool {
 /// multi-gigabyte 4K NAS SMB files probe in milliseconds with zero page-fault stalls!
 #[must_use]
 pub fn probe_container_requires_full_compat(path: &str) -> bool {
+    probe_container_requires_full_compat_ex(path, false)
+}
+
+/// Fast `< 1 ms` container probe with optional `hdmi_passthrough` awareness:
+/// when `hdmi_passthrough` is enabled, only routes Dolby Digital (`AC-3`/`E-AC-3`), `DTS`, and
+/// `TrueHD` files to `MpvEngine` for IEC-61937 AVR bitstreaming; standard `AAC`/`Opus`/`FLAC`
+/// videos stay 100% on the Pure-Rust `RustVideoEngine` (`0` `libmpv-2.dll`, `~150 MB` RAM)!
+#[must_use]
+pub fn probe_container_requires_full_compat_ex(path: &str, hdmi_passthrough: bool) -> bool {
     if path.is_empty() || path.contains("://") {
         return false;
     }
@@ -2427,13 +2436,24 @@ pub fn probe_container_requires_full_compat(path: &str) -> bool {
         .map_or_default(str::to_ascii_lowercase);
 
     match ext.as_str() {
-        "mkv" | "webm" => probe_mkv_header_requires_compat(path),
-        "mp4" | "m4v" | "mov" => probe_mp4_header_requires_compat(path),
+        "mkv" | "webm" => probe_mkv_header_requires_compat(path, hdmi_passthrough),
+        "mp4" | "m4v" | "mov" => probe_mp4_header_requires_compat(path, hdmi_passthrough),
         _ => false,
     }
 }
 
-fn probe_mkv_header_requires_compat(path: &str) -> bool {
+fn is_hdmi_bitstream_eligible_audio(codec_name: &str) -> bool {
+    let low = codec_name.to_ascii_lowercase();
+    low.contains("ac3")
+        || low.contains("ac-3")
+        || low.contains("eac3")
+        || low.contains("ec-3")
+        || low.contains("dts")
+        || low.contains("truehd")
+        || low.contains("mlp")
+}
+
+fn probe_mkv_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool {
     const ID_SEGMENT: u64 = 0x1853_8067;
     const ID_SEEK_HEAD: u64 = 0x114D_9B74;
     const ID_TRACKS: u64 = 0x1654_AE6B;
@@ -2574,15 +2594,16 @@ fn probe_mkv_header_requires_compat(path: &str) -> bool {
     sub_tracks
         .iter()
         .any(|s| !is_pure_rust_text_subtitle_codec(&s.codec_name))
-        || audio_tracks
-            .iter()
-            .any(|a| is_mf_unsupported_cinema_audio(&a.codec_name))
+        || audio_tracks.iter().any(|a| {
+            is_mf_unsupported_cinema_audio(&a.codec_name)
+                || (hdmi_passthrough && is_hdmi_bitstream_eligible_audio(&a.codec_name))
+        })
         || video
             .as_ref()
             .is_some_and(|v| v.codec == VideoCodecId::Other)
 }
 
-fn probe_mp4_header_requires_compat(path: &str) -> bool {
+fn probe_mp4_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool {
     let max_moov_bytes = if is_local_fixed_drive(Path::new(path)) {
         8 * 1024 * 1024
     } else {
@@ -2684,9 +2705,10 @@ fn probe_mp4_header_requires_compat(path: &str) -> bool {
                 }
             }
             return !sub_tracks.is_empty()
-                || audio_tracks
-                    .iter()
-                    .any(|a| is_mf_unsupported_cinema_audio(&a.codec_name))
+                || audio_tracks.iter().any(|a| {
+                    is_mf_unsupported_cinema_audio(&a.codec_name)
+                        || (hdmi_passthrough && is_hdmi_bitstream_eligible_audio(&a.codec_name))
+                })
                 || video
                     .as_ref()
                     .is_some_and(|v| v.codec == VideoCodecId::Other);

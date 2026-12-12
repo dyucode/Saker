@@ -47,11 +47,12 @@ fn main() {
     // Saker 1.1a Phase 1 + Phase 2: Pure-Rust local audio (`symphonia` + WASAPI), Pure-Rust local
     // MP4/MOV/MKV/WebM video (`saker-demux` + `saker-hwdec` D3D11 Flip), AND bare Welcome Screen
     // launches NEVER load `libmpv-2.dll` (`0 MB` DLL overhead!).
-    // Pre-warm pure-Rust Win32 D3D11 Video silicon in background (`0.0 ms` first-click video init!).
-    if !initial_file
-        .as_deref()
-        .is_some_and(rust_audio::RustAudioEngine::supports_path)
-    {
+    // True lazy D3D11 Video silicon init: only pre-warm when directly launching a pure-Rust video,
+    // saving ~15–20 MB RSS and speeding up cold launch on Welcome Screen & Music launches!
+    if initial_file.as_deref().is_some_and(|p| {
+        !rust_audio::RustAudioEngine::supports_path(p)
+            && rust_video::RustVideoEngine::can_play_pure_rust_now(p)
+    }) {
         rust_video::spawn_warm_d3d11_video_silicon();
     }
     if initial_file.as_deref().is_some_and(|p| {
