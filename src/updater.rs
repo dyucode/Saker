@@ -254,12 +254,16 @@ pub fn parse_release_assets(
             if name.eq_ignore_ascii_case("SHA256SUMS.txt") {
                 sha256sums_url = Some(dl_url.to_string());
             } else if installer_url.is_none()
-                && name.starts_with("Saker-Setup-")
-                && name.ends_with(if cfg!(target_arch = "aarch64") {
-                    "-arm64.exe"
-                } else {
-                    "-x64.exe"
-                })
+                && ((cfg!(target_os = "macos")
+                    && name.starts_with("Saker-")
+                    && name.ends_with("-macos-arm64.dmg"))
+                    || (!cfg!(target_os = "macos")
+                        && name.starts_with("Saker-Setup-")
+                        && name.ends_with(if cfg!(target_arch = "aarch64") {
+                            "-arm64.exe"
+                        } else {
+                            "-x64.exe"
+                        })))
                 && is_safe_installer_filename(name)
             {
                 installer_url = Some(dl_url.to_string());
@@ -338,6 +342,17 @@ pub fn open_external_url(url: &str) {
                         SW_SHOWNORMAL,
                     );
                 }
+            });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let owned_url = trimmed.to_string();
+        let _ = std::thread::Builder::new()
+            .name("saker-open-url".into())
+            .spawn(move || {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg(&owned_url)
+                    .spawn();
             });
     }
 }
@@ -908,7 +923,38 @@ fn winhttp_request_inner(
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn winhttp_get_bytes(
+    url: &str,
+    _extra_headers: &str,
+    max_bytes: usize,
+) -> Result<(u32, Vec<u8>), &'static str> {
+    if !is_trusted_update_https_url(url) {
+        return Err("Untrusted update URL");
+    }
+    let output = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "15",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Saker-Updater",
+            url,
+        ])
+        .output()
+        .map_err(|_| "Failed to invoke /usr/bin/curl")?;
+    if !output.status.success() {
+        return Err("GitHub API request failed");
+    }
+    if output.stdout.len() > max_bytes {
+        return Err("Response exceeded maximum allowed size");
+    }
+    Ok((200, output.stdout))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn winhttp_get_bytes(
     _url: &str,
     _extra_headers: &str,
@@ -1162,12 +1208,18 @@ mod tests {
                     "browser_download_url": "https://github.com/dyucode/Saker/releases/download/v1.1.0/Saker-Setup-1.1.0-arm64.exe"
                 },
                 {
+                    "name": "Saker-1.1.0-macos-arm64.dmg",
+                    "browser_download_url": "https://github.com/dyucode/Saker/releases/download/v1.1.0/Saker-1.1.0-macos-arm64.dmg"
+                },
+                {
                     "name": "SHA256SUMS.txt",
                     "browser_download_url": "https://github.com/dyucode/Saker/releases/download/v1.1.0/SHA256SUMS.txt"
                 }
             ]
         });
-        let expected_installer = if cfg!(target_arch = "aarch64") {
+        let expected_installer = if cfg!(target_os = "macos") {
+            "Saker-1.1.0-macos-arm64.dmg"
+        } else if cfg!(target_arch = "aarch64") {
             "Saker-Setup-1.1.0-arm64.exe"
         } else {
             "Saker-Setup-1.1.0-x64.exe"

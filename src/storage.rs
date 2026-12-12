@@ -290,6 +290,15 @@ pub fn data_dir() -> PathBuf {
     {
         return PathBuf::from(override_dir);
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Saker");
+        }
+    }
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     PathBuf::from(base).join("Saker")
 }

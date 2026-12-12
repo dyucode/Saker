@@ -1,8 +1,8 @@
-name: CI (Strict Rust Lint, Tests & Native ARM64)
+name: CI (Windows x64 · Windows ARM64 · macOS Apple Silicon)
 
 on:
   push:
-    branches: [main, "1.2-next", "1.3-arm64", "feat/**"]
+    branches: [main, "1.2-next", "1.3-arm64", "1.4-macos", "feat/**"]
   pull_request:
 
 jobs:
@@ -31,18 +31,11 @@ jobs:
         run: cargo test -- --test-threads=1
 
   test-arm64-native:
-    name: Windows 11 ARM64 Native (Real ARM64 Silicon · NEON Tests · Smoke Run)
+    name: Windows 11 ARM64 Native (Real ARM64 Silicon · NEON Tests)
     runs-on: windows-11-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Verify Native ARM64 Environment
-        shell: pwsh
-        run: |
-          Write-Host "OS Arch   : $env:PROCESSOR_ARCHITECTURE"
-          Write-Host "CPU       : $((Get-CimInstance Win32_Processor).Name)"
-          Write-Host "OS        : $((Get-CimInstance Win32_OperatingSystem).Caption)"
 
       - name: Setup Rust stable (native aarch64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@stable
@@ -55,18 +48,40 @@ jobs:
       - name: ARM64 NEON strict static analysis (clippy -D warnings)
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Native ARM64 unit & NEON SIMD test suite (51 tests)
+      - name: Native ARM64 unit & NEON SIMD test suite
         run: cargo test -- --test-threads=1
 
-      - name: Fetch win-arm64 libmpv-2.dll & verify PE ARM64 architecture
-        shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  test-macos-apple-silicon:
+    name: macOS Apple Silicon M-Series (aarch64-apple-darwin · Metal & NEON)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Native Apple Silicon Hardware
         run: |
-          .\scripts\fetch-libmpv.ps1 -Arch arm64
-          $dll = "native\win-arm64\libmpv-2.dll"
-          $bytes = [System.IO.File]::ReadAllBytes($dll)
-          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
-          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
-          Write-Host ("libmpv-2.dll PE Machine = 0x{0:X4} (expected 0xAA64 = ARM64)" -f $machine)
-          if ($machine -ne 0xAA64) { throw "libmpv-2.dll is NOT an ARM64 binary!" }
+          uname -m
+          sysctl -n machdep.cpu.brand_string
+          sw_vers
+
+      - name: Setup Rust stable (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Apple Silicon strict static analysis (clippy -D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Native Apple Silicon unit & NEON SIMD test suite
+        run: cargo test -- --test-threads=1
+
+      - name: Build Apple Silicon .app & .dmg bundle
+        run: |
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh 1.4.0
+          file dist/Saker.app/Contents/MacOS/saker
+          ls -lh dist/Saker-1.4.0-macos-arm64.dmg

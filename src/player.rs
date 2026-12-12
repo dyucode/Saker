@@ -554,17 +554,29 @@ impl MpvEngine {
         unsafe {
             lib.set_option_i64(handle, c"wid", wid);
 
-            // Extreme-Performance Zero-Copy GPU Pipeline + MPO DirectFlip low-latency depth
+            // Extreme-Performance Zero-Copy GPU Pipeline (D3D11 Flip on Windows; VideoToolbox + Metal/Vulkan on macOS)
             lib.set_option_cstr(handle, c"vo", c"gpu-next");
-            lib.set_option_cstr(handle, c"gpu-api", c"d3d11");
-            lib.set_option_cstr(handle, c"d3d11-flip", c"yes");
-            lib.set_option_cstr(handle, c"gpu-swapchain-depth", c"3");
-            lib.set_option_cstr(handle, c"d3d11-sync-interval", c"1");
-            lib.set_option_cstr(handle, c"hwdec", c"d3d11va,auto-safe");
-            // 4 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
-            // while saving ~50 MB VRAM on 4K 10-bit P010 streams vs 6 surfaces (and ~200 MB vs 12).
-            lib.set_option_cstr(handle, c"hwdec-extra-frames", c"4");
-            lib.set_option_cstr(handle, c"d3d11-output-csp", c"auto");
+            #[cfg(target_os = "windows")]
+            {
+                lib.set_option_cstr(handle, c"gpu-api", c"d3d11");
+                lib.set_option_cstr(handle, c"d3d11-flip", c"yes");
+                lib.set_option_cstr(handle, c"gpu-swapchain-depth", c"3");
+                lib.set_option_cstr(handle, c"d3d11-sync-interval", c"1");
+                lib.set_option_cstr(handle, c"hwdec", c"d3d11va,auto-safe");
+                // 4 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
+                // while saving ~50 MB VRAM on 4K 10-bit P010 streams vs 6 surfaces (and ~200 MB vs 12).
+                lib.set_option_cstr(handle, c"hwdec-extra-frames", c"4");
+                lib.set_option_cstr(handle, c"d3d11-output-csp", c"auto");
+            }
+            #[cfg(target_os = "macos")]
+            {
+                lib.set_option_cstr(handle, c"hwdec", c"videotoolbox,auto-safe");
+                lib.set_option_cstr(handle, c"macos-title-bar-appearance", c"darkAqua");
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                lib.set_option_cstr(handle, c"hwdec", c"auto-safe");
+            }
             lib.set_option_cstr(handle, c"target-colorspace-hint", c"yes");
             lib.set_option_cstr(handle, c"gpu-shader-cache", c"yes");
             lib.set_option(handle, "gpu-shader-cache-dir", &shader_cache_str);
@@ -613,8 +625,13 @@ impl MpvEngine {
                 },
             );
             lib.set_option_cstr(handle, c"interpolation", c"no");
-            // Prefer native WASAPI, with graceful `null` fallback if no audio device is plugged in!
+            // Prefer native WASAPI (Windows) / CoreAudio (macOS) with graceful `null` fallback!
+            #[cfg(target_os = "windows")]
             lib.set_option_cstr(handle, c"ao", c"wasapi,null");
+            #[cfg(target_os = "macos")]
+            lib.set_option_cstr(handle, c"ao", c"coreaudio,null");
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            lib.set_option_cstr(handle, c"ao", c"auto,null");
             if cfg.audio_exclusive || initial_spdif_active {
                 lib.set_option_cstr(handle, c"audio-exclusive", c"yes");
             }

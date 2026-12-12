@@ -236,25 +236,43 @@ pub fn prefetch_file_range_into_os_cache(path: &std::path::Path, offset: u64, ma
 impl MpvLib {
     #[must_use]
     pub fn candidate_paths() -> Vec<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
-        let arch_dir = if cfg!(target_arch = "aarch64") {
-            "native\\win-arm64\\libmpv-2.dll"
-        } else {
-            "native\\win-x64\\libmpv-2.dll"
-        };
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(8);
+        #[cfg(target_os = "macos")]
         {
-            candidates.push(dir.join("libmpv-2.dll"));
-            candidates.push(dir.join("..\\..").join(arch_dir));
-            candidates.push(dir.join("..\\..\\..").join(arch_dir));
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                candidates.push(dir.join("../Frameworks/libmpv.2.dylib"));
+                candidates.push(dir.join("../Frameworks/libmpv.dylib"));
+                candidates.push(dir.join("libmpv.2.dylib"));
+            }
+            candidates.push(PathBuf::from("/opt/homebrew/lib/libmpv.2.dylib"));
+            candidates.push(PathBuf::from("/opt/homebrew/lib/libmpv.dylib"));
+            candidates.push(PathBuf::from("/usr/local/lib/libmpv.2.dylib"));
+            candidates.push(PathBuf::from("libmpv.2.dylib"));
+            return candidates;
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join(arch_dir));
-            candidates.push(cwd.join("libmpv-2.dll"));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let arch_dir = if cfg!(target_arch = "aarch64") {
+                "native\\win-arm64\\libmpv-2.dll"
+            } else {
+                "native\\win-x64\\libmpv-2.dll"
+            };
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                candidates.push(dir.join("libmpv-2.dll"));
+                candidates.push(dir.join("..\\..").join(arch_dir));
+                candidates.push(dir.join("..\\..\\..").join(arch_dir));
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join(arch_dir));
+                candidates.push(cwd.join("libmpv-2.dll"));
+            }
+            candidates.push(PathBuf::from("libmpv-2.dll"));
+            candidates
         }
-        candidates.push(PathBuf::from("libmpv-2.dll"));
-        candidates
     }
 
     /// Returns the process-wide cached `Arc<MpvLib>`, joining the parallel cold-start loader

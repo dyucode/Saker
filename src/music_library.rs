@@ -26,10 +26,7 @@ pub struct LibraryAlbum {
 }
 
 fn library_cache_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    base.join("Saker").join("music_library.json")
+    crate::storage::data_dir().join("music_library.json")
 }
 
 #[must_use]

@@ -10147,16 +10147,28 @@ impl PlayerView {
                     .flex_col()
                     .child(info_row(
                         lang.tr("应用版本", "Version"),
-                        if cfg!(target_arch = "aarch64") {
+                        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                            concat!(
+                                env!("CARGO_PKG_VERSION"),
+                                " (macOS Apple Silicon · Metal & NEON)"
+                            )
+                        } else if cfg!(target_arch = "aarch64") {
                             concat!(env!("CARGO_PKG_VERSION"), " (Windows ARM64 · NEON Fat-LTO)")
                         } else {
-                            concat!(env!("CARGO_PKG_VERSION"), " (Windows x86_64 · Fat-LTO Release)")
+                            concat!(
+                                env!("CARGO_PKG_VERSION"),
+                                " (Windows x86_64 · Fat-LTO Release)"
+                            )
                         },
                     ))
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
                         lang.tr("图形引擎", "UI Engine"),
-                        "Zed GPUI 0.2.2 (Direct3D 11 / DirectComposition)",
+                        if cfg!(target_os = "macos") {
+                            "Zed GPUI 0.2.2 (Apple Metal · VideoToolbox)"
+                        } else {
+                            "Zed GPUI 0.2.2 (Direct3D 11 / DirectComposition)"
+                        },
                     ))
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
@@ -11676,7 +11688,8 @@ fn extract_win32_hwnd(window: &Window) -> Result<isize, String> {
         .map_err(|e| format!("Failed to read raw window handle: {e}"))?;
     match handle.as_raw() {
         RawWindowHandle::Win32(h) => Ok(h.hwnd.get()),
-        _ => Err("Unsupported non-Win32 window handle".into()),
+        RawWindowHandle::AppKit(h) => Ok(h.ns_view.as_ptr() as isize),
+        _ => Err("Unsupported window handle".into()),
     }
 }
 
@@ -11771,8 +11784,8 @@ mod tests {
 
     #[test]
     fn test_seek_settle_guard_prevents_backward_keyframe_snap() -> Result<(), &'static str> {
-        if APP_VERSION != "1.3.0" {
-            return Err("Expected Saker release version to be 1.3.0");
+        if APP_VERSION != "1.4.0" {
+            return Err("Expected Saker release version to be 1.4.0");
         }
         let t0 = Instant::now();
         let mut guard = Some((84.2_f64, t0));
@@ -11823,6 +11836,7 @@ mod tests {
     /// same thread (`RPC_E_CHANGED_MODE = 0x80010106 < 0`), whereas spawning a fresh OS thread
     /// allows `CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)` (used by `rfd`)
     /// to succeed with `S_OK` / `S_FALSE` (`>= 0`).
+    #[cfg(target_os = "windows")]
     #[cfg(target_os = "windows")]
     #[test]
     fn test_sta_com_succeeds_on_dedicated_os_thread_from_mta_caller() -> Result<(), &'static str> {
