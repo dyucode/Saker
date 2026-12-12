@@ -2357,7 +2357,8 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             if need_reopen {
                 seen_reload = rel;
                 attempted_open = true;
-                mac_session = crate::platform::coreaudio_macos::CoreAudioSink::open(want_rate);
+                mac_session =
+                    crate::platform::coreaudio_macos::CoreAudioSink::open(want_rate, want_excl);
                 let is_null = mac_session.is_none();
                 hot.current_ao_is_null.store(is_null, Ordering::Release);
                 if is_null && let Some(clk) = master_clock {
@@ -2570,7 +2571,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 hot.is_paused.store(true, Ordering::Release);
                 let _ = wake_tx.try_send(WakeSignal::StateChanged);
             }
-            thread::sleep(Duration::from_millis(6));
+            thread::sleep(Duration::from_millis(4));
             continue;
         }
 

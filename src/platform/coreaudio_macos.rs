@@ -157,11 +157,26 @@ pub struct CoreAudioSink {
 unsafe impl Send for CoreAudioSink {}
 
 impl CoreAudioSink {
-    /// Opens a live macOS `CoreAudio` `AudioQueue` output at `sample_rate` Hz stereo float32.
-    /// Returns `None` gracefully on headless CI runners without an active audio output device.
+    /// Opens a live macOS `CoreAudio` `AudioQueue` output at `sample_rate` Hz stereo float32
+    /// (or 48 kHz macOS system mix rate in shared mode so Saker's 32-Tap Kaiser Sinc NEON
+    /// resampler handles 96/192 kHz cleanly across AirPods, built-in speakers, and virtual audio).
+    /// Returns `None` gracefully on headless hosts without an active audio output device.
     #[must_use]
-    pub fn open(sample_rate: u32) -> Option<Self> {
-        let rate = sample_rate.clamp(8_000, 384_000);
+    pub fn open(sample_rate: u32, exclusive: bool) -> Option<Self> {
+        let target_rate = if exclusive {
+            sample_rate.clamp(8_000, 384_000)
+        } else {
+            48_000
+        };
+        Self::open_exact_rate(target_rate, sample_rate).or_else(|| {
+            (target_rate != 48_000)
+                .then(|| Self::open_exact_rate(48_000, sample_rate))
+                .flatten()
+        })
+    }
+
+    fn open_exact_rate(rate: u32, source_rate_bound: u32) -> Option<Self> {
+        let rate = rate.clamp(8_000, 384_000);
         let buffer_frames = ((rate as usize) / 100).clamp(256, 2048); // ~10 ms per buffer
         let buffer_bytes = (buffer_frames * 2 * std::mem::size_of::<f32>()) as u32;
 
@@ -247,7 +262,7 @@ impl CoreAudioSink {
             shared,
             user_data_raw,
             device_rate: rate,
-            source_rate_bound: rate,
+            source_rate_bound,
         })
     }
 
