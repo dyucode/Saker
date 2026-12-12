@@ -322,6 +322,11 @@ pub struct PlayerView {
     chapters: Vec<ChapterItem>,
     snapshot: PlaybackSnapshot,
     last_eof_count: u64,
+    last_gapless_count: u64,
+    gapless_queued_idx: Option<usize>,
+    active_cue: Option<crate::cue_sheet::CueSheet>,
+    synced_lyrics: crate::lyrics::SyncedLyrics,
+    lyrics_loaded_path: String,
     album_art: Option<Arc<Image>>,
     focus_handle: FocusHandle,
     mark_amber: Arc<Image>,
@@ -493,6 +498,11 @@ impl PlayerView {
             chapters: Vec::new(),
             snapshot: PlaybackSnapshot::default(),
             last_eof_count: 0,
+            last_gapless_count: 0,
+            gapless_queued_idx: None,
+            active_cue: None,
+            synced_lyrics: crate::lyrics::SyncedLyrics::default(),
+            lyrics_loaded_path: String::new(),
             album_art: None,
             focus_handle,
             mark_amber,
@@ -691,6 +701,36 @@ impl PlayerView {
                             if hot_audio {
                                 view.handle_music_track_ended(cx);
                                 return;
+                            }
+                        }
+
+                        // 0-Sample Cross-Track Gapless UI synchronization (zero audio teardown!)
+                        let gapless_now = eng.gapless_transition_count();
+                        if gapless_now != view.last_gapless_count {
+                            view.last_gapless_count = gapless_now;
+                            let _ = eng.sync_snapshot(&mut view.snapshot);
+                            if let Some(next_i) = view.gapless_queued_idx.take()
+                                && next_i < view.playlist.len()
+                            {
+                                view.playlist_index = next_i;
+                            }
+                            let new_path = view.snapshot.file_path.to_string();
+                            if !new_path.is_empty() {
+                                view.album_art = extract_embedded_artwork(&new_path);
+                                view.refresh_synced_lyrics(&new_path, &eng.embedded_lyrics());
+                            }
+                            view.refresh_gapless_next();
+                            cx.notify();
+                        } else if hot_audio
+                            && view.synced_lyrics.is_empty()
+                            && !view.snapshot.file_path.is_empty()
+                        {
+                            let emb = eng.embedded_lyrics();
+                            if !emb.is_empty() {
+                                let fp = view.snapshot.file_path.to_string();
+                                view.lyrics_loaded_path.clear();
+                                view.refresh_synced_lyrics(&fp, &emb);
+                                cx.notify();
                             }
                         }
 
@@ -1264,14 +1304,39 @@ impl PlayerView {
         }
 
         self.save_current_progress();
-        let Some(eng) = self.ensure_engine_for_path(trimmed) else {
+
+        // Native `.cue` sheet interception: parse Red Book CDDA split tracks (UTF-8 / GBK)
+        // and open the companion lossless album file with zero-gap chapter jumps!
+        let cue_parsed = if Path::new(trimmed)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
+        {
+            match crate::cue_sheet::parse_cue_file(Path::new(trimmed)) {
+                Ok(sheet) => Some(sheet),
+                Err(err) => {
+                    self.show_osd(icons::CLOSE, err, cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let resolved_media_path = cue_parsed.as_ref().map_or_else(
+            || trimmed.to_string(),
+            |s| s.audio_path.to_string_lossy().into_owned(),
+        );
+        let media_path = resolved_media_path.as_str();
+        self.active_cue = cue_parsed;
+
+        let Some(eng) = self.ensure_engine_for_path(media_path) else {
             cx.notify();
             return;
         };
 
-        let audio_only = is_audio_path(trimmed);
-        let resume = if allow_resume && self.config.auto_resume {
-            lookup_resume_position(&self.history, trimmed)
+        let audio_only = is_audio_path(media_path) || self.active_cue.is_some();
+        let resume = if self.active_cue.is_none() && allow_resume && self.config.auto_resume {
+            lookup_resume_position(&self.history, media_path)
         } else {
             None
         };
@@ -1289,10 +1354,17 @@ impl PlayerView {
         }
 
         self.album_art = if audio_only {
-            extract_embedded_artwork(trimmed)
+            extract_embedded_artwork(media_path)
         } else {
             None
         };
+        if audio_only {
+            self.lyrics_loaded_path.clear();
+            self.refresh_synced_lyrics(media_path, "");
+        } else {
+            self.synced_lyrics = crate::lyrics::SyncedLyrics::default();
+            self.lyrics_loaded_path.clear();
+        }
         self.thumbnailer.clear();
         self.thumb_bound_key = None;
         self.music_ended_idle = false;
@@ -1312,18 +1384,18 @@ impl PlayerView {
             self.flash_top_badges();
         }
 
-        eng.load_file(trimmed, resume);
+        eng.load_file(media_path, resume);
 
         // Background `EcoQoS` directory scan:
         // 1. Populates folder sibling playlist (`0.00 ms` UI thread block even on NAS SMB!);
         // 2. Auto-discovers sibling & `Subs/` external subtitles (`E04.chs.ass`, `Subs/E04.srt`),
         //    mounting them automatically (and seamlessly hot-switching to `MpvEngine` if needed on NAS)!
         if rebuild_playlist {
-            self.playlist = vec![trimmed.to_string()];
+            self.playlist = vec![media_path.to_string()];
             self.playlist_index = 0;
         }
-        if !is_remote && (rebuild_playlist || !audio_only) {
-            let scan_target = trimmed.to_string();
+        if !is_remote && self.active_cue.is_none() && (rebuild_playlist || !audio_only) {
+            let scan_target = media_path.to_string();
             let do_playlist = rebuild_playlist && self.config.auto_folder_playlist;
             let do_subs = !audio_only;
             let win_handle = self.win_handle;
@@ -1361,6 +1433,7 @@ impl PlayerView {
                         {
                             view.playlist = siblings;
                             view.playlist_index = idx;
+                            view.refresh_gapless_next();
                         }
                         if !ext_subs.is_empty()
                             && view
@@ -1416,7 +1489,21 @@ impl PlayerView {
             .detach();
         }
 
-        self.set_chapters(Vec::new());
+        if let Some(ref cue) = self.active_cue {
+            let cue_chapters = cue
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| ChapterItem {
+                    index: idx,
+                    title: format!("{:02}. {}", t.number, t.title),
+                    time_secs: t.start_secs,
+                })
+                .collect();
+            self.set_chapters(cue_chapters);
+        } else {
+            self.set_chapters(Vec::new());
+        }
         self.tracks.clear();
         self.clear_active_sub_cues();
         self.last_sub_cue_gen = 0;
@@ -1426,6 +1513,8 @@ impl PlayerView {
         self.drawer_open = false;
         let _ = eng.sync_snapshot(&mut self.snapshot);
         self.last_eof_count = eng.hot().eof_count.load(Ordering::Acquire);
+        self.last_gapless_count = eng.gapless_transition_count();
+        self.refresh_gapless_next();
         if let Some(pos) = resume {
             let msg = match self.config.lang() {
                 UiLang::ZhCn => format!("已续播 {}", format_time(pos)),
@@ -1513,7 +1602,124 @@ impl PlayerView {
         }
     }
 
+    fn refresh_gapless_next(&mut self) {
+        let Some(eng) = self.engine() else {
+            self.gapless_queued_idx = None;
+            return;
+        };
+        if !self.snapshot.is_audio_only
+            || self.active_cue.is_some()
+            || self.music_shuffle
+            || self.playlist.is_empty()
+        {
+            self.gapless_queued_idx = None;
+            eng.set_gapless_next_track(None);
+            return;
+        }
+        let next_idx = if self.playlist_index + 1 < self.playlist.len() {
+            Some(self.playlist_index + 1)
+        } else if self.music_repeat {
+            Some(0)
+        } else {
+            None
+        };
+        self.gapless_queued_idx = next_idx;
+        let next_path = next_idx.and_then(|i| self.playlist.get(i).cloned());
+        eng.set_gapless_next_track(next_path);
+    }
+
+    fn refresh_synced_lyrics(&mut self, audio_path: &str, embedded: &str) {
+        if self.lyrics_loaded_path == audio_path && !self.synced_lyrics.is_empty() {
+            return;
+        }
+        self.lyrics_loaded_path = audio_path.to_string();
+        self.synced_lyrics = crate::lyrics::SyncedLyrics::load_for_track(audio_path, embedded);
+    }
+
+    fn open_autoeq_dialog(win_handle: AnyWindowHandle, lang: UiLang, cx: &mut Context<Self>) {
+        let title = lang
+            .tr(
+                "导入 AutoEQ / EqualizerAPO 耳机校准 (.txt)",
+                "Import AutoEQ / EqualizerAPO Profile (.txt)",
+            )
+            .to_string();
+        let (tx, rx) = async_channel::bounded::<Option<(String, String)>>(1);
+        let _ = std::thread::Builder::new()
+            .name("saker-autoeq-picker".into())
+            .spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .set_title(&title)
+                    .add_filter("AutoEQ / EqualizerAPO", &["txt"])
+                    .pick_file()
+                    .and_then(|p| {
+                        let name = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("AutoEQ")
+                            .to_string();
+                        std::fs::read(&p)
+                            .ok()
+                            .map(|b| (name, crate::cue_sheet::decode_text_auto(&b)))
+                    });
+                let _ = tx.try_send(picked);
+            });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some((name, text))) = rx.recv().await {
+                let _ = cx
+                    .update_window(win_handle, |_, _, cx| {
+                        let _ = this.update(cx, |view, cx| {
+                            match crate::audio_dsp::parse_autoeq_txt(&text, &name) {
+                                Ok(peq_cfg) => {
+                                    view.config.peq = peq_cfg.clone();
+                                    save_config(&view.config);
+                                    if let Some(eng) = view.engine() {
+                                        eng.update_audio_dsp(
+                                            view.config.replay_gain,
+                                            peq_cfg,
+                                            view.config.crossfeed,
+                                        );
+                                    }
+                                    view.show_osd(icons::AUDIO_LINES, format!("AutoEQ: {name}"), cx);
+                                    cx.notify();
+                                }
+                                Err(err) => {
+                                    view.show_osd(icons::CLOSE, err, cx);
+                                }
+                            }
+                        });
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
     fn play_playlist_delta(&mut self, delta: isize, cx: &mut Context<Self>) {
+        // CUE Sheet virtual track navigation: jump directly to previous/next CDDA index!
+        if let Some(ref cue) = self.active_cue
+            && cue.tracks.len() > 1
+            && let Some(eng) = self.engine()
+        {
+            let pos = self.snapshot.position;
+            let cur_idx = cue
+                .tracks
+                .partition_point(|t| t.start_secs <= pos + 0.5)
+                .saturating_sub(1);
+            let target_idx = if delta < 0 {
+                cur_idx.saturating_sub(1)
+            } else {
+                (cur_idx + 1).min(cue.tracks.len() - 1)
+            };
+            let target = &cue.tracks[target_idx];
+            eng.seek_exact(target.start_secs);
+            self.show_osd(
+                icons::MUSIC,
+                format!("{:02}. {}", target.number, target.title),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         // Standard player UX: pressing Previous after 3.5s restarts the current song at 0:00!
         if delta < 0
             && self.snapshot.is_audio_only
@@ -5341,6 +5547,129 @@ impl PlayerView {
                                                         .child(subtitle),
                                                 ),
                                         )
+                                        // Darkroom 120fps Synced Lyrics Stage (`.lrc` + embedded, click any line to seek!)
+                                        .when(!self.synced_lyrics.is_empty() && win_h >= 420.0, |box_el| {
+                                            let active_idx = self
+                                                .synced_lyrics
+                                                .active_index(self.snapshot.position);
+                                            let cur_i = active_idx.unwrap_or(0);
+                                            let prev_line = cur_i
+                                                .checked_sub(1)
+                                                .and_then(|i| self.synced_lyrics.lines.get(i));
+                                            let active_line = self.synced_lyrics.lines.get(cur_i);
+                                            let next_line = self.synced_lyrics.lines.get(cur_i + 1);
+                                            let mut lyr_col = div()
+                                                .mt(px(10.0))
+                                                .w(px(title_box_w))
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(4.0));
+                                            if let Some(pl) = prev_line {
+                                                let seek_t = pl.time_secs;
+                                                lyr_col = lyr_col.child(
+                                                    div()
+                                                        .id("lrc-prev")
+                                                        .cursor_pointer()
+                                                        .w_full()
+                                                        .text_center()
+                                                        .text_size(px(12.0))
+                                                        .text_color(rgba(0x94A3_B880))
+                                                        .hover(|st| st.text_color(rgb(TEXT_SECONDARY)))
+                                                        .truncate()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.seek_exact(seek_t);
+                                                                }
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child(pl.text.clone()),
+                                                );
+                                            }
+                                            if let Some(al) = active_line {
+                                                let seek_t = al.time_secs;
+                                                let is_started = active_idx.is_some();
+                                                lyr_col = lyr_col.child(
+                                                    div()
+                                                        .id("lrc-active")
+                                                        .cursor_pointer()
+                                                        .w_full()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .items_center()
+                                                        .gap(px(2.0))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.seek_exact(seek_t);
+                                                                }
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .text_center()
+                                                                .text_size(px(14.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(if is_started {
+                                                                    rgb(ACCENT_AMBER)
+                                                                } else {
+                                                                    rgb(TEXT_SECONDARY)
+                                                                })
+                                                                .truncate()
+                                                                .child(al.text.clone()),
+                                                        )
+                                                        .when_some(
+                                                            al.translation.clone(),
+                                                            |c, tr| {
+                                                                c.child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .text_center()
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(rgba(
+                                                                            0xE2E8_F0B0,
+                                                                        ))
+                                                                        .truncate()
+                                                                        .child(tr),
+                                                                )
+                                                            },
+                                                        ),
+                                                );
+                                            }
+                                            if let Some(nl) = next_line {
+                                                let seek_t = nl.time_secs;
+                                                lyr_col = lyr_col.child(
+                                                    div()
+                                                        .id("lrc-next")
+                                                        .cursor_pointer()
+                                                        .w_full()
+                                                        .text_center()
+                                                        .text_size(px(12.0))
+                                                        .text_color(rgba(0x94A3_B880))
+                                                        .hover(|st| st.text_color(rgb(TEXT_SECONDARY)))
+                                                        .truncate()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.seek_exact(seek_t);
+                                                                }
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child(nl.text.clone()),
+                                                );
+                                            }
+                                            box_el.child(lyr_col)
+                                        })
                                         // Unified Darkroom Optical Capsule (100% consistent with Video OSC!)
                                         .child(
                                             div()
@@ -5552,6 +5881,7 @@ impl PlayerView {
                                                                                         this.music_shuffle =
                                                                                             !this
                                                                                                 .music_shuffle;
+                                                                                        this.refresh_gapless_next();
                                                                                         cx.stop_propagation();
                                                                                         cx.notify();
                                                                                     },
@@ -5636,6 +5966,7 @@ impl PlayerView {
                                                                                         this.music_repeat =
                                                                                             !this
                                                                                                 .music_repeat;
+                                                                                        this.refresh_gapless_next();
                                                                                         cx.stop_propagation();
                                                                                         cx.notify();
                                                                                     },
@@ -7768,6 +8099,320 @@ impl PlayerView {
                                         save_config(&this.config);
                                         if let Some(eng) = this.engine() {
                                             eng.set_hdmi_passthrough(next);
+                                        }
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                // Phase M1/M2 Pure-Rust Audiophile DSP: ReplayGain 2.0 + 10-Band PEQ / AutoEQ + Bauer Crossfeed
+                                .child({
+                                    let rg = cfg.replay_gain;
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(10.0))
+                                        .bg(rgba(0xFFFF_FF06))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .child(lang.tr(
+                                                            "ReplayGain 响度均衡",
+                                                            "ReplayGain Loudness",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .child(lang.tr(
+                                                            "统一专辑/单曲音量并带真峰值防削波",
+                                                            "Balances track/album volume with peak guard",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(div().flex().items_center().gap(px(4.0)).children(
+                                            [
+                                                (
+                                                    0_usize,
+                                                    crate::audio_dsp::ReplayGainMode::Off,
+                                                    lang.tr("关", "Off"),
+                                                ),
+                                                (
+                                                    1_usize,
+                                                    crate::audio_dsp::ReplayGainMode::Track,
+                                                    lang.tr("单曲", "Track"),
+                                                ),
+                                                (
+                                                    2_usize,
+                                                    crate::audio_dsp::ReplayGainMode::Album,
+                                                    lang.tr("专辑", "Album"),
+                                                ),
+                                            ]
+                                            .into_iter()
+                                            .map(|(idx, mode, label)| {
+                                                let active = rg == mode;
+                                                div()
+                                                    .id(("rg-mode", idx))
+                                                    .cursor_pointer()
+                                                    .h(px(24.0))
+                                                    .px(px(8.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(if active {
+                                                        rgba(0xFFFF_FF1F)
+                                                    } else {
+                                                        rgba(0xFFFF_FF0C)
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        rgba(0xFFB5_4766)
+                                                    } else {
+                                                        rgba(0x0000_0000)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(if active {
+                                                        rgb(ACCENT_AMBER)
+                                                    } else {
+                                                        rgb(TEXT_SECONDARY)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.config.replay_gain = mode;
+                                                            save_config(&this.config);
+                                                            if let Some(eng) = this.engine() {
+                                                                eng.update_audio_dsp(
+                                                                    mode,
+                                                                    this.config.peq.clone(),
+                                                                    this.config.crossfeed,
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(label)
+                                            }),
+                                        ))
+                                })
+                                .child({
+                                    let peq_on = cfg.peq.enabled;
+                                    let is_harman = peq_on
+                                        && cfg
+                                            .peq
+                                            .preset_name
+                                            .eq_ignore_ascii_case("Harman Reference");
+                                    let preset_sub = if peq_on && !cfg.peq.preset_name.is_empty() {
+                                        format!("64-bit PEQ · {}", cfg.peq.preset_name)
+                                    } else {
+                                        lang.tr(
+                                            "64-bit 10段参数均衡，支持导入 AutoEQ 耳机曲线",
+                                            "64-bit 10-band PEQ with AutoEQ .txt import",
+                                        )
+                                        .to_string()
+                                    };
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(10.0))
+                                        .bg(rgba(0xFFFF_FF06))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(TEXT_PRIMARY))
+                                                        .child(lang.tr(
+                                                            "参数化均衡器 (PEQ)",
+                                                            "Parametric EQ (PEQ)",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .child(preset_sub),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .id("peq-flat")
+                                                        .cursor_pointer()
+                                                        .h(px(24.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(if peq_on {
+                                                            rgba(0xFFFF_FF0C)
+                                                        } else {
+                                                            rgba(0xFFFF_FF1F)
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if peq_on {
+                                                            rgba(0x0000_0000)
+                                                        } else {
+                                                            rgba(0xFFB5_4766)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(11.0))
+                                                        .text_color(if peq_on {
+                                                            rgb(TEXT_SECONDARY)
+                                                        } else {
+                                                            rgb(ACCENT_AMBER)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.config.peq =
+                                                                    crate::audio_dsp::PeqConfig::flat();
+                                                                save_config(&this.config);
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.update_audio_dsp(
+                                                                        this.config.replay_gain,
+                                                                        this.config.peq.clone(),
+                                                                        this.config.crossfeed,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child(lang.tr("平直", "Flat")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("peq-harman")
+                                                        .cursor_pointer()
+                                                        .h(px(24.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(if is_harman {
+                                                            rgba(0xFFFF_FF1F)
+                                                        } else {
+                                                            rgba(0xFFFF_FF0C)
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_harman {
+                                                            rgba(0xFFB5_4766)
+                                                        } else {
+                                                            rgba(0x0000_0000)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(11.0))
+                                                        .text_color(if is_harman {
+                                                            rgb(ACCENT_AMBER)
+                                                        } else {
+                                                            rgb(TEXT_SECONDARY)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.config.peq =
+                                                                    crate::audio_dsp::PeqConfig::harman_reference();
+                                                                save_config(&this.config);
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.update_audio_dsp(
+                                                                        this.config.replay_gain,
+                                                                        this.config.peq.clone(),
+                                                                        this.config.crossfeed,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child("Harman"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("peq-autoeq")
+                                                        .cursor_pointer()
+                                                        .h(px(24.0))
+                                                        .px(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(if peq_on && !is_harman {
+                                                            rgba(0xFFFF_FF1F)
+                                                        } else {
+                                                            rgba(0xFFFF_FF0C)
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if peq_on && !is_harman {
+                                                            rgba(0xFFB5_4766)
+                                                        } else {
+                                                            rgba(0x0000_0000)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(11.0))
+                                                        .text_color(if peq_on && !is_harman {
+                                                            rgb(ACCENT_AMBER)
+                                                        } else {
+                                                            rgb(TEXT_SECONDARY)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                Self::open_autoeq_dialog(
+                                                                    this.win_handle,
+                                                                    this.config.lang(),
+                                                                    cx,
+                                                                );
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child("AutoEQ…"),
+                                                ),
+                                        )
+                                })
+                                .child(self.setting_toggle_row(
+                                    "sw-crossfeed",
+                                    icons::AUDIO_LINES,
+                                    lang.tr(
+                                        "Bauer 耳机交叉馈送 (Crossfeed)",
+                                        "Bauer Headphone Crossfeed",
+                                    ),
+                                    lang.tr(
+                                        "700 Hz / 4.5 dB 消除耳机头中效应，久听不累",
+                                        "700 Hz / 4.5 dB natural speaker soundstage on headphones",
+                                    ),
+                                    cfg.crossfeed,
+                                    cx.listener(|this, _, _, cx| {
+                                        let next = !this.config.crossfeed;
+                                        this.config.crossfeed = next;
+                                        save_config(&this.config);
+                                        if let Some(eng) = this.engine() {
+                                            eng.update_audio_dsp(
+                                                this.config.replay_gain,
+                                                this.config.peq.clone(),
+                                                next,
+                                            );
                                         }
                                         cx.notify();
                                         cx.stop_propagation();

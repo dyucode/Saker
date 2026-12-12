@@ -1,12 +1,15 @@
 #![windows_subsystem = "windows"]
 
 mod artwork;
+mod audio_dsp;
+mod cue_sheet;
 #[cfg(target_os = "windows")]
 mod d3d11_optical;
 mod display_ctrl;
 mod hw_thumbnailer;
 mod icons;
 mod keyframe_index;
+mod lyrics;
 mod mmap_io;
 mod mpv_ffi;
 mod player;

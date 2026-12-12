@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 const MAX_HISTORY_ENTRIES: usize = 16;
 
 pub const AUDIO_EXTS: &[&str] = &[
-    "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "alac", "ape", "wma", "aiff", "dsf",
+    "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "alac", "ape", "wma", "aiff", "dsf", "cue",
 ];
 
 #[must_use]
@@ -201,6 +201,12 @@ pub struct SakerConfig {
     /// `> 100` (e.g. `108`) shifts subtitles down into the bottom black letterbox bar across
     /// both `libmpv` (SRT / ASS / PGS) and pure-Rust DirectWrite subtitles.
     pub sub_pos: i32,
+    /// Audiophile `ReplayGain` loudness normalization mode (`off` / `track` / `album`, default `track`).
+    pub replay_gain: crate::audio_dsp::ReplayGainMode,
+    /// 10-band 64-bit Parametric EQ configuration (supports `AutoEQ` / `EqualizerAPO` `.txt` import).
+    pub peq: crate::audio_dsp::PeqConfig,
+    /// Bauer stereophonic-to-binaural headphone crossfeed (700 Hz / 4.5 dB).
+    pub crossfeed: bool,
 }
 
 impl SakerConfig {
@@ -226,6 +232,9 @@ impl Default for SakerConfig {
             auto_refresh_rate: false,
             sub_scale: 1.0,
             sub_pos: 100,
+            replay_gain: crate::audio_dsp::ReplayGainMode::Track,
+            peq: crate::audio_dsp::PeqConfig::flat(),
+            crossfeed: false,
         }
     }
 }

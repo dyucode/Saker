@@ -2323,6 +2323,41 @@ impl MediaBackend {
         }
     }
 
+    pub fn update_audio_dsp(
+        &self,
+        mode: crate::audio_dsp::ReplayGainMode,
+        peq: crate::audio_dsp::PeqConfig,
+        crossfeed: bool,
+    ) {
+        if let Self::RustAudio(e) = self {
+            e.update_audio_dsp(mode, peq, crossfeed);
+        }
+    }
+
+    #[must_use]
+    pub fn embedded_lyrics(&self) -> String {
+        if let Self::RustAudio(e) = self {
+            e.embedded_lyrics()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn set_gapless_next_track(&self, next_path: Option<String>) {
+        if let Self::RustAudio(e) = self {
+            e.set_gapless_next_track(next_path);
+        }
+    }
+
+    #[must_use]
+    pub fn gapless_transition_count(&self) -> u64 {
+        if let Self::RustAudio(e) = self {
+            e.gapless_transition_count()
+        } else {
+            0
+        }
+    }
+
     #[must_use]
     pub fn adjust_audio_delay_ms(&self, delta_ms: i64) -> Option<f64> {
         match self {

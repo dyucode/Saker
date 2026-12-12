@@ -512,6 +512,7 @@ impl RustVideoEngine {
                     None,
                     Some(&master_clock),
                     false,
+                    None,
                 );
             })
             .ok();

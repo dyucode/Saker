@@ -153,6 +153,7 @@ struct RustAudioColdMeta {
     audio_format: SharedString,
     current_ao: SharedString,
     last_error: SharedString,
+    embedded_lyrics: String,
     audio_channels: u32,
     audio_bitrate_kbps: f64,
 }
@@ -176,6 +177,9 @@ pub struct RustAudioEngine {
     _active_sample_rate: Arc<AtomicU32>,
     _active_channels: Arc<AtomicU32>,
     decoder_eof: Arc<AtomicBool>,
+    dsp: Arc<crate::audio_dsp::SharedAudioDsp>,
+    gapless_next: Arc<Mutex<Option<String>>>,
+    gapless_transition_count: Arc<AtomicU64>,
     metrics: Mutex<ProcessMetricsSampler>,
     decode_thread_handle: Option<Thread>,
     decode_thread: Option<JoinHandle<()>>,
@@ -214,6 +218,13 @@ impl RustAudioEngine {
         let active_sample_rate = Arc::new(AtomicU32::new(48_000));
         let active_channels = Arc::new(AtomicU32::new(2));
         let decoder_eof = Arc::new(AtomicBool::new(false));
+        let dsp = Arc::new(crate::audio_dsp::SharedAudioDsp::new(
+            cfg.replay_gain,
+            cfg.peq.clone(),
+            cfg.crossfeed,
+        ));
+        let gapless_next: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let gapless_transition_count = Arc::new(AtomicU64::new(0));
         let pcm_ring = Arc::new(SpscRing::<TaggedAudioFrame, AUDIO_RING_CAP>::new());
 
         // Thread 1: Pure-Rust Symphonia Demux + Decode Worker
@@ -227,6 +238,9 @@ impl RustAudioEngine {
         let d_rate = active_sample_rate.clone();
         let d_ch = active_channels.clone();
         let d_eof = decoder_eof.clone();
+        let d_dsp = dsp.clone();
+        let d_gapless = gapless_next.clone();
+        let d_gapless_cnt = gapless_transition_count.clone();
         let d_ring = pcm_ring.clone();
         let d_wake = wake_tx.clone();
         let decode_thread = thread::Builder::new()
@@ -244,6 +258,9 @@ impl RustAudioEngine {
                     &d_rate,
                     &d_ch,
                     &d_eof,
+                    &d_dsp,
+                    &d_gapless,
+                    &d_gapless_cnt,
                     &d_ring,
                     &d_wake,
                 );
@@ -260,6 +277,7 @@ impl RustAudioEngine {
         let r_rate = active_sample_rate.clone();
         let r_ch = active_channels.clone();
         let r_eof = decoder_eof.clone();
+        let r_dsp = dsp.clone();
         let r_ring = pcm_ring;
         let r_wake = wake_tx;
         let r_decode_th = decode_thread_handle.clone();
@@ -276,6 +294,7 @@ impl RustAudioEngine {
                     &r_rate,
                     &r_ch,
                     &r_eof,
+                    &r_dsp,
                     &r_ring,
                     &r_wake,
                     r_decode_th.as_ref(),
@@ -295,6 +314,9 @@ impl RustAudioEngine {
             _active_sample_rate: active_sample_rate,
             _active_channels: active_channels,
             decoder_eof,
+            dsp,
+            gapless_next,
+            gapless_transition_count,
             metrics: Mutex::new(ProcessMetricsSampler::new()),
             decode_thread_handle,
             decode_thread,
@@ -439,6 +461,30 @@ impl RustAudioEngine {
         next
     }
 
+    pub fn update_audio_dsp(
+        &self,
+        mode: crate::audio_dsp::ReplayGainMode,
+        peq: crate::audio_dsp::PeqConfig,
+        crossfeed: bool,
+    ) {
+        self.dsp.update_settings(mode, peq, crossfeed);
+    }
+
+    #[must_use]
+    pub fn embedded_lyrics(&self) -> String {
+        self.cold.lock().embedded_lyrics.clone()
+    }
+
+    /// Pre-queues the next playlist track for **0-sample cross-track gapless transition**.
+    pub fn set_gapless_next_track(&self, next_path: Option<String>) {
+        *self.gapless_next.lock() = next_path.filter(|p| Self::supports_path(p));
+    }
+
+    #[must_use]
+    pub fn gapless_transition_count(&self) -> u64 {
+        self.gapless_transition_count.load(Ordering::Acquire)
+    }
+
     #[must_use]
     pub fn is_audio_on_null_sink(&self) -> bool {
         self.hot.current_ao_is_null.load(Ordering::Acquire)
@@ -550,6 +596,8 @@ struct ExtractedTags {
     artist: String,
     album: String,
     date: String,
+    lyrics: String,
+    replay_gain: crate::audio_dsp::ReplayGainTags,
 }
 
 fn collect_tags_from_rev(rev: &MetadataRevision, out: &mut ExtractedTags) {
@@ -558,6 +606,7 @@ fn collect_tags_from_rev(rev: &MetadataRevision, out: &mut ExtractedTags) {
         if val.trim().is_empty() {
             continue;
         }
+        out.replay_gain.ingest_tag(&tag.key, &val);
         match tag.std_key {
             Some(StandardTagKey::TrackTitle) if out.title.is_empty() => out.title = val,
             Some(StandardTagKey::Artist | StandardTagKey::AlbumArtist) if out.artist.is_empty() => {
@@ -567,7 +616,18 @@ fn collect_tags_from_rev(rev: &MetadataRevision, out: &mut ExtractedTags) {
             Some(StandardTagKey::Date | StandardTagKey::ReleaseDate) if out.date.is_empty() => {
                 out.date = val;
             }
-            _ => {}
+            Some(StandardTagKey::Lyrics) if out.lyrics.is_empty() => {
+                out.lyrics = val;
+            }
+            _ => {
+                if out.lyrics.is_empty()
+                    && (tag.key.eq_ignore_ascii_case("LYRICS")
+                        || tag.key.eq_ignore_ascii_case("UNSYNCEDLYRICS")
+                        || tag.key.eq_ignore_ascii_case("USLT"))
+                {
+                    out.lyrics = val;
+                }
+            }
         }
     }
 }
@@ -711,6 +771,9 @@ fn decode_worker_loop(
     active_sample_rate: &Arc<AtomicU32>,
     active_channels: &Arc<AtomicU32>,
     decoder_eof: &Arc<AtomicBool>,
+    dsp: &Arc<crate::audio_dsp::SharedAudioDsp>,
+    gapless_next: &Arc<Mutex<Option<String>>>,
+    gapless_transition_count: &Arc<AtomicU64>,
     pcm_ring: &Arc<SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>>,
     wake_tx: &Sender<WakeSignal>,
 ) {
@@ -729,12 +792,13 @@ fn decode_worker_loop(
         let (
             mut format,
             mut decoder,
-            track_id,
-            time_base,
+            mut track_id,
+            mut time_base,
             sample_rate,
-            channels,
-            duration_secs,
+            mut channels,
+            mut duration_secs,
             meta_update,
+            rg_tags,
         ) = match open_result {
             Ok(ok) => ok,
             Err(err_msg) => {
@@ -746,6 +810,7 @@ fn decode_worker_loop(
             }
         };
 
+        dsp.set_track_replay_gain(rg_tags);
         active_sample_rate.store(sample_rate, Ordering::Release);
         active_channels.store(channels, Ordering::Release);
         hot.audio_samplerate.store(sample_rate, Ordering::Relaxed);
@@ -760,6 +825,7 @@ fn decode_worker_loop(
             c.album = meta_update.album;
             c.audio_codec = meta_update.audio_codec;
             c.audio_format = meta_update.audio_format;
+            c.embedded_lyrics = meta_update.embedded_lyrics;
             c.audio_channels = channels;
             c.audio_bitrate_kbps = meta_update.audio_bitrate_kbps;
         }
@@ -833,6 +899,53 @@ fn decode_worker_loop(
                         active_epoch.store(cur_epoch, Ordering::Release);
                         pending_epoch_publish = false;
                     }
+                    // True 0-sample Cross-Track Gapless Transition: if the next queued track has
+                    // the exact same sample rate, hot-swap the decoder inline while keeping
+                    // `cur_epoch` and `pcm_ring` completely unbroken (ZERO silence gap)!
+                    let next_opt = gapless_next.lock().take();
+                    if let Some(next_path) = next_opt
+                        && let Ok((
+                            n_fmt,
+                            n_dec,
+                            n_tid,
+                            n_tb,
+                            n_sr,
+                            n_ch,
+                            n_dur,
+                            n_meta,
+                            n_rg,
+                        )) = open_symphonia_stream(&next_path)
+                        && n_sr == sample_rate
+                    {
+                        format = n_fmt;
+                        decoder = n_dec;
+                        track_id = n_tid;
+                        time_base = n_tb;
+                        channels = n_ch;
+                        duration_secs = n_dur;
+                        skip_frames_rem = 0;
+                        dsp.set_track_replay_gain(n_rg);
+                        active_channels.store(channels, Ordering::Release);
+                        hot.duration_bits
+                            .store(duration_secs.to_bits(), Ordering::Relaxed);
+                        hot.position_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
+                        {
+                            let mut c = cold.lock();
+                            c.file_path = n_meta.file_path;
+                            c.title = n_meta.title;
+                            c.artist = n_meta.artist;
+                            c.album = n_meta.album;
+                            c.audio_codec = n_meta.audio_codec;
+                            c.audio_format = n_meta.audio_format;
+                            c.embedded_lyrics = n_meta.embedded_lyrics;
+                            c.audio_channels = channels;
+                            c.audio_bitrate_kbps = n_meta.audio_bitrate_kbps;
+                        }
+                        hot.cold_gen.fetch_add(1, Ordering::Release);
+                        gapless_transition_count.fetch_add(1, Ordering::Release);
+                        let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                        continue;
+                    }
                     decoder_eof.store(true, Ordering::Release);
                     continue;
                 }
@@ -901,6 +1014,7 @@ type OpenedAudioStream = (
     u32,
     f64,
     RustAudioColdMeta,
+    crate::audio_dsp::ReplayGainTags,
 );
 
 fn open_symphonia_stream(path: &str) -> Result<OpenedAudioStream, String> {
@@ -933,6 +1047,8 @@ fn open_symphonia_stream(path: &str) -> Result<OpenedAudioStream, String> {
         artist: String::new(),
         album: String::new(),
         date: String::new(),
+        lyrics: String::new(),
+        replay_gain: crate::audio_dsp::ReplayGainTags::default(),
     };
     if let Some(mut pre_meta) = probed.metadata.get()
         && let Some(rev) = pre_meta.skip_to_latest()
@@ -999,6 +1115,7 @@ fn open_symphonia_stream(path: &str) -> Result<OpenedAudioStream, String> {
         audio_format: SharedString::from(fmt_str),
         current_ao: SharedString::new_static("wasapi (rust)"),
         last_error: SharedString::default(),
+        embedded_lyrics: tags.lyrics,
         audio_channels: channels,
         audio_bitrate_kbps: bitrate_kbps,
     };
@@ -1012,6 +1129,7 @@ fn open_symphonia_stream(path: &str) -> Result<OpenedAudioStream, String> {
         channels,
         duration_secs,
         meta,
+        tags.replay_gain,
     ))
 }
 
@@ -1382,6 +1500,7 @@ fn open_wasapi_session(
 
 /// Evaluates 6-point 5th-order Lagrange interpolation weights at fractional offset `t in [0.0, 1.0]`
 /// once for both stereo channels (`+19.5 dB` SNR over linear even at `10 kHz`, `+36 dB` at `6 kHz`).
+#[cfg(test)]
 #[inline]
 fn lagrange_6pt_stereo(taps: &[[f32; 2]; 6], t: f32) -> [f32; 2] {
     let tm1 = t - 1.0;
@@ -1427,12 +1546,15 @@ fn lagrange_6pt_stereo(taps: &[[f32; 2]; 6], t: f32) -> [f32; 2] {
 
 /// Register-resident stereo 6-tap resampler (`source_rate -> device_rate` at `1.0` natural pitch)
 /// with automatic **Bit-Exact 1:1 Direct Passthrough** whenever `source_rate == device_rate`.
+#[cfg(test)]
 struct CubicStereoResampler {
     taps: [[f32; 2]; 6], // [p[-2], p[-1], p[0], p[1], p[2], p[3]]; interpolates between taps[2] and taps[3]
     primed_taps: u8,
     phase: f64,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 impl CubicStereoResampler {
     const fn new() -> Self {
         Self {
@@ -1947,6 +2069,7 @@ fn wasapi_render_loop(
     active_sample_rate: &Arc<AtomicU32>,
     active_channels: &Arc<AtomicU32>,
     decoder_eof: &Arc<AtomicBool>,
+    dsp: &Arc<crate::audio_dsp::SharedAudioDsp>,
     pcm_ring: &Arc<SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>>,
     wake_tx: &Sender<WakeSignal>,
     decode_th: Option<&Thread>,
@@ -1968,6 +2091,7 @@ fn wasapi_render_loop(
         decode_th,
         None,
         true,
+        Some(dsp),
     );
 }
 
@@ -1986,6 +2110,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
     decode_th: Option<&Thread>,
     master_clock: Option<&MasterAudioClock>,
     drives_position_and_eof: bool,
+    shared_dsp: Option<&Arc<crate::audio_dsp::SharedAudioDsp>>,
 ) where
     F: FnMut(SharedString),
 {
@@ -1996,8 +2121,12 @@ pub(crate) fn wasapi_render_loop_shared<F>(
     #[cfg(target_os = "windows")]
     let mut attempted_open = false;
 
-    let mut resampler = CubicStereoResampler::new();
+    let mut resampler = crate::audio_dsp::KaiserSincResampler::new();
     let mut wsola = WsolaStretcher::new();
+    let mut peq = crate::audio_dsp::BiquadPeq10::new();
+    let mut crossfeed = crate::audio_dsp::BauerCrossfeed::new();
+    let mut seen_dsp_gen: u64 = 0;
+    let mut dsp_configured_rate: u32 = 0;
     let mut was_stretching = false;
     let mut fade_in_rem: u32 = 0;
     let mut epoch_source_secs: f64 = 0.0;
@@ -2010,6 +2139,8 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             seen_epoch = cur_ep;
             resampler.reset();
             wsola.reset();
+            peq.reset();
+            crossfeed.reset();
             epoch_source_secs = 0.0;
             last_popped_pts_secs = -1.0;
             // 2.5ms zero-click micro-fade-in while keeping WASAPI running continuously
@@ -2072,10 +2203,11 @@ pub(crate) fn wasapi_render_loop_shared<F>(
 
         let paused = hot.is_paused.load(Ordering::Acquire);
         let muted = hot.is_muted.load(Ordering::Acquire);
+        let rg_linear = shared_dsp.map_or(1.0_f32, |d| d.track_rg_linear());
         let gain = if paused || muted {
             0.0_f32
         } else {
-            (hot.volume() / 100.0).clamp(0.0, 1.5) as f32
+            ((hot.volume() / 100.0).clamp(0.0, 1.5) as f32) * rg_linear
         };
         let speed = hot.speed().clamp(0.20, 8.0);
         let use_wsola = (speed - 1.0).abs() >= 1e-3;
@@ -2120,6 +2252,8 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 seen_epoch = cur_ep_after_wait;
                 resampler.reset();
                 wsola.reset();
+                peq.reset();
+                crossfeed.reset();
                 epoch_source_secs = 0.0;
                 last_popped_pts_secs = -1.0;
                 latest_pts_cell.set(-1.0);
@@ -2139,6 +2273,17 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             };
             let out_ch = sess.channels as usize;
             let dev_rate = sess.device_rate.max(8_000);
+            if let Some(dsp_ctrl) = shared_dsp {
+                let g = dsp_ctrl.dsp_gen.load(Ordering::Acquire);
+                if g != seen_dsp_gen || dev_rate != dsp_configured_rate {
+                    seen_dsp_gen = g;
+                    dsp_configured_rate = dev_rate;
+                    let (_rg_mode, peq_cfg, cf_on) = dsp_ctrl.snapshot_settings();
+                    peq.apply_config(&peq_cfg, dev_rate);
+                    crossfeed.configure(dev_rate, cf_on);
+                }
+            }
+            let dsp_active = peq.is_enabled() || crossfeed.is_enabled() || gain > 1.001;
             // SAFETY: WASAPI `GetBuffer` for `WAVE_FORMAT_IEEE_FLOAT` (32-bit float) returns a
             // 4-byte-aligned buffer of `avail * out_ch` writable `f32` samples.
             #[allow(clippy::cast_ptr_alignment)]
@@ -2159,6 +2304,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 }
                 slice.fill(0.0);
             } else if !use_wsola
+                && !dsp_active
                 && want_rate == dev_rate
                 && out_ch == 2
                 && fade_in_rem == 0
@@ -2221,8 +2367,23 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                         1.0
                     };
                     let eff_gain = gain * ramp;
-                    let l = lr[0] * eff_gain;
-                    let r = lr[1] * eff_gain;
+                    let mut lr_proc = lr;
+                    if peq.is_enabled() {
+                        lr_proc = peq.process_stereo(lr_proc);
+                    }
+                    if crossfeed.is_enabled() {
+                        lr_proc = crossfeed.process_stereo(lr_proc);
+                    }
+                    let l = if dsp_active {
+                        crate::audio_dsp::soft_limit_sample(lr_proc[0] * eff_gain)
+                    } else {
+                        lr_proc[0] * eff_gain
+                    };
+                    let r = if dsp_active {
+                        crate::audio_dsp::soft_limit_sample(lr_proc[1] * eff_gain)
+                    } else {
+                        lr_proc[1] * eff_gain
+                    };
                     let base = frame_idx * out_ch;
                     if out_ch == 1 {
                         slice[base] = f32::midpoint(l, r);
@@ -2404,7 +2565,7 @@ mod tests {
         let opened = open_symphonia_stream(&path_str);
         let _ = std::fs::remove_file(&tmp);
 
-        let (mut fmt, mut dec, tid, _tb, sr, ch, dur, _) =
+        let (mut fmt, mut dec, tid, _tb, sr, ch, dur, _, _) =
             opened.map_err(|_| "symphonia failed to open synthetic WAV")?;
         if sr != 48_000 || ch != 2 || (dur - 0.01).abs() > 0.005 {
             return Err("unexpected WAV stream parameters");
