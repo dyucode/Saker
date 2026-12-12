@@ -2654,7 +2654,9 @@ pub(crate) fn wasapi_render_loop_shared<F>(
         }
 
         // Graceful Null-Sink Pacemaker (when NO Bluetooth/speaker endpoint is connected yet!)
-        thread::sleep(Duration::from_millis(20));
+        // Sleep 8 ms (< `target_ring_frames` = 16.6 ms) so each tick drains cleanly at 1.00x
+        // real-time without outrunning the low-latency decode watermark on macOS or headless CI.
+        thread::sleep(Duration::from_millis(8));
         let dt = last_null_tick.elapsed().as_secs_f64().clamp(0.0, 0.1);
         last_null_tick = Instant::now();
         if paused {
