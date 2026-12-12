@@ -4,6 +4,7 @@
 //! and exits in <5ms, reusing the running GPU-warm window.
 
 use async_channel::Sender;
+#[cfg(target_os = "windows")]
 use std::thread;
 
 #[cfg(target_os = "windows")]

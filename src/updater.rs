@@ -2,6 +2,7 @@
 //! verifier (`bcrypt.dll`), silent self-updater, and URL launcher (`ShellExecuteW`).
 //! Checks GitHub Releases and performs verified in-app upgrades with 0 KB of extra TLS/crypto crates.
 
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 

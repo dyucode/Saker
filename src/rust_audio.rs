@@ -2377,6 +2377,18 @@ pub(crate) fn wasapi_render_loop_shared<F>(
         } else {
             ((hot.volume() / 100.0).clamp(0.0, 1.5) as f32) * rg_linear
         };
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (
+                &mut peq,
+                &mut crossfeed,
+                &mut seen_dsp_gen,
+                &mut dsp_configured_rate,
+                &mut fade_in_rem,
+                gain,
+                &mut seen_reload,
+            );
+        }
         let speed = hot.speed().clamp(0.20, 8.0);
         let use_wsola = (speed - 1.0).abs() >= 1e-3;
         if use_wsola != was_stretching {

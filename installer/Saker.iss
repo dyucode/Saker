@@ -1,12 +1,17 @@
 #define MyAppName "Saker"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.3.0"
+#endif
+#ifndef MyAppArch
+#define MyAppArch "x64"
 #endif
 #define MyAppPublisher "dyucode"
 #define MyAppURL "https://github.com/dyucode/Saker"
 #define MyAppExeName "saker.exe"
 #define MyAppProgId "Saker.Media"
+#ifndef ReleaseDir
 #define ReleaseDir "..\target\release"
+#endif
 
 [Setup]
 AppId={{8E7A2C14-5D9B-4A63-9F1E-2C4B7A8D3E91}
@@ -22,14 +27,19 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
 OutputDir=..\dist
-OutputBaseFilename=Saker-Setup-{#MyAppVersion}-x64
+OutputBaseFilename=Saker-Setup-{#MyAppVersion}-{#MyAppArch}
 SetupIconFile=..\assets\brand\saker-icon.ico
 WizardImageFile=..\assets\brand\saker-installer-sidebar.bmp
 WizardSmallImageFile=..\assets\brand\saker-installer-small.bmp
 UninstallDisplayIcon={app}\{#MyAppExeName},0
 UninstallDisplayName={#MyAppName} — Zero-Wakeup Native Cinema Player
+#if MyAppArch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ChangesAssociations=yes

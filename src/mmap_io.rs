@@ -335,32 +335,53 @@ mod tests {
         }
         std::fs::write(&tmp, &payload).map_err(|_| "failed to write temp test file")?;
 
-        let mmap = ReadOnlyMmap::open(&tmp).map_err(|_| "ReadOnlyMmap::open failed")?;
-        if mmap.len() != 8192 || mmap.as_slice() != payload.as_slice() {
-            drop(mmap);
-            let _ = std::fs::remove_file(&tmp);
-            return Err("mapped slice content mismatch");
-        }
+        #[cfg(target_os = "windows")]
+        {
+            let mmap = ReadOnlyMmap::open(&tmp).map_err(|_| "ReadOnlyMmap::open failed")?;
+            if mmap.len() != 8192 || mmap.as_slice() != payload.as_slice() {
+                drop(mmap);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("mapped slice content mismatch");
+            }
 
-        let mut cursor = mmap.into_cursor();
-        let seek_pos = cursor
-            .seek(SeekFrom::Start(4096))
-            .map_err(|_| "seek Start failed")?;
-        if seek_pos != 4096 {
-            return Err("unexpected seek position");
+            let mut cursor = mmap.into_cursor();
+            let seek_pos = cursor
+                .seek(SeekFrom::Start(4096))
+                .map_err(|_| "seek Start failed")?;
+            if seek_pos != 4096 {
+                return Err("unexpected seek position");
+            }
+            let mut chunk = [0_u8; 16];
+            let n = cursor.read(&mut chunk).map_err(|_| "read failed")?;
+            if n != 16 || chunk != payload[4096..4112] {
+                return Err("cursor read after seek mismatch");
+            }
+            let end_pos = cursor
+                .seek(SeekFrom::End(-8))
+                .map_err(|_| "seek End failed")?;
+            if end_pos != 8184 || cursor.byte_len() != Some(8192) || !cursor.is_seekable() {
+                return Err("MediaSource trait metadata mismatch");
+            }
+            drop(cursor);
         }
-        let mut chunk = [0_u8; 16];
-        let n = cursor.read(&mut chunk).map_err(|_| "read failed")?;
-        if n != 16 || chunk != payload[4096..4112] {
-            return Err("cursor read after seek mismatch");
+        #[cfg(not(target_os = "windows"))]
+        {
+            let (mut src, len) =
+                open_best_media_source(&tmp).map_err(|_| "open_best_media_source failed")?;
+            if len != 8192 {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("fallback MediaSource length mismatch");
+            }
+            let mut chunk = [0_u8; 16];
+            let _ = src
+                .seek(SeekFrom::Start(4096))
+                .map_err(|_| "fallback seek failed")?;
+            let n = src.read(&mut chunk).map_err(|_| "fallback read failed")?;
+            if n != 16 || chunk != payload[4096..4112] {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("fallback MediaSource read mismatch");
+            }
         }
-        let end_pos = cursor
-            .seek(SeekFrom::End(-8))
-            .map_err(|_| "seek End failed")?;
-        if end_pos != 8184 || cursor.byte_len() != Some(8192) || !cursor.is_seekable() {
-            return Err("MediaSource trait metadata mismatch");
-        }
-        drop(cursor);
         let _ = std::fs::remove_file(&tmp);
 
         // Verify SMB UNC shares and remote URLs are rejected by `is_local_fixed_drive` (prevents 0xC0000006 SEH crashes!)

@@ -21,9 +21,14 @@
 //!   threads, and `ThreadQoS::Eco` (`EcoQoS`) to pin background index, thumbnail, and disk workers to E-Cores.
 
 use async_channel::Sender;
+#[cfg(target_os = "windows")]
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
+use std::sync::OnceLock;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "windows")]
 use windows::{
@@ -402,6 +407,8 @@ pub struct NativeVideoHost {
     state: Arc<SharedHostState>,
     #[cfg(target_os = "windows")]
     state_raw: *const SharedHostState,
+    #[cfg(not(target_os = "windows"))]
+    ns_view: i64,
 }
 
 // SAFETY: `NativeVideoHost` wraps synchronized `Arc<SharedHostState>`.
@@ -494,6 +501,13 @@ impl NativeVideoHost {
         Ok(Self { state, state_raw })
     }
 
+    #[cfg(not(target_os = "windows"))]
+    pub fn attach_to_gpui_window(ns_view_raw: isize) -> Result<Self, String> {
+        Ok(Self {
+            ns_view: ns_view_raw as i64,
+        })
+    }
+
     #[must_use]
     pub fn wid(&self) -> i64 {
         #[cfg(target_os = "windows")]
@@ -502,7 +516,7 @@ impl NativeVideoHost {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            0
+            self.ns_view
         }
     }
 
@@ -514,6 +528,10 @@ impl NativeVideoHost {
                 // SAFETY: `gpui_hwnd` and child `video_hwnd` are owned by this process and valid until `Drop`.
                 unsafe { sync_video_plane(&self.state, show) };
             }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = show;
         }
     }
 
@@ -545,9 +563,16 @@ impl NativeVideoHost {
     /// Returns a Send closure to apply Picture-in-Picture outside GPUI's `AppCell` borrow so
     /// Win32 `WM_SIZE` synchronously triggers `window.bounds_changed(cx)` with zero re-entrancy!
     pub fn deferred_pip_setter(&self) -> impl FnOnce(bool) + Send + 'static {
-        let state = self.state.clone();
-        move |enable| {
-            Self::apply_pip_on_state(&state, enable);
+        #[cfg(target_os = "windows")]
+        {
+            let state = self.state.clone();
+            move |enable| {
+                Self::apply_pip_on_state(&state, enable);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            move |_enable| {}
         }
     }
 
@@ -598,9 +623,6 @@ impl NativeVideoHost {
             sync_video_plane(state, show);
         }
     }
-
-    #[cfg(not(target_os = "windows"))]
-    fn apply_pip_on_state(_state: &SharedHostState, _enable: bool) {}
 
     pub fn sync_now(&self) {
         #[cfg(target_os = "windows")]

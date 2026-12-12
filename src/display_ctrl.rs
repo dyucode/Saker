@@ -10,6 +10,7 @@
 //!    `25 -> 50/100 Hz`) with `0` flicker if the monitor is already an integer multiple, and
 //!    guaranteed RAII restore on exit / leaving fullscreen!
 
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 
 /// Pure integer-multiple refresh-rate selector (`0` OS calls; unit-tested!).

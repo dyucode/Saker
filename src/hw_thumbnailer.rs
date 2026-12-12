@@ -10,10 +10,13 @@
 //!   tone-map and downscale `3840×2160 P010/NV12 -> 256×144 sRGB BGRA8` in `< 0.4 ms`, reading back
 //!   only `147 KB` (`99.4%` `PCIe` bandwidth reduction) straight into a zero-decode `gpui::RenderImage`.
 
+#[cfg(target_os = "windows")]
 use crate::thumbnailer::{THUMB_H, THUMB_W, bgrx_vec_into_render_image};
 use gpui::RenderImage;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 #[cfg(target_os = "windows")]
 use windows::{
