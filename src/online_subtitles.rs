@@ -68,10 +68,14 @@ pub fn clean_subtitle_search_query(path_or_title: &str) -> String {
         "uhdtv",
         "60fps",
     ];
-    let stem = Path::new(path_or_title)
+    let filename = path_or_title
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path_or_title);
+    let stem = Path::new(filename)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(path_or_title);
+        .unwrap_or(filename);
     let spaced = stem.replace(['.', '_', '[', ']', '(', ')'], " ");
     let mut kept = Vec::new();
     for tok in spaced.split_whitespace() {
