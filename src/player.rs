@@ -1485,7 +1485,7 @@ impl MpvEngine {
         self.hot
             .duration_bits
             .store(0.0f64.to_bits(), Ordering::Relaxed);
-        *self.pending_resume_secs.lock() = start_secs.filter(|&p| p >= 5.0);
+        *self.pending_resume_secs.lock() = None;
         {
             let mut c = self.cold.lock();
             c.file_path = SharedString::from(path.to_string());
@@ -1521,6 +1521,15 @@ impl MpvEngine {
             );
             self.lib
                 .set_prop_cstr(self.handle.0, c"ytdl", if is_http { c"yes" } else { c"no" });
+            // Native single-pass resume: set `start` BEFORE `loadfile` so `libmpv` jumps straight
+            // to the saved timestamp on initial open (eliminates double-open, 00:00:00 decode, and
+            // 50GB+ NAS SMB cache flush on 4K UHD Blu-Ray REMUX files!).
+            if let Some(resume_s) = start_secs.filter(|&p| p >= 5.0) {
+                let start_val = format!("+{resume_s:.2}");
+                self.lib.set_prop_string(self.handle.0, "start", &start_val);
+            } else {
+                self.lib.set_prop_cstr(self.handle.0, c"start", c"none");
+            }
             self.lib
                 .command(self.handle.0, &["loadfile", path, "replace"]);
             self.lib

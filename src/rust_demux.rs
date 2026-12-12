@@ -2468,22 +2468,28 @@ fn probe_mkv_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool 
     const ID_TRACKS: u64 = 0x1654_AE6B;
     const ID_CLUSTER: u64 = 0x1F43_B675;
 
-    let Ok(raw_file) = File::open(path) else {
+    let Ok(mut file) = File::open(path) else {
         return false;
     };
-    let Ok(mut file) = PingPongReader::new(raw_file) else {
-        return false;
-    };
-    let file_len_u64 = file.file_len();
-    if file_len_u64 < 32 {
+    // Single-read fast probe (64 KiB = 1 SMB packet, 0 `Seek(End)` round-trips on 70+ GB NAS MKVs!).
+    let mut head = vec![0_u8; 64 * 1024];
+    let mut head_len = 0_usize;
+    while head_len < head.len() {
+        match file.read(&mut head[head_len..]) {
+            Ok(0) => break,
+            Ok(n) => head_len += n,
+            Err(_) => return false,
+        }
+    }
+    if head_len < 32 {
         return false;
     }
-    let file_len = usize::try_from(file_len_u64).unwrap_or(usize::MAX);
-    let head_len = file_len.min(128 * 1024);
-    let mut head = vec![0_u8; head_len];
-    if file.read_exact(&mut head).is_err() {
-        return false;
-    }
+    head.truncate(head_len);
+    let file_len = file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        .unwrap_or(usize::MAX);
     // P0-1: Route Dolby Vision (Profile 5/7/8 `dvcC`/`dvvC`) to `libmpv` (`libplacebo`) for
     // dynamic RPU reshaping & zero green/purple screen!
     if header_contains_dolby_vision_sig(&head) {
