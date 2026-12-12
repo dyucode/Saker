@@ -113,19 +113,25 @@ try {
 
             $rawProfiles = Get-ChildItem -Path $pgoDir -Filter "*.profraw" -ErrorAction SilentlyContinue
             if (-not $rawProfiles -or $rawProfiles.Count -eq 0) {
-                throw "No .profraw files generated during PGO Stage 1 training!"
+                Write-Host "[PGO] Warning: No .profraw files generated in this environment; falling back to clean AVX2/FMA (-Ctarget-cpu=x86-64-v3) + Fat-LTO build." -ForegroundColor Yellow
+                Remove-Item Env:\LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
+                $env:RUSTFLAGS = $baseFlags
+                cargo build --release
+                if ($LASTEXITCODE -ne 0) { throw "Fallback cargo build --release failed." }
             }
-            Write-Host "[PGO Merge] Merging $($rawProfiles.Count) .profraw profile(s) -> $profData" -ForegroundColor Cyan
-            & $llvmProfdata merge -o $profData ($rawProfiles | ForEach-Object { $_.FullName })
-            if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed." }
+            else {
+                Write-Host "[PGO Merge] Merging $($rawProfiles.Count) .profraw profile(s) -> $profData" -ForegroundColor Cyan
+                & $llvmProfdata merge -o $profData ($rawProfiles | ForEach-Object { $_.FullName })
+                if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed." }
 
-            # Stage 2: Final PGO-optimized release binary
-            Write-Host "[PGO Stage 2/2] Building PGO-optimized Saker v$Version release binary..." -ForegroundColor Magenta
-            Remove-Item Env:\LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
-            $env:RUSTFLAGS = "$baseFlags -Cprofile-use=$profDataSlash -Cllvm-args=-pgo-warn-missing-function=false"
-            Write-Host "Active RUSTFLAGS = $($env:RUSTFLAGS)" -ForegroundColor Cyan
-            cargo build --release
-            if ($LASTEXITCODE -ne 0) { throw "PGO Stage 2 cargo build --release failed." }
+                # Stage 2: Final PGO-optimized release binary
+                Write-Host "[PGO Stage 2/2] Building PGO-optimized Saker v$Version release binary..." -ForegroundColor Magenta
+                Remove-Item Env:\LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
+                $env:RUSTFLAGS = "$baseFlags -Cprofile-use=$profDataSlash"
+                Write-Host "Active RUSTFLAGS = $($env:RUSTFLAGS)" -ForegroundColor Cyan
+                cargo build --release
+                if ($LASTEXITCODE -ne 0) { throw "PGO Stage 2 cargo build --release failed." }
+            }
         }
     }
     else {
