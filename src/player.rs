@@ -412,6 +412,10 @@ fn is_remote_or_network_media_path(path: &str) -> bool {
             return drive_type == DRIVE_REMOTE_TYPE;
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = normalized;
+    }
     false
 }
 

@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 //! Saker `1.2` Pure-Rust Audiophile DSP Engine:
 //! - **32-Tap Polyphase Kaiser-Windowed Sinc Resampler** (`β = 10.5`, 512 sub-phases, > 100 dB
 //!   stopband attenuation, automatic anti-aliasing cutoff for 96/192 kHz → 44.1/48 kHz downsampling,

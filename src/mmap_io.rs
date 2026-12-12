@@ -366,8 +366,9 @@ mod tests {
         }
         #[cfg(not(target_os = "windows"))]
         {
+            let tmp_str = tmp.to_string_lossy();
             let (mut src, len) =
-                open_best_media_source(&tmp).map_err(|_| "open_best_media_source failed")?;
+                open_best_media_source(&tmp_str).map_err(|_| "open_best_media_source failed")?;
             if len != 8192 {
                 let _ = std::fs::remove_file(&tmp);
                 return Err("fallback MediaSource length mismatch");

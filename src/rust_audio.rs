@@ -2335,6 +2335,8 @@ pub(crate) fn wasapi_render_loop_shared<F>(
         let want_ch = src_ch.min(2) as u32;
         let want_excl = hot.audio_exclusive.load(Ordering::Acquire);
         let rel = ao_reload_gen.load(Ordering::Acquire);
+        #[cfg(not(target_os = "windows"))]
+        let _ = (&on_ao_label, decode_th, want_ch, want_excl, rel);
 
         #[cfg(target_os = "windows")]
         {
