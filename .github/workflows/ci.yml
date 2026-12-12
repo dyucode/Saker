@@ -74,10 +74,28 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Apple Silicon strict static analysis (clippy -D warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          set -o pipefail
+          cargo clippy --all-targets --message-format=short -- -D warnings 2>&1 | tee /tmp/clippy.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            grep -E '(error|warning)(\[|:)' /tmp/clippy.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$rc"
+          fi
 
       - name: Native Apple Silicon unit & NEON SIMD test suite
-        run: cargo test -- --test-threads=1
+        run: |
+          set -o pipefail
+          cargo test -- --test-threads=1 2>&1 | tee /tmp/test.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            grep -E '(FAILED|Error:|panicked|error\[)' /tmp/test.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$rc"
+          fi
 
       - name: Build Apple Silicon .app & .dmg bundle
         run: |
