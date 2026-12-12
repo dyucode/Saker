@@ -2331,7 +2331,9 @@ pub struct HdrStaticMetadata {
 /// plain HDR/SDR decoders and render green/purple!
 #[must_use]
 pub fn header_contains_dolby_vision_sig(buf: &[u8]) -> bool {
-    const DV_TAGS: &[[u8; 4]] = &[*b"dvcC", *b"dvvC", *b"dvhe", *b"dvh1", *b"dva1", *b"dvav"];
+    const DV_TAGS: &[[u8; 4]] = &[
+        *b"dvcC", *b"dvvC", *b"dvhe", *b"dvh1", *b"dva1", *b"dvav", *b"DOVI",
+    ];
     buf.windows(4).any(|w| DV_TAGS.iter().any(|t| w == t))
 }
 

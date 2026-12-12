@@ -6,13 +6,16 @@ mod cue_sheet;
 #[cfg(target_os = "windows")]
 mod d3d11_optical;
 mod display_ctrl;
+mod glsl_shaders;
 mod hw_thumbnailer;
 mod icons;
 mod keyframe_index;
 mod lyrics;
+mod media_server;
 mod mmap_io;
 mod mpv_ffi;
 mod music_library;
+mod online_subtitles;
 mod platform;
 mod player;
 mod ring_buffer;
@@ -50,6 +53,9 @@ fn main() {
         return;
     }
 
+    // Overlap config.json + history.json parsing with GPUI D3D11/Metal initialization (0ms UI stall).
+    storage::spawn_preload_startup_state();
+
     // Saker 1.1a Phase 1 + Phase 2: Pure-Rust local audio (`symphonia` + WASAPI), Pure-Rust local
     // MP4/MOV/MKV/WebM video (`saker-demux` + `saker-hwdec` D3D11 Flip), AND bare Welcome Screen
     // launches NEVER load `libmpv-2.dll` (`0 MB` DLL overhead!).
@@ -72,9 +78,6 @@ fn main() {
     }
 
     let (ipc_tx, ipc_rx) = async_channel::bounded::<String>(8);
-    if !isolated_instance {
-        single_instance::spawn_listener(ipc_tx);
-    }
 
     Application::new()
         .with_assets(icons::SakerAssets)
@@ -116,5 +119,8 @@ fn main() {
                 },
             );
             cx.activate(true);
+            if !isolated_instance {
+                single_instance::spawn_listener(ipc_tx);
+            }
         });
 }

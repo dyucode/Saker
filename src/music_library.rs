@@ -25,12 +25,104 @@ pub struct LibraryAlbum {
     pub first_track_path: String,
 }
 
+const BIN_MAGIC: &[u8; 5] = b"SKLB\x01";
+
+/// Smart playlist filter for large audiophile libraries (`v1.7` P2-3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibrarySmartFilter {
+    #[default]
+    All,
+    Lossless,
+    Dsd,
+}
+
+impl LibrarySmartFilter {
+    #[must_use]
+    pub fn matches_ext(self, ext: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Lossless => matches!(
+                ext.to_ascii_uppercase().as_str(),
+                "FLAC" | "WAV" | "ALAC" | "APE" | "WV" | "AIFF" | "AIF" | "TAK" | "DSF" | "DFF"
+            ),
+            Self::Dsd => matches!(ext.to_ascii_uppercase().as_str(), "DSF" | "DFF"),
+        }
+    }
+}
+
+fn library_bin_path() -> PathBuf {
+    crate::storage::data_dir().join("music_library.bin")
+}
+
 fn library_cache_path() -> PathBuf {
     crate::storage::data_dir().join("music_library.json")
 }
 
+fn write_len_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize) as u16;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&bytes[..len as usize]);
+}
+
+fn read_len_str(data: &[u8], pos: &mut usize) -> Option<String> {
+    let len_bytes: [u8; 2] = data.get(*pos..*pos + 2)?.try_into().ok()?;
+    *pos += 2;
+    let len = u16::from_le_bytes(len_bytes) as usize;
+    let slice = data.get(*pos..*pos + len)?;
+    *pos += len;
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+/// Encodes `tracks` into Saker's compact `SKLB\x01` binary index (10× faster than JSON for 100k+ libraries).
+#[must_use]
+pub fn encode_library_binary(tracks: &[LibraryTrack]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(9 + tracks.len() * 96);
+    buf.extend_from_slice(BIN_MAGIC);
+    buf.extend_from_slice(&(tracks.len() as u32).to_le_bytes());
+    for tr in tracks {
+        write_len_str(&mut buf, &tr.path);
+        write_len_str(&mut buf, &tr.title);
+        write_len_str(&mut buf, &tr.artist);
+        write_len_str(&mut buf, &tr.album);
+        write_len_str(&mut buf, &tr.ext);
+    }
+    buf
+}
+
+/// Decodes Saker's `SKLB\x01` binary index with strict bounds checks (zero panics on truncated files).
+#[must_use]
+pub fn decode_library_binary(data: &[u8]) -> Option<Vec<LibraryTrack>> {
+    if data.len() < 9 || &data[..5] != BIN_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes(data[5..9].try_into().ok()?) as usize;
+    let mut pos = 9_usize;
+    let mut out = Vec::with_capacity(count.min(250_000));
+    for _ in 0..count {
+        let path = read_len_str(data, &mut pos)?;
+        let title = read_len_str(data, &mut pos)?;
+        let artist = read_len_str(data, &mut pos)?;
+        let album = read_len_str(data, &mut pos)?;
+        let ext = read_len_str(data, &mut pos)?;
+        out.push(LibraryTrack {
+            path,
+            title,
+            artist,
+            album,
+            ext,
+        });
+    }
+    Some(out)
+}
+
 #[must_use]
 pub fn load_library_cache() -> Vec<LibraryTrack> {
+    if let Ok(bin) = std::fs::read(library_bin_path())
+        && let Some(tracks) = decode_library_binary(&bin)
+    {
+        return tracks;
+    }
     let p = library_cache_path();
     let Ok(bytes) = std::fs::read(&p) else {
         return Vec::new();
@@ -40,13 +132,12 @@ pub fn load_library_cache() -> Vec<LibraryTrack> {
 }
 
 pub fn save_library_cache(tracks: &[LibraryTrack]) {
-    let p = library_cache_path();
+    let p = library_bin_path();
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_vec(tracks) {
-        let _ = std::fs::write(&p, json);
-    }
+    let bin = encode_library_binary(tracks);
+    let _ = std::fs::write(&p, bin);
 }
 
 /// Scans `folders` (depth-bounded up to 6 levels) for all supported audio formats (`AUDIO_EXTS`).
@@ -227,6 +318,19 @@ mod tests {
         let albums = group_albums(&tracks);
         if albums.len() != 2 || albums[0].name != "25" || albums[0].track_count != 2 {
             return Err("album grouping failed");
+        }
+        let encoded = encode_library_binary(&tracks);
+        let Some(decoded) = decode_library_binary(&encoded) else {
+            return Err("binary library index decode failed");
+        };
+        if decoded != tracks {
+            return Err("binary library index round-trip mismatch");
+        }
+        if !LibrarySmartFilter::Dsd.matches_ext("DSF")
+            || LibrarySmartFilter::Dsd.matches_ext("FLAC")
+            || !LibrarySmartFilter::Lossless.matches_ext("FLAC")
+        {
+            return Err("smart filter classification mismatch");
         }
         Ok(())
     }

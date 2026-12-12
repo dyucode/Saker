@@ -688,6 +688,17 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"slang", c"zh,zh-CN,chi,zho,chs,sc,en");
             lib.set_option_cstr(handle, c"alang", c"zh,zh-CN,chi,zho,jpn,ja,en");
             lib.set_option_cstr(handle, c"volume-max", c"150");
+            // Built-in GLSL shader preset (if selected in Settings)
+            if let Some(shader_path) =
+                crate::glsl_shaders::materialize_glsl_preset(&cfg.glsl_shader_preset)
+            {
+                let sp = shader_path.to_string_lossy();
+                lib.set_option(handle, "glsl-shaders", &sp);
+            }
+            // Power-user drop-in `<data_dir>/mpv.conf` overrides (`wid` is strictly blocked)
+            for (k, v) in crate::glsl_shaders::load_user_mpv_conf_options() {
+                lib.set_option(handle, &k, &v);
+            }
 
             let err = (lib.mpv_initialize)(handle);
             if err < 0 {
@@ -1551,6 +1562,18 @@ impl MpvEngine {
         set_display_keep_awake(!audio_only);
     }
 
+    pub fn set_glsl_shader_preset(&self, preset: &str) {
+        // SAFETY: Valid `mpv_handle`.
+        unsafe {
+            if let Some(shader_path) = crate::glsl_shaders::materialize_glsl_preset(preset) {
+                let sp = shader_path.to_string_lossy();
+                self.lib.set_prop_string(self.handle.0, "glsl-shaders", &sp);
+            } else {
+                self.lib.set_prop_cstr(self.handle.0, c"glsl-shaders", c"");
+            }
+        }
+    }
+
     pub fn toggle_hq_mode(&self) -> bool {
         let next = !self.hot.hq_mode.load(Ordering::Relaxed);
         self.hot.hq_mode.store(next, Ordering::Relaxed);
@@ -2231,6 +2254,12 @@ impl MediaBackend {
             Self::Mpv(e) => e.reload_audio_output(),
             Self::RustAudio(e) => e.reload_audio_output(),
             Self::RustVideo(e) => e.reload_audio_output(),
+        }
+    }
+
+    pub fn set_glsl_shader_preset(&self, preset: &str) {
+        if let Self::Mpv(e) = self {
+            e.set_glsl_shader_preset(preset);
         }
     }
 

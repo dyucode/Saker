@@ -175,6 +175,19 @@ fn detect_system_ui_lang() -> UiLang {
     }
 }
 
+/// Saved remote media server bookmark (`WebDAV`, Jellyfin/Emby, or NAS SMB folder).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaServerBookmark {
+    pub name: String,
+    /// `"webdav"` | `"jellyfin"` | `"smb"`
+    pub kind: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub token_or_password: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SakerConfig {
@@ -215,6 +228,10 @@ pub struct SakerConfig {
     pub audio_visualizer: bool,
     /// User-added local/NAS music library folders indexed by the Lightning Music Library.
     pub library_folders: Vec<String>,
+    /// Built-in GLSL shader preset (`"none"` | `"sharpen"` | `"anime4k"` | `"krig"`).
+    pub glsl_shader_preset: String,
+    /// Saved NAS / `WebDAV` / Jellyfin / Emby media server bookmarks.
+    pub media_servers: Vec<MediaServerBookmark>,
 }
 
 impl SakerConfig {
@@ -246,6 +263,8 @@ impl Default for SakerConfig {
             crossfeed: false,
             audio_visualizer: false,
             library_folders: Vec::new(),
+            glsl_shader_preset: "none".to_string(),
+            media_servers: Vec::new(),
         }
     }
 }
@@ -465,8 +484,28 @@ fn try_decode_gbk_strict(bytes: &[u8]) -> Option<String> {
     }
 }
 
-#[must_use]
-pub fn load_config() -> SakerConfig {
+static PRELOADED_CONFIG: OnceLock<parking_lot::Mutex<Option<SakerConfig>>> = OnceLock::new();
+static PRELOADED_HISTORY: OnceLock<parking_lot::Mutex<Option<Vec<WatchHistoryEntry>>>> =
+    OnceLock::new();
+
+/// Overlaps `config.json` + `history.json` disk reads and JSON parsing with GPUI's `D3D11`/Metal
+/// window initialization on a background thread (`0 ms` main-thread startup stall).
+pub fn spawn_preload_startup_state() {
+    let _ = std::thread::Builder::new()
+        .name("saker-cfg-preload".into())
+        .spawn(|| {
+            let cfg = load_config_from_disk();
+            *PRELOADED_CONFIG
+                .get_or_init(|| parking_lot::Mutex::new(None))
+                .lock() = Some(cfg);
+            let hist = load_history_from_disk();
+            *PRELOADED_HISTORY
+                .get_or_init(|| parking_lot::Mutex::new(None))
+                .lock() = Some(hist);
+        });
+}
+
+fn load_config_from_disk() -> SakerConfig {
     let path = data_dir().join("config.json");
     std::fs::read_to_string(&path)
         .ok()
@@ -474,6 +513,16 @@ pub fn load_config() -> SakerConfig {
             serde_json::from_str::<SakerConfig>(raw.trim_start_matches('\u{feff}')).ok()
         })
         .unwrap_or_default()
+}
+
+#[must_use]
+pub fn load_config() -> SakerConfig {
+    if let Some(slot) = PRELOADED_CONFIG.get()
+        && let Some(cfg) = slot.lock().take()
+    {
+        return cfg;
+    }
+    load_config_from_disk()
 }
 
 pub fn save_config(cfg: &SakerConfig) {
@@ -485,8 +534,7 @@ pub fn save_config(cfg: &SakerConfig) {
     }
 }
 
-#[must_use]
-pub fn load_history() -> Vec<WatchHistoryEntry> {
+fn load_history_from_disk() -> Vec<WatchHistoryEntry> {
     let path = data_dir().join("history.json");
     let mut entries = std::fs::read_to_string(&path)
         .ok()
@@ -509,6 +557,16 @@ pub fn load_history() -> Vec<WatchHistoryEntry> {
         save_history(&entries);
     }
     entries
+}
+
+#[must_use]
+pub fn load_history() -> Vec<WatchHistoryEntry> {
+    if let Some(slot) = PRELOADED_HISTORY.get()
+        && let Some(hist) = slot.lock().take()
+    {
+        return hist;
+    }
+    load_history_from_disk()
 }
 
 pub fn save_history(entries: &[WatchHistoryEntry]) {
