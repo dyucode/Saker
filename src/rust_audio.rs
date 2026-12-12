@@ -2288,7 +2288,9 @@ pub(crate) fn wasapi_render_loop_shared<F>(
     let mut seen_reload = ao_reload_gen.load(Ordering::Acquire);
     #[cfg(target_os = "windows")]
     let mut session: Option<WasapiSession> = None;
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "macos")]
+    let mut mac_session: Option<crate::platform::coreaudio_macos::CoreAudioSink> = None;
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let mut attempted_open = false;
 
     let mut resampler = crate::audio_dsp::KaiserSincResampler::new();
@@ -2324,6 +2326,11 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 session = None;
                 attempted_open = false;
             }
+            #[cfg(target_os = "macos")]
+            {
+                mac_session = None;
+                attempted_open = false;
+            }
             if let Some(clk) = master_clock {
                 clk.hw_active.store(false, Ordering::Release);
             }
@@ -2339,6 +2346,32 @@ pub(crate) fn wasapi_render_loop_shared<F>(
         let rel = ao_reload_gen.load(Ordering::Acquire);
         #[cfg(not(target_os = "windows"))]
         let _ = (&on_ao_label, decode_th, want_ch, want_excl, rel);
+
+        #[cfg(target_os = "macos")]
+        {
+            let need_reopen = rel != seen_reload
+                || !attempted_open
+                || mac_session
+                    .as_ref()
+                    .is_some_and(|s| s.source_rate_bound != 0 && s.source_rate_bound != want_rate);
+            if need_reopen {
+                seen_reload = rel;
+                attempted_open = true;
+                mac_session = crate::platform::coreaudio_macos::CoreAudioSink::open(want_rate);
+                let is_null = mac_session.is_none();
+                hot.current_ao_is_null.store(is_null, Ordering::Release);
+                if is_null && let Some(clk) = master_clock {
+                    clk.hw_active.store(false, Ordering::Release);
+                }
+                let ao_label = if mac_session.is_some() {
+                    SharedString::new_static("coreaudio (rust)")
+                } else {
+                    SharedString::new_static("null (rust)")
+                };
+                on_ao_label(ao_label);
+                hot.cold_gen.fetch_add(1, Ordering::Release);
+            }
+        }
 
         #[cfg(target_os = "windows")]
         {
@@ -2419,6 +2452,131 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             }
             false
         };
+
+        #[cfg(target_os = "macos")]
+        if let Some(ref mac_sink) = mac_session {
+            let avail = mac_sink.available_write_frames().min(1024);
+            if avail == 0 {
+                thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+            let dev_rate = mac_sink.device_rate.max(8_000);
+            if let Some(dsp_ctrl) = shared_dsp {
+                let g = dsp_ctrl.dsp_gen.load(Ordering::Acquire);
+                if g != seen_dsp_gen || dev_rate != dsp_configured_rate {
+                    seen_dsp_gen = g;
+                    dsp_configured_rate = dev_rate;
+                    let (_rg_mode, peq_cfg, cf_on) = dsp_ctrl.snapshot_settings();
+                    peq.apply_config(&peq_cfg, dev_rate);
+                    crossfeed.configure(dev_rate, cf_on);
+                }
+            }
+            let dsp_active = peq.is_enabled() || crossfeed.is_enabled() || gain > 1.001;
+            let mut stereo_buf = [[0.0_f32; 2]; 1024];
+            let mut played_source_frames = 0.0_f64;
+            let mut hit_underrun = false;
+            let source_advance_per_out = speed * (f64::from(want_rate) / f64::from(dev_rate));
+
+            if paused {
+                if !resampler.is_primed_for_pause() {
+                    let _ = resampler.prime_one(&pop_source_frame);
+                }
+            } else {
+                for frame in stereo_buf.iter_mut().take(avail) {
+                    let maybe_lr = if use_wsola {
+                        wsola.next_stretched_frame(speed, || {
+                            resampler.next_device_frame(want_rate, dev_rate, &pop_source_frame)
+                        })
+                    } else {
+                        resampler.next_device_frame(want_rate, dev_rate, &pop_source_frame)
+                    };
+                    if let Some(lr) = maybe_lr {
+                        let ramp = if fade_in_rem > 0 {
+                            let r = (128 - fade_in_rem) as f32 / 128.0;
+                            fade_in_rem -= 1;
+                            r
+                        } else {
+                            1.0_f32
+                        };
+                        let g = gain * ramp;
+                        *frame = [lr[0] * g, lr[1] * g];
+                        played_source_frames += source_advance_per_out;
+                    } else {
+                        hit_underrun = true;
+                        break;
+                    }
+                }
+                if dsp_active && played_source_frames > 0.0 {
+                    let mut interleaved = [0.0_f32; 2048];
+                    for (i, &[l, r]) in stereo_buf[..avail].iter().enumerate() {
+                        interleaved[i * 2] = l;
+                        interleaved[i * 2 + 1] = r;
+                    }
+                    let slice = &mut interleaved[..avail * 2];
+                    if peq.is_enabled() {
+                        peq.process_interleaved(slice, 2);
+                    }
+                    if crossfeed.is_enabled() {
+                        crossfeed.process_interleaved(slice, 2);
+                    }
+                    crate::audio_dsp::apply_soft_limiter_interleaved(slice);
+                    for (i, frame) in stereo_buf[..avail].iter_mut().enumerate() {
+                        *frame = [slice[i * 2], slice[i * 2 + 1]];
+                    }
+                }
+                if let Some(dsp_ctrl) = shared_dsp
+                    && dsp_ctrl.visualizer.enabled.load(Ordering::Relaxed)
+                {
+                    let mut vis_buf = [0.0_f32; 2048];
+                    for (i, &[l, r]) in stereo_buf[..avail].iter().enumerate() {
+                        vis_buf[i * 2] = l;
+                        vis_buf[i * 2 + 1] = r;
+                    }
+                    dsp_ctrl
+                        .visualizer
+                        .ingest_interleaved(&vis_buf[..avail * 2], 2, dev_rate);
+                }
+            }
+
+            let _ = mac_sink.push_stereo_frames(&stereo_buf[..avail]);
+            if let Some(dth) = decode_th {
+                dth.unpark();
+            }
+            if played_source_frames > 0.0 {
+                last_popped_pts_secs = latest_pts_cell.get();
+                let delta_s = played_source_frames / f64::from(want_rate);
+                epoch_source_secs += delta_s;
+                if let Some(clk) = master_clock {
+                    let hw_delay_s = mac_sink.queued_latency_secs() * speed;
+                    let heard = if last_popped_pts_secs >= 0.0 {
+                        (last_popped_pts_secs - hw_delay_s).max(0.0)
+                    } else {
+                        (clk.epoch_base_secs() + epoch_source_secs - hw_delay_s).max(0.0)
+                    };
+                    clk.publish_heard_pts(heard, popped_epoch_cell.get());
+                }
+                if drives_position_and_eof {
+                    let dur = hot.duration();
+                    let next_pos =
+                        (hot.position() + delta_s).min(if dur > 0.0 { dur } else { f64::MAX });
+                    hot.position_bits
+                        .store(next_pos.to_bits(), Ordering::Relaxed);
+                }
+            }
+            if drives_position_and_eof
+                && !paused
+                && hit_underrun
+                && decoder_eof.load(Ordering::Acquire)
+                && pcm_ring.is_empty()
+            {
+                hot.eof_reached.store(true, Ordering::Release);
+                hot.eof_count.fetch_add(1, Ordering::Release);
+                hot.is_paused.store(true, Ordering::Release);
+                let _ = wake_tx.try_send(WakeSignal::StateChanged);
+            }
+            thread::sleep(Duration::from_millis(6));
+            continue;
+        }
 
         #[cfg(target_os = "windows")]
         if let Some(ref mut sess) = session {

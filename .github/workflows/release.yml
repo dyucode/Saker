@@ -32,8 +32,8 @@ jobs:
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-      - name: Install Homebrew mpv (Apple Silicon libmpv.2.dylib)
-        run: brew install mpv
+      - name: Install Homebrew mpv & dylibbundler (self-contained Apple Silicon Frameworks)
+        run: brew install mpv dylibbundler
 
       - name: Setup Rust stable (aarch64-apple-darwin)
         uses: dtolnay/rust-toolchain@stable

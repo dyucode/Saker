@@ -23,9 +23,24 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Cont
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/saker"
 chmod +x "$APP_DIR/Contents/MacOS/saker"
 
-# Bundle libmpv.2.dylib if installed via Homebrew (Apple Silicon)
+# Bundle libmpv.2.dylib + all transitive Homebrew dylibs (zero Homebrew dependency on clean Macs!)
 if [ -f "/opt/homebrew/lib/libmpv.2.dylib" ]; then
   cp -L "/opt/homebrew/lib/libmpv.2.dylib" "$APP_DIR/Contents/Frameworks/libmpv.2.dylib"
+  chmod u+w "$APP_DIR/Contents/Frameworks/libmpv.2.dylib"
+  install_name_tool -id "@loader_path/libmpv.2.dylib" "$APP_DIR/Contents/Frameworks/libmpv.2.dylib"
+  if command -v dylibbundler >/dev/null 2>&1; then
+    echo "=== Bundling transitive dylibs with dylibbundler (@loader_path) ==="
+    dylibbundler -of -b \
+      -x "$APP_DIR/Contents/Frameworks/libmpv.2.dylib" \
+      -d "$APP_DIR/Contents/Frameworks" \
+      -p "@loader_path"
+    if otool -L "$APP_DIR/Contents/Frameworks/libmpv.2.dylib" | grep -q "/opt/homebrew"; then
+      echo "ERROR: Unbundled /opt/homebrew reference remained in libmpv.2.dylib!" >&2
+      otool -L "$APP_DIR/Contents/Frameworks/libmpv.2.dylib" >&2
+      exit 1
+    fi
+    echo "=== Self-contained Frameworks/ verified (0 /opt/homebrew refs) ==="
+  fi
 fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF

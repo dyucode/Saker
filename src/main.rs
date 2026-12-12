@@ -13,6 +13,7 @@ mod lyrics;
 mod mmap_io;
 mod mpv_ffi;
 mod music_library;
+mod platform;
 mod player;
 mod ring_buffer;
 mod rust_audio;
