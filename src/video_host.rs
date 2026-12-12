@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(target_os = "windows"),
+    allow(dead_code, clippy::unused_self, clippy::missing_const_for_fn)
+)]
+
 //! Single-HWND Windows 11 `DirectComposition` Multi-Plane Visual Tree + Hybrid CPU `QoS` Host.
 //!
 //! Sprint 3 Architecture (Zero Dual-Top-Level-HWND Compromise):

@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
-
 //! Saker `1.1a` Phase 2 (`saker-demux`): 100% Pure-Rust Zero-Copy `ReadOnlyMmap` Container Demuxer.
 //!
 //! Directly parses **ISO-BMFF (`MP4 / MOV / M4V`)** and **Matroska / `WebM` (`MKV / WEBM`)** over

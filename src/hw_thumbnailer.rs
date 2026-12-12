@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "windows"), allow(dead_code, clippy::unused_self))]
+
 //! Pure-Rust Native Windows Hardware Video Engine Thumbnailer (`Media Foundation` + `D3D11VideoProcessorBlt`).
 //!
 //! Extreme-Performance Route B Architecture:

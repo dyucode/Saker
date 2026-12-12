@@ -80,6 +80,7 @@ pub fn is_simplified_chinese_tag(raw: &str) -> bool {
 
 /// Pure Win32 `LANGID` classifier: returns `true` strictly for Simplified Chinese (`zh-CN`, `zh-SG`, `zh-Hans`),
 /// and `false` for Traditional Chinese (`zh-TW`, `zh-HK`, `zh-MO`, `zh-Hant`) and all other languages.
+#[cfg(any(target_os = "windows", test))]
 #[must_use]
 pub const fn is_simplified_chinese_langid(langid: u16) -> bool {
     const LANG_CHINESE: u16 = 0x04;

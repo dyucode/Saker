@@ -1,4 +1,4 @@
-#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#![cfg_attr(not(target_os = "windows"), allow(dead_code, clippy::unused_self))]
 
 //! Saker `1.1a` Audiophile Display Controller (`saker-display`):
 //! 1. **Per-Monitor Accurate HDR Probing (`MonitorFromWindow` + `IDXGIOutput6`)**:
