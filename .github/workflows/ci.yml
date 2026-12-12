@@ -75,11 +75,12 @@ jobs:
 
       - name: Apple Silicon strict static analysis (clippy -D warnings)
         run: |
+          set +e
           set -o pipefail
           cargo clippy --all-targets --message-format=short -- -D warnings 2>&1 | tee /tmp/clippy.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            grep -E '(error|warning)(\[|:)' /tmp/clippy.log | head -n 30 | while IFS= read -r line; do
+            grep -E '(error|warning)' /tmp/clippy.log | head -n 25 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit "$rc"
@@ -87,11 +88,12 @@ jobs:
 
       - name: Native Apple Silicon unit & NEON SIMD test suite
         run: |
+          set +e
           set -o pipefail
           cargo test -- --test-threads=1 2>&1 | tee /tmp/test.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            grep -E '(FAILED|Error:|panicked|error\[)' /tmp/test.log | head -n 30 | while IFS= read -r line; do
+            grep -E '(FAILED|Error:|panicked|error\[)' /tmp/test.log | head -n 25 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit "$rc"
