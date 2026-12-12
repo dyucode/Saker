@@ -88,6 +88,24 @@ macOS 用户一直拥有极简优雅的 **IINA**；而在 Windows 平台上，�
 
 ---
 
+## 路线图与未来发布方向
+
+### 已完成并经真实三端硬件验证（待分阶段正式发布）
+
+- [x] **`v1.1` — 纯 Rust 内核、单 HWND DirectComposition 与微软商店上架**：硬件 D3D11VA 进度条悬停缩略图（`< 0.4 ms`）、纯 Rust 音视频极速通道、WASAPI IEC-61937 直通能力探测与蓝牙热插拔自愈、字幕垂直位置调节（`Alt+↑/↓` + 一键黑边位）以及 Microsoft Store MSIX 打包。
+- [x] **`v1.2` — 发烧级音乐引擎与专业影院体验**：32-Tap Kaiser Sinc 重采样器、ReplayGain 2.0 + 软峰值限幅器、0 样本跨曲无缝 Gapless 与下一首队列、原生 `.cue`（UTF-8/GBK）、纯 Rust DSD64/128/256（`.dsf`/`.dff`）、64 位 10 段 PEQ + AutoEQ `.txt` 导入、Bauer 耳机声场、24 段暗房 FFT 频谱与 VU 表、双语同步歌词、`Ctrl+K` 闪电音乐库；以及自动连播下一集、`Shift+N` 跳过片头、双语双字幕（`secondary-sid`）、字幕延迟 UI、视频色彩均衡器与 `Ctrl+滚轮` GPU 缩放。
+- [x] **`v1.3` — 原生 Windows ARM64（`aarch64-pc-windows-msvc`）**：手写 **ARM64 NEON** SIMD 音频 DSP、按架构自动匹配 SHA-256 更新器，已于真实 `windows-11-arm` 硬件全绿验收。
+- [x] **`v1.4` — 原生 macOS Apple Silicon（M 系列芯片）**：Metal GPUI 界面、Apple `VideoToolbox` 硬件解码、`CoreAudio`、ARM64 NEON DSP 与原生 `Saker.app` / `.dmg` 安装包，已于真实 `macos-15` M 芯片全绿验收。
+
+### 未来发布方向（`v1.5+`）
+
+- [ ] **`v1.5` — macOS 原生 CoreAudio 纯 Rust 高保真直出 & 系统媒体中心**：为 Apple Silicon 上的 `RustAudioEngine` 接入原生 CoreAudio HAL / `AudioQueue` Bit-Perfect 输出（完整解锁 macOS 原生 PEQ / 声场 / DSD / FFT 频谱），并补齐 Windows **SMTC** 与 macOS **Now Playing / 媒体键** 锁屏封面联动。
+- [ ] **`v1.6` — NAS / SMB / WebDAV 与媒体服务器直连**：内置本地 NAS（SMB/WebDAV）与 Jellyfin / Emby / Plex 零拷贝直连浏览与跨设备进度同步。
+- [ ] **`v1.7` — 极客画质与着色器管线**：支持用户自定义 `mpv.conf` 与一键 GLSL 着色器预设（Anime4K / FSRCNNX / KrigBilateral）、杜比视界 Profile 5/8 色调映射增强及章节可视化缩略图条。
+- [ ] **`v2.0` — 官方包管理器、代码签名与 Linux Wayland 原生版**：上线 **WinGet**、**Scoop** 与 **Homebrew Cask** 官方源，完成 Apple Developer ID 公证与 SignPath OSS Windows 签名，并推出 **Linux Wayland（Vulkan + PipeWire）** 原生版本。
+
+---
+
 ## 从源码编译
 
 ```powershell

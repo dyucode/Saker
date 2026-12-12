@@ -111,10 +111,19 @@ macOS users have long enjoyed **IINA** — a modern media player that disappears
 
 ## Roadmap
 
-- [ ] **User `mpv.conf` & Custom GLSL Shaders (`v1.1`)** — Drop-in `%LOCALAPPDATA%\Saker\mpv.conf` and real-time shader presets (e.g., Anime4K / FSRCNNX) for `mpv` power users.
-- [ ] **Windows System Media Transport Controls (`SMTC`, `v1.1`)** — Hardware media key integration and Windows 11 lock-screen / volume-flyout album artwork.
-- [ ] **Seekbar Hover Frame Thumbnails (`v1.2`)** — Background hardware-decoded timeline preview thumbnails without stalling main playback.
-- [ ] **WinGet & Scoop Official Manifests (`v1.0+`)** — Automated submissions to `microsoft/winget-pkgs` and `ScoopInstaller/Extras` + SignPath OSS Authenticode signing.
+### Shipped & Staged Milestones (Verified on Real x64, Windows ARM64 & Apple Silicon Hardware)
+
+- [x] **`v1.1` — Pure-Rust Core, Single-HWND DirectComposition & Microsoft Store**: Hardware D3D11VA seekbar hover thumbnails (`< 0.4 ms`), Pure-Rust audio/video fast-lane, WASAPI IEC-61937 bitstream capability probing & Bluetooth hot-plug self-healing, subtitle vertical position (`Alt+↑/↓` + black-bar preset), and Microsoft Store MSIX packaging.
+- [x] **`v1.2` — Audiophile Music Suite & Pro Cinema Controls**: 32-tap Kaiser-Windowed Sinc resampler, ReplayGain 2.0 + soft peak limiter, 0-sample cross-track Gapless + Play-Next Queue, native `.cue` (UTF-8/GBK), Pure-Rust DSD64/128/256 (`.dsf`/`.dff`), 64-bit 10-band PEQ + AutoEQ `.txt`, Bauer Crossfeed, 24-band Darkroom FFT Spectrum & VU, bilingual synced lyrics, `Ctrl+K` Lightning Library; plus Auto-Next Episode, `Shift+N` Skip Intro, bilingual dual subtitles (`secondary-sid`), subtitle delay UI, Video Color EQ, and `Ctrl+Wheel` GPU zoom.
+- [x] **`v1.3` — Native Windows ARM64 (`aarch64-pc-windows-msvc`)**: Hand-tuned **ARM64 NEON** SIMD for Kaiser Sinc, WSOLA speed, and bulk gain; arch-aware SHA-256 updater; verified on real `windows-11-arm` silicon.
+- [x] **`v1.4` — Native macOS Apple Silicon (`aarch64-apple-darwin`)**: Metal GPUI UI, Apple `VideoToolbox` hardware decode, `CoreAudio`, ARM64 NEON DSP, and native `Saker.app` + `.dmg` bundle; verified on real `macos-15` M-series silicon.
+
+### Future Release Direction (`v1.5+`)
+
+- [ ] **`v1.5` — Native macOS CoreAudio Pure-Rust Hi-Fi & System Media Integration**: Direct CoreAudio HAL / `AudioQueue` bit-perfect output for `RustAudioEngine` on Apple Silicon (enabling full PEQ, Crossfeed, DSD & FFT Spectrum natively on macOS), plus Windows **SMTC** and macOS **Now Playing / Media Keys** lock-screen artwork.
+- [ ] **`v1.6` — NAS / SMB / WebDAV & Media Server Integration**: Built-in zero-copy library browser and instant playback for local NAS (SMB/WebDAV) and Jellyfin / Emby / Plex media servers with cross-device resume sync.
+- [ ] **`v1.7` — Power-User Video & Shader Pipeline**: Drop-in `mpv.conf` & one-click GLSL shader presets (Anime4K / FSRCNNX / KrigBilateral), enhanced Dolby Vision Profile 5/8 tone-mapping, and visual chapter thumbnail strip.
+- [ ] **`v2.0` — Official Package Managers, Code Signing & Linux Wayland**: Automated **WinGet**, **Scoop**, and **Homebrew Cask** distribution, Apple Developer ID notarization + SignPath OSS Windows signing, and a native **Linux Wayland (Vulkan + PipeWire)** port.
 
 ---
 
