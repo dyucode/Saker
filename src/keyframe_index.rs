@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 //! Pure safe-Rust `O(log N)` container keyframe index (`MP4/MOV` `moov/stss` & `MKV/WebM` `EBML Cues`).
 //!
 //! Reads **only** container index boxes (skipping multi-gigabyte `mdat` / `Cluster` media payloads via

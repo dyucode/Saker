@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 //! Saker `1.1a` Phase 1: 100% Pure-Rust Hi-Fi Audio Kernel (`symphonia` + Lock-Free `SpscRing` + Native WASAPI).
 //!
 //! Architectural Guarantees:

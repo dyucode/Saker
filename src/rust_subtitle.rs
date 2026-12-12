@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 //! Saker `1.1a` Stage 3 (`saker-subtitle`):
 //! 100% Pure-Rust Native Subtitle Parser, Streaming Matroska (`MKV`) Text-Subtitle Extractor &
 //! Zero-Wakeup Overlay Store (`0` `libmpv-2.dll`, `0` `libass.dll`, `0` extra crates!).

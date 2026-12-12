@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 //! Saker `1.1a` Audiophile Display Controller (`saker-display`):
 //! 1. **Per-Monitor Accurate HDR Probing (`MonitorFromWindow` + `IDXGIOutput6`)**:
 //!    Fixes multi-monitor HDR detection by matching the exact `HMONITOR` hosting Saker's window

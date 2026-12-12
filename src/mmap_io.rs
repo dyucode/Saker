@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 //! Kernel-lock-protected Win32 Read-Only Memory-Mapped I/O (`ReadOnlyMmap` + `MmapMediaSource`).
 //!
 //! Designed as the shared zero-syscall I/O foundation for:
