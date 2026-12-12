@@ -164,6 +164,7 @@ mod imp {
     }
 
     impl PlatformMediaControls {
+        #[allow(clippy::unnecessary_wraps)]
         pub fn attach(_hwnd_raw: isize, _tx: Sender<MediaControlEvent>) -> Option<Self> {
             Some(Self {
                 last_meta: MediaMetadataUpdate::default(),
@@ -267,6 +268,7 @@ mod imp {
     pub struct PlatformMediaControls;
 
     impl PlatformMediaControls {
+        #[allow(clippy::unnecessary_wraps)]
         pub fn attach(_hwnd_raw: isize, _tx: Sender<MediaControlEvent>) -> Option<Self> {
             None
         }
