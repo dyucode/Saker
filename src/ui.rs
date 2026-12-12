@@ -322,7 +322,7 @@ pub struct PlayerView {
     last_sub_tracks_gen: u64,
 
     // Audiophile Display Controller (Auto Windows HDR + Fullscreen Auto Refresh Rate) & A-B Loop UI
-    display_ctrl: crate::display_ctrl::DisplayController,
+    display_ctrl: Arc<Mutex<crate::display_ctrl::DisplayController>>,
     last_display_sync_key: (bool, bool, bool, u32, bool, bool),
     ab_loop_ui: Option<(f64, Option<f64>)>,
 
@@ -477,7 +477,7 @@ impl PlayerView {
             active_sub_cues: Vec::new(),
             last_sub_cue_gen: 0,
             last_sub_tracks_gen: 0,
-            display_ctrl: crate::display_ctrl::DisplayController::new(),
+            display_ctrl: Arc::new(Mutex::new(crate::display_ctrl::DisplayController::new())),
             last_display_sync_key: (false, false, false, 0, false, false),
             ab_loop_ui: None,
             stats_pos: (14.0, 44.0),
@@ -1046,8 +1046,6 @@ impl PlayerView {
         let hwnd = self.gpui_hwnd.unwrap_or(0);
 
         let want_hdr = playing_video && is_fullscreen && self.config.auto_hdr_switch && is_hdr;
-        let _ = self.display_ctrl.sync_hdr_state(hwnd, want_hdr);
-
         let want_fps = if playing_video
             && is_fullscreen
             && self.config.auto_refresh_rate
@@ -1057,12 +1055,34 @@ impl PlayerView {
         } else {
             None
         };
-        let _ = self.display_ctrl.sync_refresh_rate(hwnd, want_fps);
+
+        // Run display mode / HDR switching OFF the GPUI render frame so `WM_DISPLAYCHANGE` never
+        // stalls or blacks out the mid-frame swapchain, then immediately re-sync `video_hwnd` + repaint!
+        let ctrl = self.display_ctrl.clone();
+        let host = self.video_host();
+        let eng = self.engine();
+        let _ = std::thread::Builder::new()
+            .name("saker-disp-sync".into())
+            .spawn(move || {
+                let mut g = ctrl.lock();
+                let hdr_changed = g.sync_hdr_state(hwnd, want_hdr);
+                let rr_changed = g.sync_refresh_rate(hwnd, want_fps).is_some();
+                drop(g);
+                if hdr_changed || rr_changed {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if let Some(h) = host {
+                    h.sync_now();
+                }
+                if let Some(e) = eng {
+                    e.force_repaint();
+                }
+            });
     }
 
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.save_current_progress();
-        self.display_ctrl.restore_all();
+        self.display_ctrl.lock().restore_all();
         self.last_display_sync_key = (false, false, false, 0, false, false);
         self.ab_loop_ui = None;
         if let Some(eng) = self.engine() {
@@ -7161,7 +7181,7 @@ impl PlayerView {
                                     cx.listener(|this, _, _, cx| {
                                         this.config.auto_hdr_switch = !this.config.auto_hdr_switch;
                                         if !this.config.auto_hdr_switch {
-                                            let _ = this.display_ctrl.restore_hdr();
+                                            let _ = this.display_ctrl.lock().restore_hdr();
                                         }
                                         save_config(&this.config);
                                         cx.notify();
@@ -7184,7 +7204,7 @@ impl PlayerView {
                                         this.config.auto_refresh_rate =
                                             !this.config.auto_refresh_rate;
                                         if !this.config.auto_refresh_rate {
-                                            this.display_ctrl.restore_refresh_rate();
+                                            this.display_ctrl.lock().restore_refresh_rate();
                                         }
                                         save_config(&this.config);
                                         cx.notify();

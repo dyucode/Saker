@@ -86,10 +86,10 @@ use windows::{
                     DXGI_SAMPLE_DESC,
                 },
                 DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_MWA_NO_ALT_ENTER,
-                DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2,
-                IDXGISwapChain1, IDXGISwapChain3, IDXGISwapChain4,
+                DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
+                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter,
+                IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain3, IDXGISwapChain4,
             },
         },
         Media::MediaFoundation::{
@@ -321,6 +321,7 @@ pub struct RustVideoEngine {
     aspect_mode: Arc<AtomicU32>,
     rotation_quadrant: Arc<AtomicU32>,
     ab_loop: AbLoopSlot,
+    force_repaint_gen: Arc<AtomicU64>,
     metrics: Mutex<ProcessMetricsSampler>,
     video_thread_handle: Option<Thread>,
     video_thread: Option<JoinHandle<()>>,
@@ -399,6 +400,7 @@ impl RustVideoEngine {
         let aspect_mode = Arc::new(AtomicU32::new(0));
         let rotation_quadrant = Arc::new(AtomicU32::new(0));
         let ab_loop = Arc::new(Mutex::new(None));
+        let force_repaint_gen = Arc::new(AtomicU64::new(0));
 
         // Thread 1: Unified Single-Stream D3D11 Hardware Video + Interleaved Audio Demux/Decode/Flip Presenter
         let v_hot = hot.clone();
@@ -424,6 +426,7 @@ impl RustVideoEngine {
         let v_aspect = aspect_mode.clone();
         let v_rot = rotation_quadrant.clone();
         let v_ab = ab_loop.clone();
+        let v_repaint = force_repaint_gen.clone();
         let v_wake = wake_tx.clone();
         let video_thread = thread::Builder::new()
             .name("saker-rust-vdec".into())
@@ -454,6 +457,7 @@ impl RustVideoEngine {
                     &v_aspect,
                     &v_rot,
                     &v_ab,
+                    &v_repaint,
                     &v_wake,
                 );
             })
@@ -513,6 +517,7 @@ impl RustVideoEngine {
             aspect_mode,
             rotation_quadrant,
             ab_loop,
+            force_repaint_gen,
             metrics: Mutex::new(ProcessMetricsSampler::new()),
             video_thread_handle,
             video_thread,
@@ -796,6 +801,15 @@ impl RustVideoEngine {
         *g
     }
 
+    /// Forces an immediate swapchain HDR/size re-probe & frame repaint (prevents post-fullscreen or
+    /// post-mode-switch black screens even while paused!).
+    pub fn force_repaint(&self) {
+        self.force_repaint_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(th) = &self.video_thread_handle {
+            th.unpark();
+        }
+    }
+
     #[must_use]
     pub fn query_chapters(&self) -> Vec<ChapterItem> {
         self.cold.lock().chapters.clone()
@@ -1025,6 +1039,7 @@ struct D3d11FlipPresenter {
     active_super_res: ActiveSuperResKind,
     aspect_mode: u32,
     rotation_quadrant: u32,
+    allow_tearing: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -1132,6 +1147,12 @@ impl D3d11FlipPresenter {
                 DXGI_FORMAT_B8G8R8A8_UNORM
             };
 
+            let allow_tearing = crate::display_ctrl::probe_dxgi_vrr_supported();
+            let swap_flags = if allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+            } else {
+                0
+            };
             let (init_w, init_h) = query_hwnd_client_size(hwnd_ptr);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: init_w,
@@ -1147,7 +1168,7 @@ impl D3d11FlipPresenter {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: 0,
+                Flags: swap_flags,
             };
 
             let swapchain = factory2
@@ -1195,6 +1216,7 @@ impl D3d11FlipPresenter {
                 active_super_res: ActiveSuperResKind::None,
                 aspect_mode: 0,
                 rotation_quadrant: 0,
+                allow_tearing,
             })
         }
     }
@@ -1234,12 +1256,17 @@ impl D3d11FlipPresenter {
 
         self.intermediate_rt = None;
         self.direct_backbuf_vpov_supported = None;
+        let resize_flags = if self.allow_tearing {
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+        } else {
+            DXGI_SWAP_CHAIN_FLAG(0)
+        };
         // SAFETY: Releases bound views and resizes the 2-buffer Flip swapchain.
         unsafe {
             self.core.d3d_ctx.ClearState();
             if self
                 .swapchain
-                .ResizeBuffers(2, cw, ch, target_fmt, DXGI_SWAP_CHAIN_FLAG(0))
+                .ResizeBuffers(2, cw, ch, target_fmt, resize_flags)
                 .is_ok()
             {
                 self.swap_w = cw;
@@ -1676,10 +1703,12 @@ impl D3d11FlipPresenter {
                     &backbuffer,
                     opt_params,
                 ) {
-                    return self
-                        .swapchain
-                        .Present(sync_interval, DXGI_PRESENT_NONE)
-                        .is_ok();
+                    let present_flags = if sync_interval == 0 && self.allow_tearing {
+                        DXGI_PRESENT_ALLOW_TEARING
+                    } else {
+                        DXGI_PRESENT_NONE
+                    };
+                    return self.swapchain.Present(sync_interval, present_flags).is_ok();
                 }
             }
 
@@ -1902,9 +1931,12 @@ impl D3d11FlipPresenter {
             if !blt_ok {
                 return false;
             }
-            self.swapchain
-                .Present(sync_interval, DXGI_PRESENT_NONE)
-                .is_ok()
+            let present_flags = if sync_interval == 0 && self.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT_NONE
+            };
+            self.swapchain.Present(sync_interval, present_flags).is_ok()
         }
     }
 
@@ -2653,6 +2685,7 @@ fn video_decode_present_loop(
     aspect_mode: &Arc<AtomicU32>,
     rotation_quadrant: &Arc<AtomicU32>,
     ab_loop: &AbLoopSlot,
+    force_repaint_gen: &Arc<AtomicU64>,
     wake_tx: &Sender<WakeSignal>,
 ) {
     #[cfg(not(target_os = "windows"))]
@@ -2682,6 +2715,7 @@ fn video_decode_present_loop(
             aspect_mode,
             rotation_quadrant,
             ab_loop,
+            force_repaint_gen,
             wake_tx,
         );
     }
@@ -2798,6 +2832,7 @@ fn video_decode_present_loop(
             let mut last_valid_video_pts = start_pos;
             let mut prev_paused = hot.is_paused.load(Ordering::Acquire);
             let mut last_hq = hq_now;
+            let mut seen_repaint_gen = force_repaint_gen.load(Ordering::Acquire);
 
             // INSTANT FIRST-FRAME PRESENTATION ("秒开") + Exact Auto-Resume Alignment:
             // 1. Decode and `Present(0)` IDR Frame 0 immediately so the window lights up in ~160ms!
@@ -3141,8 +3176,18 @@ fn video_decode_present_loop(
                 let hq = hot.hq_mode.load(Ordering::Relaxed);
                 let cur_aspect = aspect_mode.load(Ordering::Relaxed);
                 let cur_rot = rotation_quadrant.load(Ordering::Relaxed);
-                let geom_changed =
-                    cur_aspect != pres.aspect_mode || cur_rot != pres.rotation_quadrant;
+                let cur_repaint = force_repaint_gen.load(Ordering::Acquire);
+                let repaint_requested = cur_repaint != seen_repaint_gen;
+                if repaint_requested {
+                    seen_repaint_gen = cur_repaint;
+                    // Force immediate `IDXGIOutput6` re-probe on next blit (e.g. after Auto-HDR toggle!)
+                    if let Some(past) = Instant::now().checked_sub(Duration::from_secs(10)) {
+                        pres.last_hdr_probe = past;
+                    }
+                }
+                let geom_changed = cur_aspect != pres.aspect_mode
+                    || cur_rot != pres.rotation_quadrant
+                    || repaint_requested;
                 pres.aspect_mode = cur_aspect;
                 pres.rotation_quadrant = cur_rot;
                 if paused {

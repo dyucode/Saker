@@ -2261,6 +2261,12 @@ impl MediaBackend {
         }
     }
 
+    pub fn force_repaint(&self) {
+        if let Self::RustVideo(e) = self {
+            e.force_repaint();
+        }
+    }
+
     pub fn step_frame(&self, forward: bool) {
         match self {
             Self::Mpv(e) => e.step_frame(forward),

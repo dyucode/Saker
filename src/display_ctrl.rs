@@ -14,16 +14,26 @@ use std::ffi::c_void;
 
 /// Pure integer-multiple refresh-rate selector (`0` OS calls; unit-tested!).
 ///
-/// Returns `None` if `current_hz` is ALREADY an exact integer multiple of `video_fps` (avoiding
-/// unnecessary black-screen mode switches on `120 Hz` / `144 Hz` monitors for `24 fps` movies!),
-/// or `Some(target_hz)` for the smoothest supported mode in `available_hz`.
+/// - On **VRR / G-Sync / `FreeSync` high-refresh displays (`current_hz >= 95 && vrr_capable`)**:
+///   returns `None` (**`0 ms` black screen!**) because VRR + `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`
+///   matches `24p / 50p / 60p` cadence dynamically without dropping the HDMI/DisplayPort link!
+/// - Returns `None` if `current_hz` is ALREADY an exact integer multiple of `video_fps` (avoiding
+///   unnecessary black-screen mode switches on `120 Hz` / `144 Hz` monitors for `24 fps` movies!).
+/// - On fixed `<= 75 Hz` TVs/monitors (e.g. `60 Hz` watching `23.976 fps`), returns `Some(target_hz)`.
 #[must_use]
-pub fn choose_best_refresh_hz(
+pub fn choose_best_refresh_hz_vrr(
     video_fps: f64,
     current_hz: u32,
     available_hz: &[u32],
+    vrr_capable: bool,
 ) -> Option<u32> {
     if !video_fps.is_finite() || !(15.0..=120.0).contains(&video_fps) || current_hz == 0 {
+        return None;
+    }
+
+    // High-refresh VRR monitors (`>= 95 Hz`, e.g. 100Hz/120Hz/144Hz/240Hz G-Sync/FreeSync):
+    // NEVER tear down the HDMI/DP link with `ChangeDisplaySettingsExW` (eliminates 1.5s blackouts!).
+    if vrr_capable && current_hz >= 95 {
         return None;
     }
 
@@ -75,6 +85,46 @@ pub fn choose_best_refresh_hz(
     }
 
     best.map(|(_, hz, _)| hz)
+}
+
+#[cfg(test)]
+#[must_use]
+pub fn choose_best_refresh_hz(
+    video_fps: f64,
+    current_hz: u32,
+    available_hz: &[u32],
+) -> Option<u32> {
+    choose_best_refresh_hz_vrr(video_fps, current_hz, available_hz, false)
+}
+
+/// Probes whether the GPU/OS supports Variable Refresh Rate (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`,
+/// true on modern NVIDIA RTX / AMD `FreeSync` / Intel Arc WDDM 2.x+ displays).
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn probe_dxgi_vrr_supported() -> bool {
+    use windows::{
+        Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_FEATURE_PRESENT_ALLOW_TEARING, IDXGIFactory1, IDXGIFactory5,
+        },
+        core::{BOOL, Interface},
+    };
+    // SAFETY: Standard read-only `IDXGIFactory5::CheckFeatureSupport` query.
+    unsafe {
+        let Ok(f1): Result<IDXGIFactory1, _> = CreateDXGIFactory1() else {
+            return false;
+        };
+        let Ok(f5) = f1.cast::<IDXGIFactory5>() else {
+            return false;
+        };
+        let mut allow = BOOL(0);
+        f5.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allow).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .is_ok()
+            && allow.as_bool()
+    }
 }
 
 /// Queries whether the specific monitor currently hosting `hwnd` has Windows HDR active
@@ -150,7 +200,7 @@ struct HdrTargetKey {
 #[cfg(target_os = "windows")]
 struct SavedRefreshMode {
     device_name: [u16; 32],
-    original_hz: u32,
+    original_mode: windows_sys::Win32::Graphics::Gdi::DEVMODEW,
     active_hz: u32,
 }
 
@@ -240,7 +290,13 @@ impl DisplayController {
             let dev_name = query_monitor_device_name(hwnd as *mut c_void)?;
             let cur_mode = query_current_devmode(&dev_name)?;
             let avail_hz = enumerate_matching_refresh_rates(&dev_name, &cur_mode);
-            let target_hz = choose_best_refresh_hz(fps, cur_mode.dmDisplayFrequency, &avail_hz)?;
+            let vrr_capable = probe_dxgi_vrr_supported();
+            let target_hz = choose_best_refresh_hz_vrr(
+                fps,
+                cur_mode.dmDisplayFrequency,
+                &avail_hz,
+                vrr_capable,
+            )?;
 
             if let Some(ref saved) = self.saved_refresh
                 && saved.device_name == dev_name
@@ -249,16 +305,16 @@ impl DisplayController {
                 return None;
             }
 
-            let orig_hz = self
+            let orig_mode = self
                 .saved_refresh
                 .as_ref()
                 .filter(|s| s.device_name == dev_name)
-                .map_or(cur_mode.dmDisplayFrequency, |s| s.original_hz);
+                .map_or(cur_mode, |s| s.original_mode);
 
             if apply_refresh_rate(&dev_name, cur_mode, target_hz) {
                 self.saved_refresh = Some(SavedRefreshMode {
                     device_name: dev_name,
-                    original_hz: orig_hz,
+                    original_mode: orig_mode,
                     active_hz: target_hz,
                 });
                 return Some(target_hz);
@@ -270,7 +326,7 @@ impl DisplayController {
     pub fn restore_refresh_rate(&mut self) {
         #[cfg(target_os = "windows")]
         if let Some(saved) = self.saved_refresh.take() {
-            restore_default_display_mode(&saved.device_name);
+            restore_exact_display_mode(&saved.device_name, saved.original_mode);
         }
     }
 
@@ -479,30 +535,39 @@ fn apply_refresh_rate(
     target_hz: u32,
 ) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
-        CDS_FULLSCREEN, ChangeDisplaySettingsExW, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY,
+        ChangeDisplaySettingsExW, DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
+        DM_PELSHEIGHT, DM_PELSWIDTH,
     };
-    mode.dmFields = DM_DISPLAYFREQUENCY;
+    mode.dmFields = DM_DISPLAYFREQUENCY | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
     mode.dmDisplayFrequency = target_hz;
-    // SAFETY: Applies a verified monitor refresh rate via `CDS_FULLSCREEN` (auto-reverted on process exit too!).
+    // SAFETY: Applies a verified transient refresh-rate change with `flags = 0` (avoids
+    // `CDS_FULLSCREEN` exclusive conflict with borderless D3D11 Flip windows!).
     unsafe {
         ChangeDisplaySettingsExW(
             device_name.as_ptr(),
             &raw const mode,
             std::ptr::null_mut(),
-            CDS_FULLSCREEN,
+            0,
             std::ptr::null(),
         ) == DISP_CHANGE_SUCCESSFUL
     }
 }
 
 #[cfg(target_os = "windows")]
-fn restore_default_display_mode(device_name: &[u16; 32]) {
-    use windows_sys::Win32::Graphics::Gdi::ChangeDisplaySettingsExW;
-    // SAFETY: Restores the monitor's registry default mode cleanly.
+fn restore_exact_display_mode(
+    device_name: &[u16; 32],
+    mut orig_mode: windows_sys::Win32::Graphics::Gdi::DEVMODEW,
+) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+    };
+    orig_mode.dmFields = DM_DISPLAYFREQUENCY | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+    // SAFETY: Restores the exact saved `DEVMODEW` for ONLY this monitor (avoids full multi-monitor
+    // desktop layout rebuild caused by passing `NULL`!).
     unsafe {
         let _ = ChangeDisplaySettingsExW(
             device_name.as_ptr(),
-            std::ptr::null(),
+            &raw const orig_mode,
             std::ptr::null_mut(),
             0,
             std::ptr::null(),
@@ -531,6 +596,12 @@ mod tests {
         // 25 fps PAL movie on 60 Hz monitor -> picks 50 Hz!
         if choose_best_refresh_hz(25.0, 60, &[24, 50, 60]) != Some(50) {
             return Err("expected 50Hz for 25fps on 60Hz display");
+        }
+        // High-refresh VRR display (e.g. 4K 100 Hz RTX G-Sync/FreeSync): MUST return None (0ms blackout!)
+        if choose_best_refresh_hz_vrr(59.94, 100, &[50, 60, 100], true).is_some()
+            || choose_best_refresh_hz_vrr(23.976, 100, &[24, 50, 60, 100], true).is_some()
+        {
+            return Err("VRR >= 95Hz display must stay in zero-blackout VRR mode!");
         }
         Ok(())
     }
