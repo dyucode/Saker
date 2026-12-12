@@ -159,7 +159,7 @@ unsafe impl Send for CoreAudioSink {}
 impl CoreAudioSink {
     /// Opens a live macOS `CoreAudio` `AudioQueue` output at `sample_rate` Hz stereo float32
     /// (or 48 kHz macOS system mix rate in shared mode so Saker's 32-Tap Kaiser Sinc NEON
-    /// resampler handles 96/192 kHz cleanly across AirPods, built-in speakers, and virtual audio).
+    /// resampler handles 96/192 kHz cleanly across `AirPods`, built-in speakers, and virtual audio).
     /// Returns `None` gracefully on headless hosts without an active audio output device.
     #[must_use]
     pub fn open(sample_rate: u32, exclusive: bool) -> Option<Self> {
