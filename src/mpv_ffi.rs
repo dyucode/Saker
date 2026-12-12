@@ -250,7 +250,7 @@ impl MpvLib {
             candidates.push(PathBuf::from("/opt/homebrew/lib/libmpv.dylib"));
             candidates.push(PathBuf::from("/usr/local/lib/libmpv.2.dylib"));
             candidates.push(PathBuf::from("libmpv.2.dylib"));
-            return candidates;
+            candidates
         }
         #[cfg(not(target_os = "macos"))]
         {

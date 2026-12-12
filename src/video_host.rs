@@ -507,6 +507,7 @@ impl NativeVideoHost {
     }
 
     #[cfg(not(target_os = "windows"))]
+    #[allow(clippy::unnecessary_wraps)]
     pub fn attach_to_gpui_window(ns_view_raw: isize) -> Result<Self, String> {
         Ok(Self {
             ns_view: ns_view_raw as i64,

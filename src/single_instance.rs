@@ -67,6 +67,7 @@ pub fn try_forward_to_running_instance(arg: Option<&str>) -> bool {
 }
 
 /// Spawns a background listener thread that forwards incoming file paths to the active GPUI window.
+#[cfg_attr(not(target_os = "windows"), allow(clippy::needless_pass_by_value))]
 pub fn spawn_listener(tx: Sender<String>) {
     #[cfg(target_os = "windows")]
     {

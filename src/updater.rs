@@ -1134,6 +1134,7 @@ impl Drop for WinSha256Hasher {
 struct WinSha256Hasher;
 
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::unused_self)]
 impl WinSha256Hasher {
     fn new() -> Result<Self, &'static str> {
         Err("Unsupported platform")
