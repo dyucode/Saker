@@ -1486,6 +1486,19 @@ pub fn format_local_stats_date() -> String {
             );
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(out) = std::process::Command::new("/bin/date")
+            .arg("+%a %b %d %Y %H:%M:%S GMT%z")
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
     "—".into()
 }
 

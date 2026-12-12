@@ -217,9 +217,13 @@ fn is_safe_installer_filename(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains("..")
-        && Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && Path::new(name).extension().is_some_and(|ext| {
+            if cfg!(target_os = "macos") {
+                ext.eq_ignore_ascii_case("dmg")
+            } else {
+                ext.eq_ignore_ascii_case("exe")
+            }
+        })
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))

@@ -2673,6 +2673,9 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 }
             }
             if drained > 0 {
+                if let Some(dth) = decode_th {
+                    dth.unpark();
+                }
                 last_popped_pts_secs = latest_pts_cell.get();
                 let delta_s = drained as f64 / f64::from(want_rate);
                 epoch_source_secs += delta_s;
