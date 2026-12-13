@@ -838,9 +838,17 @@ impl Drop for NativeVideoHost {
 }
 
 /// Brings a GPUI window to the foreground even before `NativeVideoHost` is lazily created.
+/// Uses the full Win32 activation sequence (`ShowWindow` -> `BringWindowToTop` -> `SetForegroundWindow`,
+/// with `AttachThreadInput` + Z-order nudge fallback) so files opened from Explorer or file dialogs
+/// never get stranded behind the previously active window.
 pub fn bring_hwnd_to_front(gpui_hwnd_raw: isize) {
     #[cfg(target_os = "windows")]
     {
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SW_SHOW,
+        };
+
         let hwnd = gpui_hwnd_raw as HWND;
         if hwnd.is_null() {
             return;
@@ -849,8 +857,44 @@ pub fn bring_hwnd_to_front(gpui_hwnd_raw: isize) {
         unsafe {
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
             }
-            let _ = SetForegroundWindow(hwnd);
+            let _ = BringWindowToTop(hwnd);
+            if SetForegroundWindow(hwnd) == 0 {
+                let fg_hwnd = GetForegroundWindow();
+                let fg_tid = if fg_hwnd.is_null() {
+                    0
+                } else {
+                    GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+                };
+                let cur_tid = GetCurrentThreadId();
+                let attached =
+                    fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+                }
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -1718,7 +1762,7 @@ impl InstantBootShell {
             use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 DispatchMessageW, GetMessageW, MSG, PostMessageW, PostQuitMessage, SetTimer,
-                TranslateMessage, WM_CLOSE, WM_TIMER, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+                TranslateMessage, WM_CLOSE, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
             };
 
             let hwnd_slot = Arc::new(std::sync::atomic::AtomicIsize::new(0));
@@ -1828,11 +1872,15 @@ impl InstantBootShell {
                         let x = wa_x + (wa_w - phys_w) / 2;
                         let y = wa_y + (wa_h - phys_h) / 2;
 
+                        // Use `WS_EX_NOACTIVATE` + `SW_SHOWNOACTIVATE` so the instant pre-window never
+                        // steals foreground activation onto this helper thread (which would cause
+                        // Windows to return focus to Explorer when `DestroyWindow` runs, hiding the
+                        // real GPUI window behind Explorer!).
                         let hwnd = CreateWindowExW(
-                            WS_EX_TOOLWINDOW,
+                            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                             class_name.as_ptr(),
                             title.as_ptr(),
-                            WS_POPUP | WS_VISIBLE,
+                            WS_POPUP,
                             x,
                             y,
                             phys_w,
@@ -1845,6 +1893,7 @@ impl InstantBootShell {
                         if hwnd.is_null() {
                             return;
                         }
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
                         // Apply Windows 11 rounded corners (DWMWCP_ROUND=2) & subtle dark border
                         let dwm = LoadLibraryW(

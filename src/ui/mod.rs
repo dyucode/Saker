@@ -363,6 +363,8 @@ pub struct PlayerView {
     album_focus_t: f32,
     music_pause_scale: f32,
     top_badges_until: Option<Instant>,
+    format_popup_until: Option<Instant>,
+    last_format_sig: String,
     play_pulse_at: Option<Instant>,
     chevron_pulse: Option<(i8, Instant)>,
     boot_flash_at: Option<Instant>,
@@ -447,6 +449,8 @@ impl PlayerView {
         if let Some(hwnd) = gpui_hwnd {
             // Route title-bar / drag-strip presses straight to native Win32 window moving.
             let _ = install_native_caption_drag(hwnd);
+            // Guarantee cold-launched Saker rises cleanly in front of Explorer / active apps.
+            bring_hwnd_to_front(hwnd);
         }
 
         let handles = SharedEngineHandles {
@@ -560,6 +564,8 @@ impl PlayerView {
             album_focus_t: 0.0,
             music_pause_scale: 1.0,
             top_badges_until: None,
+            format_popup_until: None,
+            last_format_sig: String::new(),
             play_pulse_at: None,
             chevron_pulse: None,
             boot_flash_at: Some(Instant::now()),
@@ -734,7 +740,9 @@ impl PlayerView {
                     if view.pending_audio_reprobe.is_some() {
                         return Some(150);
                     }
-                    let has_osd = view.osd.is_some() || view.top_badges_until.is_some();
+                    let has_osd = view.osd.is_some()
+                        || view.top_badges_until.is_some()
+                        || view.format_popup_until.is_some();
                     if !view.snapshot.has_media {
                         if has_osd { Some(250) } else { None }
                     } else if view.snapshot.is_paused {
@@ -973,6 +981,9 @@ impl PlayerView {
                                     // Flash HW+ / HDR10 / HQ top badges for 2.6s once video stream metadata is live!
                                     view.flash_top_badges();
                                 }
+                            }
+                            if view.maybe_trigger_format_popup() {
+                                changed = true;
                             }
 
                             if !hot_audio {
@@ -1530,6 +1541,8 @@ impl PlayerView {
         self.music_album_focus = false;
         self.album_focus_t = 0.0;
         self.top_badges_until = None;
+        self.format_popup_until = None;
+        self.last_format_sig.clear();
         self.is_dragging_seek = false;
         self.seek_drag_ratio = None;
         self.seek_hover_ratio = None;
@@ -2543,6 +2556,11 @@ impl PlayerView {
             if let Ok(Some(path)) = rx.recv().await {
                 let path_str = path.to_string_lossy().into_owned();
                 let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
+                    if let Some(host) = view.video_host() {
+                        host.bring_to_front();
+                    } else if let Some(hwnd) = view.gpui_hwnd {
+                        bring_hwnd_to_front(hwnd);
+                    }
                     view.open_media_path(&path_str, true, true, cx);
                 })
                 .await;
@@ -2821,6 +2839,133 @@ impl PlayerView {
         (rem_ms / 420.0).clamp(0.0, 1.0)
     }
 
+    fn active_audio_track_title(&self) -> Option<&str> {
+        self.tracks
+            .iter()
+            .find(|t| t.kind == "audio" && t.selected)
+            .map(|t| t.label.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn current_premium_badges(&self) -> Vec<crate::player::FormatBadge> {
+        self.snapshot
+            .detect_premium_badges(self.active_audio_track_title())
+    }
+
+    /// Triggers a 4.2s cinema-grade top-right format popup (`DOLBY VISION`, `DOLBY ATMOS`,
+    /// `HLG HDR`, `HDR10+`, `HDR10`, `TRUEHD`, `DTS:X`, `DTS-HD MA`, `DSD`, `HI-RES LOSSLESS`)
+    /// whenever a new media file's premium stream signature becomes active or the user switches tracks.
+    fn maybe_trigger_format_popup(&mut self) -> bool {
+        if !self.snapshot.has_media || self.snapshot.file_path.is_empty() {
+            return false;
+        }
+        let badges = self.current_premium_badges();
+        if badges.is_empty() {
+            return false;
+        }
+        let mut sig = String::with_capacity(self.snapshot.file_path.len() + 48);
+        sig.push_str(self.snapshot.file_path.as_ref());
+        for b in &badges {
+            sig.push('|');
+            sig.push_str(b.label.as_ref());
+            sig.push(':');
+            sig.push_str(b.detail.as_ref());
+        }
+        if sig == self.last_format_sig {
+            return false;
+        }
+        self.last_format_sig = sig;
+        self.format_popup_until = Some(Instant::now() + Duration::from_millis(4200));
+        let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
+        true
+    }
+
+    fn format_popup_alpha(&self) -> f32 {
+        let Some(until) = self.format_popup_until else {
+            return 0.0;
+        };
+        let now = Instant::now();
+        if now >= until {
+            return 0.0;
+        }
+        let rem_ms = until.duration_since(now).as_secs_f32() * 1000.0;
+        (rem_ms / 550.0).clamp(0.0, 1.0)
+    }
+
+    fn badge_palette(kind: crate::player::FormatBadgeKind) -> (u32, u32, u32) {
+        use crate::player::FormatBadgeKind;
+        // Returns (bg_rgba, border_rgba, text_rgb)
+        match kind {
+            FormatBadgeKind::DolbyVision => (0x1B10_2BE8, 0xA855_F7C8, 0xE9D5FF),
+            FormatBadgeKind::Hdr10Plus => (0x2419_08E8, 0xFFB5_47D0, 0xFFD080),
+            FormatBadgeKind::Hlg => (0x0A1C_2AE8, 0x38BD_F8C8, 0x7DD3FC),
+            FormatBadgeKind::Hdr10 => (0x2218_09E8, 0xFFB5_47B8, ACCENT_AMBER),
+            FormatBadgeKind::DolbyAtmos => (0x0C17_30E8, 0x60A5_FAD0, 0x93C5FD),
+            FormatBadgeKind::DolbyTrueHd | FormatBadgeKind::DolbyDigitalPlus => {
+                (0x0E16_28E8, 0x818C_F8B0, 0xC7D2FE)
+            }
+            FormatBadgeKind::DtsX | FormatBadgeKind::DtsHdMa => {
+                (0x1E15_0CE8, 0xFB92_3CB8, 0xFDBA74)
+            }
+            FormatBadgeKind::DolbyDigital | FormatBadgeKind::Dts => {
+                (0x1216_22E8, 0x94A3_B899, 0xE2E8F0)
+            }
+            FormatBadgeKind::Dsd | FormatBadgeKind::HiResLossless => {
+                (0x2118_08E8, 0xF59E_0BC8, 0xFCD34D)
+            }
+            FormatBadgeKind::Lossless => (0x0D1E_19E8, 0x34D3_9999, 0x6EE7B7),
+        }
+    }
+
+    fn render_format_popup_banner(&self, alpha: f32) -> impl IntoElement {
+        let badges = self.current_premium_badges();
+        div()
+            .absolute()
+            .top(px(52.0))
+            .right(px(20.0))
+            .opacity(alpha)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .children(badges.into_iter().map(|b| {
+                let (bg_c, border_c, text_c) = Self::badge_palette(b.kind);
+                div()
+                    .h(px(30.0))
+                    .px(px(11.0))
+                    .rounded(px(8.0))
+                    .bg(rgba(bg_c))
+                    .border_1()
+                    .border_color(rgba(border_c))
+                    .shadow(subtle_shadow())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(text_c)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(text_c))
+                            .child(b.label),
+                    )
+                    .when(!b.detail.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba(0xFFFF_FFB0))
+                                .child(b.detail),
+                        )
+                    })
+            }))
+    }
+
     fn target_video_chrome_alpha(&self) -> f32 {
         if self.show_chrome
             || self.snapshot.is_paused
@@ -2888,6 +3033,11 @@ impl PlayerView {
         }
         if let Some(until) = self.top_badges_until
             && until <= now + Duration::from_millis(450)
+        {
+            return true;
+        }
+        if let Some(until) = self.format_popup_until
+            && until <= now + Duration::from_millis(580)
         {
             return true;
         }
@@ -2990,6 +3140,15 @@ impl PlayerView {
                 self.top_badges_until = None;
                 changed = true;
             } else if until <= now + Duration::from_millis(450) {
+                changed = true;
+            }
+        }
+
+        if let Some(until) = self.format_popup_until {
+            if now >= until {
+                self.format_popup_until = None;
+                changed = true;
+            } else if until <= now + Duration::from_millis(580) {
                 changed = true;
             }
         }
@@ -4962,12 +5121,14 @@ impl Render for PlayerView {
             || self.active_popover != ActivePopover::None;
         let osd = self.osd.clone();
 
+        let format_popup_alpha = self.format_popup_alpha();
         let pure_fullscreen_mpo = has_media
             && !is_audio
             && window.is_fullscreen()
             && !show_video_chrome
             && !self.show_stats
             && self.osd.is_none()
+            && format_popup_alpha <= 0.01
             && self.active_sub_cues.is_empty();
 
         let move_listener = cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
@@ -5361,6 +5522,11 @@ impl Render for PlayerView {
             .when(self.active_popover == ActivePopover::Library, |el| {
                 el.child(self.render_library_modal(cx))
             })
+            // Cinema / Audiophile Premium Format Pop-up Banner (Dolby Vision / Atmos / HLG / HDR10+ / TrueHD / DTS-HD / DSD)
+            .when(
+                has_media && !self.is_pip && format_popup_alpha > 0.01,
+                |el| el.child(self.render_format_popup_banner(format_popup_alpha)),
+            )
             // Pinned Top-Center Amber Hold-to-Boost Capsule (`长按左键 / →` 瞬时倍速快进)
             .when(self.hold_boost_prev_speed.is_some(), |el| {
                 let boost_tenths = (self.hold_boost_active_speed * 10.0).round() as i32;

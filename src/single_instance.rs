@@ -17,6 +17,7 @@ use windows_sys::Win32::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
     },
+    UI::WindowsAndMessaging::AllowSetForegroundWindow,
 };
 
 #[cfg(target_os = "windows")]
@@ -47,7 +48,10 @@ pub fn try_forward_to_running_instance(arg: Option<&str>) -> bool {
         let payload = arg.unwrap_or("").as_bytes();
         let mut written: u32 = 0;
         // SAFETY: `handle` is a valid open write pipe handle; `payload` is valid for `payload.len()` bytes.
+        // Grant foreground activation permission (`ASFW_ANY = u32::MAX`) to the already-running Saker
+        // process so Explorer double-clicks bring Saker cleanly to the front instead of behind Explorer.
         unsafe {
+            let _ = AllowSetForegroundWindow(u32::MAX);
             let _ = WriteFile(
                 handle,
                 payload.as_ptr(),

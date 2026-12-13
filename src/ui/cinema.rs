@@ -96,79 +96,86 @@ impl PlayerView {
                                         .child(ch),
                                 )
                             })
-                            // Transient 2.6s Optical Telemetry Toast Badges (HW+ · HDR10 · HQ)
-                            // Appear ONLY on media load / HQ toggle, then dissolve cleanly to 0% clutter!
-                            .when(!self.is_pip && badge_alpha > 0.01, |row| {
-                                row.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .opacity(badge_alpha)
-                                        .when(self.snapshot.is_zero_copy(), |b| {
-                                            b.child(
-                                                div()
-                                                    .px(px(5.5))
-                                                    .h(px(18.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgba(0x0E12_1BD9))
-                                                    .border_1()
-                                                    .border_color(rgba(0x34D3_9966))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(3.5))
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(0x34D399))
-                                                    .child(icon(
-                                                        icons::HW_CHIP,
-                                                        11.0,
-                                                        rgb(0x34D399),
-                                                    ))
-                                                    .child("HW+"),
-                                            )
-                                        })
-                                        .when(self.snapshot.is_hdr(), |b| {
-                                            b.child(
-                                                div()
-                                                    .px(px(5.5))
-                                                    .h(px(18.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgba(0xFFB5_4722))
-                                                    .border_1()
-                                                    .border_color(rgba(0xFFB5_4780))
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(ACCENT_AMBER))
-                                                    .child("HDR10"),
-                                            )
-                                        })
-                                        .when(self.snapshot.hq_mode, |b| {
-                                            b.child(
-                                                div()
-                                                    .px(px(5.5))
-                                                    .h(px(18.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgba(0xFFB5_4722))
-                                                    .border_1()
-                                                    .border_color(rgba(0xFFB5_4780))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(3.0))
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(ACCENT_AMBER))
-                                                    .child(icon(
-                                                        icons::HQ_OPTICAL_ON,
-                                                        10.5,
-                                                        rgb(ACCENT_AMBER),
-                                                    ))
-                                                    .child("HQ"),
-                                            )
+                            // Persistent-on-hover Premium Format Pills (DOLBY VISION / HLG / HDR10+ / DOLBY ATMOS / TRUEHD / DTS-HD)
+                            // + transient HW+ / HQ optical pills on load.
+                            .when(!self.is_pip, |row| {
+                                let premium = self.current_premium_badges();
+                                row.when(!premium.is_empty(), |r| {
+                                    r.child(div().flex().items_center().gap(px(5.0)).children(
+                                        premium.into_iter().map(|b| {
+                                            let (bg_c, border_c, text_c) =
+                                                Self::badge_palette(b.kind);
+                                            div()
+                                                .px(px(6.0))
+                                                .h(px(18.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(bg_c))
+                                                .border_1()
+                                                .border_color(rgba(border_c))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(text_c))
+                                                .child(b.label)
                                         }),
-                                )
+                                    ))
+                                })
+                                .when(badge_alpha > 0.01, |r| {
+                                    r.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .opacity(badge_alpha)
+                                            .when(self.snapshot.is_zero_copy(), |b| {
+                                                b.child(
+                                                    div()
+                                                        .px(px(5.5))
+                                                        .h(px(18.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgba(0x0E12_1BD9))
+                                                        .border_1()
+                                                        .border_color(rgba(0x34D3_9966))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.5))
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(0x34D399))
+                                                        .child(icon(
+                                                            icons::HW_CHIP,
+                                                            11.0,
+                                                            rgb(0x34D399),
+                                                        ))
+                                                        .child("HW+"),
+                                                )
+                                            })
+                                            .when(self.snapshot.hq_mode, |b| {
+                                                b.child(
+                                                    div()
+                                                        .px(px(5.5))
+                                                        .h(px(18.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgba(0xFFB5_4722))
+                                                        .border_1()
+                                                        .border_color(rgba(0xFFB5_4780))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(ACCENT_AMBER))
+                                                        .child(icon(
+                                                            icons::HQ_OPTICAL_ON,
+                                                            10.5,
+                                                            rgb(ACCENT_AMBER),
+                                                        ))
+                                                        .child("HQ"),
+                                                )
+                                            }),
+                                    )
+                                })
                             }),
                     )
                     // Right: PiP exit pill + Caption cluster (STRICTLY OUTSIDE Drag!)
