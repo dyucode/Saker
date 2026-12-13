@@ -441,6 +441,29 @@ impl PlayerView {
                                     }),
                                 ))
                                 .child(self.setting_toggle_row(
+                                    "sw-force-swdec",
+                                    icons::HW_CHIP,
+                                    lang.tr(
+                                        "强制 CPU 软解 (兼容模式)",
+                                        "Force CPU Software Decode",
+                                    ),
+                                    lang.tr(
+                                        "绕过显卡硬解，用于排查老旧核显/驱动花屏或兼容极端封装",
+                                        "Bypasses GPU hwdec for legacy drivers or corrupted streams",
+                                    ),
+                                    cfg.force_software_decode,
+                                    cx.listener(|this, _, _, cx| {
+                                        let next = !this.config.force_software_decode;
+                                        this.config.force_software_decode = next;
+                                        if let Some(eng) = this.engine() {
+                                            eng.set_force_software_decode(next);
+                                        }
+                                        save_config(&this.config);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                                .child(self.setting_toggle_row(
                                     "sw-wasapi",
                                     icons::AUDIO_LINES,
                                     lang.tr(

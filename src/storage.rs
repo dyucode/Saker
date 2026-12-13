@@ -196,6 +196,8 @@ pub struct SakerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<UiLang>,
     pub hq_mode: bool,
+    /// Forces pure CPU software video decoding (`hwdec=no`) as a driver-crash/corruption escape hatch.
+    pub force_software_decode: bool,
     pub audio_exclusive: bool,
     pub display_resample: bool,
     pub auto_resume: bool,
@@ -248,6 +250,7 @@ impl Default for SakerConfig {
         Self {
             language: None,
             hq_mode: false,
+            force_software_decode: false,
             audio_exclusive: false,
             display_resample: false,
             auto_resume: true,

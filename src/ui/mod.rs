@@ -1240,7 +1240,10 @@ impl PlayerView {
         // Codec-aware HDMI Bitstream Passthrough: only route actual AC-3/E-AC-3/DTS/TrueHD
         // cinema audio tracks to `MpvEngine` for IEC-61937 AVR bitstreaming; keep AAC/Opus/FLAC
         // videos 100% on the Pure-Rust `RustVideoEngine` (`0` `libmpv-2.dll`, `~150 MB` RAM)!
+        let force_swdec =
+            self.config.force_software_decode || std::env::var_os("SAKER_FORCE_SWDEC").is_some();
         let want_rust_video = !force_mpv
+            && !force_swdec
             && !want_rust_audio
             && RustVideoEngine::can_play_pure_rust_with_config(path, self.config.hdmi_passthrough);
 

@@ -822,6 +822,8 @@ impl MpvEngine {
             lib.set_option_i64(handle, c"wid", wid);
 
             // Extreme-Performance Zero-Copy GPU Pipeline (D3D11 Flip on Windows; VideoToolbox + Metal/Vulkan on macOS)
+            let force_swdec =
+                cfg.force_software_decode || std::env::var_os("SAKER_FORCE_SWDEC").is_some();
             lib.set_option_cstr(handle, c"vo", c"gpu-next");
             #[cfg(target_os = "windows")]
             {
@@ -829,7 +831,15 @@ impl MpvEngine {
                 lib.set_option_cstr(handle, c"d3d11-flip", c"yes");
                 lib.set_option_cstr(handle, c"gpu-swapchain-depth", c"3");
                 lib.set_option_cstr(handle, c"d3d11-sync-interval", c"1");
-                lib.set_option_cstr(handle, c"hwdec", c"d3d11va,auto-safe");
+                lib.set_option_cstr(
+                    handle,
+                    c"hwdec",
+                    if force_swdec {
+                        c"no"
+                    } else {
+                        c"d3d11va,auto-safe"
+                    },
+                );
                 // 4 extra D3D11VA reference surfaces prevent surface-pool starvation during rapid scrubbing
                 // while saving ~50 MB VRAM on 4K 10-bit P010 streams vs 6 surfaces (and ~200 MB vs 12).
                 lib.set_option_cstr(handle, c"hwdec-extra-frames", c"4");
@@ -837,12 +847,24 @@ impl MpvEngine {
             }
             #[cfg(target_os = "macos")]
             {
-                lib.set_option_cstr(handle, c"hwdec", c"videotoolbox,auto-safe");
+                lib.set_option_cstr(
+                    handle,
+                    c"hwdec",
+                    if force_swdec {
+                        c"no"
+                    } else {
+                        c"videotoolbox,auto-safe"
+                    },
+                );
                 lib.set_option_cstr(handle, c"macos-title-bar-appearance", c"darkAqua");
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
-                lib.set_option_cstr(handle, c"hwdec", c"auto-safe");
+                lib.set_option_cstr(
+                    handle,
+                    c"hwdec",
+                    if force_swdec { c"no" } else { c"auto-safe" },
+                );
             }
             lib.set_option_cstr(handle, c"target-colorspace-hint", c"yes");
             lib.set_option_cstr(handle, c"gpu-shader-cache", c"yes");
@@ -866,7 +888,9 @@ impl MpvEngine {
             // auto-scales up to 192MiB/96MiB on NAS/SMB/HTTP streams in `load_file`)
             let (fwd_bytes, back_bytes, readahead_secs) =
                 query_optimal_demuxer_cache_for_path(None);
-            lib.set_option_cstr(handle, c"vd-lavc-threads", c"4");
+            // Auto-scale FFmpeg software decoder threads (`0` = auto by CPU core count) so 4-core
+            // low-end CPUs stay lean while 8-16 core CPUs unlock full 4K AV1/HEVC soft-decode headroom.
+            lib.set_option_cstr(handle, c"vd-lavc-threads", c"0");
             lib.set_option_cstr(handle, c"vd-lavc-dr", c"yes");
             lib.set_option_cstr(handle, c"cache", c"auto");
             lib.set_option_cstr(handle, c"stream-buffer-size", c"2MiB");
@@ -1822,6 +1846,19 @@ impl MpvEngine {
         set_display_keep_awake(!audio_only);
     }
 
+    pub fn set_force_software_decode(&self, on: bool) {
+        // SAFETY: Valid `mpv_handle`; switches `hwdec` live between hardware and pure CPU software decode.
+        unsafe {
+            #[cfg(target_os = "windows")]
+            let val = if on { c"no" } else { c"d3d11va,auto-safe" };
+            #[cfg(target_os = "macos")]
+            let val = if on { c"no" } else { c"videotoolbox,auto-safe" };
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            let val = if on { c"no" } else { c"auto-safe" };
+            self.lib.set_prop_cstr(self.handle.0, c"hwdec", val);
+        }
+    }
+
     pub fn toggle_hq_mode(&self) -> bool {
         let next = !self.hot.hq_mode.load(Ordering::Relaxed);
         self.hot.hq_mode.store(next, Ordering::Relaxed);
@@ -2512,6 +2549,12 @@ impl MediaBackend {
             Self::Mpv(e) => e.toggle_hq_mode(),
             Self::RustVideo(e) => e.toggle_hq_mode(),
             Self::RustAudio(_) => false,
+        }
+    }
+
+    pub fn set_force_software_decode(&self, on: bool) {
+        if let Self::Mpv(e) = self {
+            e.set_force_software_decode(on);
         }
     }
 
