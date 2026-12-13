@@ -893,7 +893,7 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"vd-lavc-threads", c"0");
             lib.set_option_cstr(handle, c"vd-lavc-dr", c"yes");
             lib.set_option_cstr(handle, c"cache", c"auto");
-            lib.set_option_cstr(handle, c"stream-buffer-size", c"2MiB");
+            lib.set_option_cstr(handle, c"stream-buffer-size", c"4MiB");
             lib.set_option_cstr(handle, c"cache-pause-initial", c"no");
             lib.set_option_cstr(handle, c"cache-pause-wait", c"0.15");
             lib.set_option_cstr(handle, c"demuxer-seekable-cache", c"yes");
@@ -1221,7 +1221,30 @@ impl MpvEngine {
                                 (OBS_VIDEO_W, MPV_FORMAT_INT64) => {
                                     // SAFETY: `MPV_FORMAT_INT64` carries a valid `i64` pointer.
                                     let w = unsafe { *prop.data.cast::<i64>() }.max(0) as u32;
-                                    ev_hot.video_width.store(w, Ordering::Relaxed);
+                                    let prev_w = ev_hot.video_width.swap(w, Ordering::Relaxed);
+                                    // 8K / 5K+ high-bitrate auto-boost: expand demuxer cache to
+                                    // 384MiB/128MiB for 200-400 Mbps GOPs and tighten DPB extra
+                                    // surfaces to 3 (~100 MB VRAM saved per 8K 10-bit surface!).
+                                    if w >= 5120 && prev_w < 5120 {
+                                        // SAFETY: `raw_handle` is a valid active `mpv_handle`.
+                                        unsafe {
+                                            ev_lib.set_prop_cstr(
+                                                raw_handle,
+                                                c"demuxer-max-bytes",
+                                                c"384MiB",
+                                            );
+                                            ev_lib.set_prop_cstr(
+                                                raw_handle,
+                                                c"demuxer-max-back-bytes",
+                                                c"128MiB",
+                                            );
+                                            ev_lib.set_prop_cstr(
+                                                raw_handle,
+                                                c"hwdec-extra-frames",
+                                                c"3",
+                                            );
+                                        }
+                                    }
                                 }
                                 (OBS_VIDEO_H, MPV_FORMAT_INT64) => {
                                     // SAFETY: `MPV_FORMAT_INT64` carries a valid `i64` pointer.

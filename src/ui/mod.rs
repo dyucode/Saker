@@ -980,10 +980,14 @@ impl PlayerView {
                                 if need_bind && !view.snapshot.file_path.is_empty() {
                                     view.thumb_bound_key =
                                         Some((view.snapshot.file_path.clone(), dur_u32));
-                                    view.thumbnailer.set_media(
-                                        &view.snapshot.file_path,
-                                        view.snapshot.duration,
-                                    );
+                                    // 8K / 5K+ NVDEC contention guard: keep 100% of hardware video
+                                    // decoder slots dedicated to primary 8K60 playback!
+                                    if view.snapshot.video_width < 5120 {
+                                        view.thumbnailer.set_media(
+                                            &view.snapshot.file_path,
+                                            view.snapshot.duration,
+                                        );
+                                    }
                                     // Flash HW+ / HDR10 / HQ top badges for 2.6s once video stream metadata is live!
                                     view.flash_top_badges();
                                 }

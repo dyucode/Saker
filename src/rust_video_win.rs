@@ -1130,10 +1130,16 @@ impl FastByteSource {
             return Ok(Self::Mmap { map, pos: 0 });
         }
         let file = std::fs::File::open(p)?;
-        // P1 #4: 2 × 512 KiB (1 MiB) dual sliding cache absorbs NAS SMB latency and gives
-        // 0-syscall backward/intra-GOP seeks (16x larger read blocks than MF's default 32 KB!).
+        // Scale dual sliding I/O window to 2 MiB (4 MiB total) for >2 GiB NAS 4K/8K high-bitrate
+        // streams (handles 200-400 Mbps SMB2 without syscall starvation), keeping small files at 512 KiB.
+        let file_len = file.metadata().map_or(0, |m| m.len());
+        let slot_bytes = if file_len >= 2 * 1024 * 1024 * 1024 {
+            2 * 1024 * 1024
+        } else {
+            512 * 1024
+        };
         let pp =
-            crate::rust_demux::PingPongReader::with_capacity_and_cancel(file, 512 * 1024, None)?;
+            crate::rust_demux::PingPongReader::with_capacity_and_cancel(file, slot_bytes, None)?;
         Ok(Self::PingPong(pp))
     }
 
