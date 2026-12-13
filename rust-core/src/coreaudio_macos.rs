@@ -277,6 +277,7 @@ impl CoreAudioSink {
 
     /// Pushes interleaved stereo `[f32; 2]` frames into the wait-free `CoreAudio` ring.
     #[inline]
+    #[must_use]
     pub fn push_stereo_frames(&self, frames: &[[f32; 2]]) -> usize {
         self.shared.ring.push_slice(frames)
     }
