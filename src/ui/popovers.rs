@@ -379,13 +379,13 @@ impl PlayerView {
         let win_h = f32::from(vp.height).max(240.0);
         let win_w = f32::from(vp.width).max(320.0);
         let base_font_px =
-            (win_h * 0.033 * self.config.sub_scale.clamp(0.5, 2.0)).clamp(13.0, 54.0);
+            (win_h * 0.033 * self.config.sub_scale.clamp(0.45, 2.0)).clamp(12.0, 54.0);
         let base_bottom_margin = if show_video_chrome {
-            if self.is_pip { 78.0 } else { 116.0 }
+            if self.is_pip { 56.0 } else { 72.0 }
         } else if self.is_pip {
-            16.0
+            10.0
         } else {
-            36.0
+            8.0
         };
         let sub_pos_offset = ((100 - self.config.sub_pos.clamp(50, 120)) as f32) * (win_h * 0.008);
         let bottom_margin = (base_bottom_margin + sub_pos_offset).clamp(6.0, win_h * 0.75);
@@ -972,7 +972,7 @@ impl PlayerView {
                         )
                     }),
             )
-            // Subtitle Size Preset Row: Small / Medium / Large (synced with `sub_scale` + persisted!)
+            // Auto Letterbox-Fit Row (auto-scales 2 lines into bottom black bar, or manual override)
             .child(
                 div()
                     .my(px(7.0))
@@ -980,6 +980,84 @@ impl PlayerView {
                     .h(px(1.0))
                     .bg(rgba(0xFFFF_FF14)),
             )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(lang.tr("黑边自动适配", "Auto-Fit Black Bar")),
+                    )
+                    .child({
+                        let auto_on = self.config.sub_auto_fit;
+                        div()
+                            .id("sub-auto-fit-toggle")
+                            .cursor_pointer()
+                            .h(px(24.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(if auto_on {
+                                rgba(0xFFB5_4722)
+                            } else {
+                                rgba(0xFFFF_FF0C)
+                            })
+                            .border_1()
+                            .border_color(if auto_on {
+                                rgba(0xFFB5_4780)
+                            } else {
+                                rgba(0x0000_0000)
+                            })
+                            .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(if auto_on {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if auto_on {
+                                rgb(ACCENT_AMBER)
+                            } else {
+                                rgb(TEXT_SECONDARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let next = !this.config.sub_auto_fit;
+                                    this.config.sub_auto_fit = next;
+                                    if next {
+                                        this.apply_auto_subtitle_fit();
+                                    }
+                                    save_config(&this.config);
+                                    let msg = if next {
+                                        this.config
+                                            .lang()
+                                            .tr("字幕：自动适配黑边", "Subtitles: Auto-Fit Black Bar")
+                                    } else {
+                                        this.config
+                                            .lang()
+                                            .tr("字幕：手动调节模式", "Subtitles: Manual Mode")
+                                    };
+                                    this.show_osd(icons::SUBTITLES, msg, cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if auto_on {
+                                lang.tr("自动（已开启）", "Auto (On)")
+                            } else {
+                                lang.tr("手动（点此自动）", "Manual")
+                            })
+                    }),
+            )
+            // Subtitle Size Preset + Fine-Tune Row (Small / Medium / Large + -/+, switches to Manual)
             .child(
                 div()
                     .px(px(8.0))
@@ -994,72 +1072,156 @@ impl PlayerView {
                             .child(lang.tr("字幕大小", "Subtitle Size")),
                     )
                     .child(
-                        div().flex().items_center().gap(px(4.0)).children(
-                            [
-                                (0_usize, 0.78_f32, lang.tr("小", "Small")),
-                                (1_usize, 1.00_f32, lang.tr("中", "Medium")),
-                                (2_usize, 1.30_f32, lang.tr("大", "Large")),
-                            ]
-                            .into_iter()
-                            .map(|(idx, preset_scale, label)| {
-                                let cur_s = self.config.sub_scale;
-                                let active = match idx {
-                                    0 => cur_s < 0.89,
-                                    1 => (0.89..=1.14).contains(&cur_s),
-                                    _ => cur_s > 1.14,
-                                };
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
                                 div()
-                                    .id(("sub-size-preset", idx))
+                                    .id("sub-size-minus")
                                     .cursor_pointer()
                                     .h(px(24.0))
-                                    .px(px(10.0))
+                                    .px(px(7.0))
                                     .rounded(px(6.0))
-                                    .bg(if active {
-                                        rgba(0xFFFF_FF1F)
-                                    } else {
-                                        rgba(0xFFFF_FF0C)
-                                    })
-                                    .border_1()
-                                    .border_color(if active {
-                                        rgba(0xFFB5_4766)
-                                    } else {
-                                        rgba(0x0000_0000)
-                                    })
+                                    .bg(rgba(0xFFFF_FF0C))
                                     .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.5))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if active {
-                                        rgb(ACCENT_AMBER)
-                                    } else {
-                                        rgb(TEXT_SECONDARY)
-                                    })
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(TEXT_SECONDARY))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.config.sub_scale = preset_scale;
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = (this.config.sub_scale - 0.05).clamp(0.45, 2.0);
+                                            this.config.sub_auto_fit = false;
+                                            this.config.sub_scale = next;
                                             save_config(&this.config);
                                             if let Some(eng) = this.engine() {
-                                                eng.set_sub_scale(preset_scale);
+                                                eng.set_sub_scale(next);
                                             }
-                                            let msg = format!(
-                                                "{}: {label}",
-                                                this.config.lang().tr("字幕大小", "Subtitle")
+                                            this.show_osd(
+                                                icons::SUBTITLES,
+                                                format!(
+                                                    "{}: {:.0}%",
+                                                    this.config.lang().tr("字幕大小", "Subtitle"),
+                                                    next * 100.0
+                                                ),
+                                                cx,
                                             );
-                                            this.show_osd(icons::SUBTITLES, msg, cx);
                                             cx.notify();
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(label)
-                            }),
-                        ),
+                                    .child("-"),
+                            )
+                            .children(
+                                [
+                                    (0_usize, 0.66_f32, lang.tr("小", "S")),
+                                    (1_usize, 0.86_f32, lang.tr("中", "M")),
+                                    (2_usize, 1.15_f32, lang.tr("大", "L")),
+                                ]
+                                .into_iter()
+                                .map(|(idx, preset_scale, label)| {
+                                    let cur_s = self.config.sub_scale;
+                                    let active = !self.config.sub_auto_fit
+                                        && match idx {
+                                            0 => cur_s < 0.76,
+                                            1 => (0.76..=1.00).contains(&cur_s),
+                                            _ => cur_s > 1.00,
+                                        };
+                                    div()
+                                        .id(("sub-size-preset", idx))
+                                        .cursor_pointer()
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(if active {
+                                            rgba(0xFFFF_FF1F)
+                                        } else {
+                                            rgba(0xFFFF_FF0C)
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            rgba(0xFFB5_4766)
+                                        } else {
+                                            rgba(0x0000_0000)
+                                        })
+                                        .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.5))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active {
+                                            rgb(ACCENT_AMBER)
+                                        } else {
+                                            rgb(TEXT_SECONDARY)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.config.sub_auto_fit = false;
+                                                this.config.sub_scale = preset_scale;
+                                                save_config(&this.config);
+                                                if let Some(eng) = this.engine() {
+                                                    eng.set_sub_scale(preset_scale);
+                                                }
+                                                let msg = format!(
+                                                    "{}: {label}",
+                                                    this.config.lang().tr("字幕大小", "Subtitle")
+                                                );
+                                                this.show_osd(icons::SUBTITLES, msg, cx);
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(label)
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("sub-size-plus")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xFFFF_FF0C))
+                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = (this.config.sub_scale + 0.05).clamp(0.45, 2.0);
+                                            this.config.sub_auto_fit = false;
+                                            this.config.sub_scale = next;
+                                            save_config(&this.config);
+                                            if let Some(eng) = this.engine() {
+                                                eng.set_sub_scale(next);
+                                            }
+                                            this.show_osd(
+                                                icons::SUBTITLES,
+                                                format!(
+                                                    "{}: {:.0}%",
+                                                    this.config.lang().tr("字幕大小", "Subtitle"),
+                                                    next * 100.0
+                                                ),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+"),
+                            ),
                     ),
             )
             // Subtitle Vertical Position Row: Up / Reset (%) / Down / Black-Bar Preset (108%)
@@ -1102,6 +1264,7 @@ impl PlayerView {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             let next = (this.config.sub_pos - 2).clamp(50, 120);
+                                            this.config.sub_auto_fit = false;
                                             this.config.sub_pos = next;
                                             save_config(&this.config);
                                             if let Some(eng) = this.engine() {
@@ -1193,6 +1356,7 @@ impl PlayerView {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             let next = (this.config.sub_pos + 2).clamp(50, 120);
+                                            this.config.sub_auto_fit = false;
                                             this.config.sub_pos = next;
                                             save_config(&this.config);
                                             if let Some(eng) = this.engine() {

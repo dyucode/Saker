@@ -213,7 +213,11 @@ pub struct SakerConfig {
     /// Automatically switches monitor refresh rate in fullscreen to an exact integer multiple of
     /// video FPS (`23.976 / 24 / 25 / 50 / 59.94 Hz`) to eliminate 3:2 pulldown judder!
     pub auto_refresh_rate: bool,
-    /// Subtitle font scale multiplier (`0.50 .. 2.00`, default `1.00`), synced across both
+    /// Automatically calculates subtitle font scale & bottom margin whenever subtitles load so
+    /// 2-line CJK/English subtitles fit cleanly inside the bottom black letterbox bar without
+    /// overlapping the video picture. Automatically turns off if the user manually tweaks size/pos.
+    pub sub_auto_fit: bool,
+    /// Subtitle font scale multiplier (`0.45 .. 2.00`, default `0.78`), synced across both
     /// pure-Rust DirectWrite subtitles and `libmpv`.
     pub sub_scale: f32,
     /// Subtitle vertical position percentage (`50 ..= 120`, default `100`): `< 100` moves up,
@@ -259,7 +263,8 @@ impl Default for SakerConfig {
             auto_hdr_switch: true,
             hdmi_passthrough: false,
             auto_refresh_rate: false,
-            sub_scale: 1.0,
+            sub_auto_fit: true,
+            sub_scale: 0.78,
             sub_pos: 100,
             replay_gain: crate::audio_dsp::ReplayGainMode::Track,
             peq: crate::audio_dsp::PeqConfig::flat(),

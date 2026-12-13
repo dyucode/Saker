@@ -964,6 +964,8 @@ impl PlayerView {
                                     }
                                     // Flash HW+ / HDR10 / HQ top badges for 2.6s once video stream metadata is live!
                                     view.flash_top_badges();
+                                    // Auto-fit 2-line subtitles cleanly inside the bottom black letterbox bar
+                                    view.apply_auto_subtitle_fit();
                                 }
                             }
                             // Refresh real display HDR & audio hardware mix capabilities ONLY on
@@ -1309,6 +1311,29 @@ impl PlayerView {
     }
 
     /// Lifts subtitles above the floating Video OSC when visible, and settles them cleanly when hidden.
+    /// When `sub_auto_fit` is enabled, automatically sizes & positions subtitles so 2 lines sit
+    /// cleanly inside the bottom black letterbox bar without overlapping the video picture.
+    pub(super) fn apply_auto_subtitle_fit(&mut self) {
+        if !self.config.sub_auto_fit || !self.snapshot.has_media || self.snapshot.is_audio_only {
+            return;
+        }
+        let (scale, pos, margin_y) = crate::player::compute_auto_letterbox_subtitle(
+            1920.0,
+            1080.0,
+            self.snapshot.video_width,
+            self.snapshot.video_height,
+        );
+        self.config.sub_scale = scale;
+        self.config.sub_pos = pos;
+        if let Some(eng) = self.engine() {
+            eng.set_sub_scale(scale);
+            eng.set_sub_pos(pos);
+            if !self.last_sub_margin_lifted {
+                eng.set_sub_margin_y(margin_y);
+            }
+        }
+    }
+
     fn sync_subtitle_margin(&mut self) {
         if self.snapshot.has_media && !self.snapshot.is_audio_only {
             let lifted = self.show_chrome
@@ -1318,7 +1343,7 @@ impl PlayerView {
             if lifted != self.last_sub_margin_lifted {
                 self.last_sub_margin_lifted = lifted;
                 if let Some(eng) = self.engine() {
-                    eng.set_sub_margin_y(if lifted { 112 } else { 36 });
+                    eng.set_sub_margin_y(if lifted { 72 } else { 8 });
                 }
             }
         }

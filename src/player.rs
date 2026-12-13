@@ -774,6 +774,39 @@ fn should_allow_display_resample() -> bool {
     }
 }
 
+/// Computes cinema-calibrated `(sub_scale, sub_pos, bottom_margin_y)` so 2-line CJK/English
+/// subtitles sit cleanly inside the bottom black letterbox bar without overlapping the picture.
+#[must_use]
+pub fn compute_auto_letterbox_subtitle(
+    win_w: f32,
+    win_h: f32,
+    vid_w: u32,
+    vid_h: u32,
+) -> (f32, i32, i64) {
+    let win_ar = if win_h > 1.0 {
+        win_w / win_h
+    } else {
+        16.0 / 9.0
+    };
+    let vid_ar = if vid_w > 0 && vid_h > 0 {
+        vid_w as f32 / vid_h as f32
+    } else {
+        16.0 / 9.0
+    };
+    // True cropped widescreen (e.g. 3840x1600 on 16:9) has exact geometric letterbox bar;
+    // UHD Blu-ray 3840x2160 often bakes 2.39:1 bars (~12.5% bottom bar) into the 16:9 frame.
+    let bar_frac = if vid_ar > win_ar + 0.05 {
+        ((1.0 - win_ar / vid_ar) * 0.5).clamp(0.08, 0.22)
+    } else {
+        0.125
+    };
+    // Two CJK lines at `sub-font-size=38, sub-scale=1.0` occupy ~13.5% of 720p virtual height.
+    // Targeting 72% of the bottom black bar leaves crisp breathing room below the active picture!
+    let auto_scale = ((bar_frac * 0.72) / 0.135).clamp(0.50, 0.85);
+    let rounded_scale = (auto_scale * 50.0).round() / 50.0;
+    (rounded_scale, 100, 8)
+}
+
 pub struct MpvEngine {
     lib: Arc<MpvLib>,
     handle: SendPtr,
@@ -960,7 +993,7 @@ impl MpvEngine {
             );
             lib.set_option_cstr(handle, c"sub-font", c"Noto Sans SC");
             lib.set_option_cstr(handle, c"sub-font-size", c"38");
-            let sub_scale_s = format!("{:.2}", cfg.sub_scale.clamp(0.5, 2.0));
+            let sub_scale_s = format!("{:.2}", cfg.sub_scale.clamp(0.45, 2.0));
             lib.set_option(handle, "sub-scale", &sub_scale_s);
             lib.set_option_cstr(handle, c"sub-use-margins", c"yes");
             lib.set_option_cstr(handle, c"sub-ass-force-margins", c"yes");
@@ -971,7 +1004,7 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"sub-border-size", c"2.0");
             lib.set_option_cstr(handle, c"sub-shadow-offset", c"1.5");
             lib.set_option_cstr(handle, c"sub-shadow-color", c"#99000000");
-            lib.set_option_cstr(handle, c"sub-margin-y", c"36");
+            lib.set_option_cstr(handle, c"sub-margin-y", c"8");
             lib.set_option_cstr(handle, c"slang", c"zh,zh-CN,chi,zho,chs,sc,en");
             lib.set_option_cstr(handle, c"alang", c"zh,zh-CN,chi,zho,jpn,ja,en");
             lib.set_option_cstr(handle, c"volume-max", c"150");
@@ -2034,7 +2067,7 @@ impl MpvEngine {
     }
 
     pub fn set_sub_scale(&self, scale: f32) {
-        let clamped = f64::from(scale.clamp(0.5, 2.0));
+        let clamped = f64::from(scale.clamp(0.45, 2.0));
         // SAFETY: Valid `mpv_handle`; zero-allocation async property write.
         unsafe {
             self.lib
@@ -3696,6 +3729,25 @@ mod tests {
 
         if !snap.has_media || pos_later <= pos_after + 0.3 {
             return Err("Live 4K playback stalled or died after toggling settings!");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_auto_letterbox_subtitle_fits_two_lines_in_black_bar() -> Result<(), &'static str> {
+        // 1. 2.39:1 cropped widescreen (3840x1600) on 16:9 (1920x1080) -> bottom bar ~12.9%
+        let (scale_wide, pos_wide, margin_wide) =
+            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 1600);
+        if !(0.60..=0.74).contains(&scale_wide) || pos_wide != 100 || margin_wide != 8 {
+            return Err(
+                "2.39:1 widescreen auto subtitle scale should fit 2 lines inside black bar",
+            );
+        }
+        // 2. 16:9 UHD Blu-ray with baked-in black bars (3840x2160) on 16:9 -> bottom bar ~12.5%
+        let (scale_bd, pos_bd, margin_bd) =
+            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 2160);
+        if !(0.60..=0.72).contains(&scale_bd) || pos_bd != 100 || margin_bd != 8 {
+            return Err("UHD Blu-ray 16:9 auto subtitle scale should fit 2 lines inside black bar");
         }
         Ok(())
     }
