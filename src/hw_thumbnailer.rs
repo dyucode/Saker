@@ -4,6 +4,10 @@
 //!
 //! TODO(macos): Implement hardware keyframe thumbnails via `AVAssetImageGenerator` / `VideoToolbox`.
 
+use gpui::RenderImage;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
 pub struct D3d11HwThumbContext;
 
 impl D3d11HwThumbContext {
@@ -20,7 +24,13 @@ impl D3d11HwThumbContext {
     }
 
     #[must_use]
-    pub fn capture_at(&mut self, _secs: f64, _out_w: u32, _out_h: u32) -> Option<Vec<u8>> {
+    pub fn capture_at(
+        &mut self,
+        _target_t: f64,
+        _current_gen: u64,
+        _active_gen: &AtomicU64,
+        _shutdown: &AtomicBool,
+    ) -> Option<Arc<RenderImage>> {
         None
     }
 }
