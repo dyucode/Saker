@@ -3,7 +3,7 @@
 //! macOS Display Controller Skeleton (`macos-native` branch).
 //!
 //! Keeps the pure integer-multiple refresh-rate math (`choose_best_refresh_hz_vrr`) and leaves
-//! clean hooks for native macOS `NSScreen` EDR (HDR) & `CGDisplayCopyAllDisplayModes` ProMotion.
+//! clean hooks for native macOS `NSScreen` EDR (HDR) & `CGDisplayCopyAllDisplayModes` (`ProMotion`).
 
 /// Pure integer-multiple refresh-rate selector (`0` OS calls; unit-tested!).
 #[must_use]
@@ -120,15 +120,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refresh_rate_selector_prefers_integer_multiples() {
-        assert_eq!(
-            choose_best_refresh_hz(23.976, 60, &[24, 50, 60, 120]),
-            Some(120)
-        );
-        assert_eq!(choose_best_refresh_hz(23.976, 120, &[24, 60, 120]), None);
-        assert_eq!(
-            choose_best_refresh_hz_vrr(23.976, 120, &[24, 60, 120], true),
-            None
-        );
+    fn refresh_rate_selector_prefers_integer_multiples() -> Result<(), &'static str> {
+        if choose_best_refresh_hz(23.976, 60, &[24, 50, 60, 120]) != Some(120) {
+            return Err("expected 120 Hz integer multiple for 23.976 fps");
+        }
+        if choose_best_refresh_hz(23.976, 120, &[24, 60, 120]).is_some() {
+            return Err("already on 120 Hz clean multiple; should not switch");
+        }
+        if choose_best_refresh_hz_vrr(23.976, 120, &[24, 60, 120], true).is_some() {
+            return Err("VRR >= 95 Hz should never trigger mode switch");
+        }
+        Ok(())
     }
 }

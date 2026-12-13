@@ -1,3 +1,5 @@
+#![allow(dead_code, clippy::missing_const_for_fn)]
+
 //! macOS Single-Instance / Finder Open-With Integration Skeleton (`macos-native` branch).
 //!
 //! TODO(macos): Wire `NSApplicationDelegate::application(_:open:)` to forward files opened from
