@@ -2605,8 +2605,16 @@ fn probe_mkv_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool 
                     &mut audio_tracks,
                     &mut sub_tracks,
                 );
+                parsed_tracks = true;
             }
         }
+    }
+
+    // Fail-safe: if `ID_TRACKS` could not be located inside the header/SeekHead window
+    // (e.g. 50+ stream Blu-ray Remux with large Attachments before Tracks), route safely
+    // to `MpvEngine` instead of assuming Media Foundation can decode the audio!
+    if !parsed_tracks {
+        return true;
     }
 
     sub_tracks

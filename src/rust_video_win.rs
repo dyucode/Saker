@@ -1766,6 +1766,12 @@ impl D3d11FlipPresenter {
                     }
                 } else {
                     let _ = reader.SetStreamSelection(aidx, false);
+                    // Fail-safe: file HAS an audio stream (e.g. TrueHD Atmos / DTS-HD MA)
+                    // that Media Foundation cannot decode — fall back cleanly to `MpvEngine`
+                    // instead of ever playing a movie silently!
+                    return Err(format!(
+                        "Unsupported MF audio codec ({audio_codec}); falling back to MpvEngine"
+                    ));
                 }
             }
 
