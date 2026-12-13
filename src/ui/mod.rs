@@ -409,6 +409,7 @@ pub struct PlayerView {
     seek_settle_target: Option<(f64, Instant)>,
     post_seek_quiet_until: Option<Instant>,
     is_dragging_volume: bool,
+    vol_hovered: bool,
 
     // Bluetooth / USB / HDMI audio hot-plug auto-recovery (0-polling, event-driven)
     last_audio_hotplug_gen: u64,
@@ -604,6 +605,7 @@ impl PlayerView {
             seek_settle_target: None,
             post_seek_quiet_until: None,
             is_dragging_volume: false,
+            vol_hovered: false,
             last_audio_hotplug_gen: crate::video_host::device_change_gen(),
             last_default_audio_endpoint: None,
             pending_audio_reprobe: None,
@@ -3169,11 +3171,10 @@ impl PlayerView {
                     .w(px(sz))
                     .h(px(sz))
                     .rounded(px(sz * 0.5))
-                    .bg(rgb(ACCENT_AMBER))
-                    .hover(|st| st.bg(rgb(0xFFC46B)))
+                    .bg(rgba(0xFFB5_4728))
+                    .hover(|st| st.bg(rgba(0xFFB5_4748)).border_color(rgb(ACCENT_AMBER)))
                     .border_1()
-                    .border_color(rgba(0xFFE2_A8B8))
-                    .shadow(subtle_shadow())
+                    .border_color(rgba(0xFFB5_4799))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -3188,7 +3189,7 @@ impl PlayerView {
                     .child(icon(
                         if is_paused { icons::PLAY } else { icons::PAUSE },
                         ic_sz,
-                        rgb(ACCENT_INK),
+                        rgb(TEXT_PRIMARY),
                     )),
             )
     }

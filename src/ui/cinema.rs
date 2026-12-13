@@ -251,24 +251,16 @@ impl PlayerView {
         let seek_track_w =
             (dock_w - 2.0 * (1.0 + VIDEO_OSC_PAD_X + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP)).max(80.0);
 
-        // Scheme C: Solid Amber Inversion for active secondary buttons (`Subtitles`, `Chapters`, `PiP`, `FS`)
+        // Proposal A: Minimalist optical active indicator (amber icon + 4px glowing dot, zero loud squares!)
         let ib = |id: &'static str, path: &'static str, sz: f32, active: bool| {
             div()
                 .id(id)
+                .relative()
                 .cursor_pointer()
-                .w(px(32.0))
-                .h(px(32.0))
+                .w(px(34.0))
+                .h(px(34.0))
                 .rounded(px(8.0))
-                .when(active, |st| {
-                    st.bg(rgb(ACCENT_AMBER)).shadow(subtle_shadow())
-                })
-                .hover(|st| {
-                    if active {
-                        st.bg(rgb(0xFFC46B))
-                    } else {
-                        st.bg(rgba(0xFFFF_FF18))
-                    }
-                })
+                .hover(|st| st.bg(rgba(0xFFFF_FF14)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -276,24 +268,42 @@ impl PlayerView {
                     path,
                     sz,
                     if active {
-                        rgb(ACCENT_INK)
+                        rgb(ACCENT_AMBER)
                     } else {
-                        rgba(0xFFFF_FFE0)
+                        rgba(0xFFFF_FFD9)
                     },
                 ))
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(2.5))
+                            .w(px(4.0))
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(ACCENT_AMBER)),
+                    )
+                })
         };
+
+        let show_vol_track = self.vol_hovered || self.is_dragging_volume;
 
         div()
             .absolute()
-            .bottom(px(-12.0 * (1.0 - self.chrome_alpha)))
+            .bottom(px(-10.0 * (1.0 - self.chrome_alpha)))
             .left_0()
             .right_0()
-            .h(px(if self.is_pip { 108.0 } else { 138.0 }))
+            .h(px(if self.is_pip { 104.0 } else { 148.0 }))
             .opacity(self.chrome_alpha)
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgba(0x080A_0F00), 0.0),
+                linear_color_stop(rgba(0x080A_0FE0), 1.0),
+            ))
             .flex()
             .items_end()
             .justify_center()
-            .pb(px(if self.is_pip { 12.0 } else { 20.0 }))
+            .pb(px(if self.is_pip { 10.0 } else { 16.0 }))
             .child(
                 div()
                     .id("video-osc-capsule")
@@ -301,16 +311,11 @@ impl PlayerView {
                     .relative()
                     .w(px(dock_w))
                     .px(px(if self.is_pip { 12.0 } else { VIDEO_OSC_PAD_X }))
-                    .pt(px(10.0))
-                    .pb(px(12.0))
-                    .rounded(px(12.0))
-                    .bg(rgba(GLASS_OBSIDIAN))
-                    .border_1()
-                    .border_color(rgba(GLASS_BORDER))
-                    .shadow(elevated_shadow())
+                    .pt(px(8.0))
+                    .pb(px(4.0))
                     .flex()
-                    .flex_col()
-                    .gap(px(6.0))
+                    .flex_col_reverse()
+                    .gap(px(8.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(self.active_popover == ActivePopover::Tracks, |el| {
                         let win_h = f32::from(window.viewport_size().height);
@@ -324,10 +329,17 @@ impl PlayerView {
                             .when(!self.is_pip, |el| {
                                 el.child(
                                     div()
+                                        .id("vol-hover-group")
                                         .w(px(side_w))
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
+                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                            if this.vol_hovered != *hovered {
+                                                this.vol_hovered = *hovered;
+                                                cx.notify();
+                                            }
+                                        }))
                                         .child(
                                             // Scheme C: Red-locked mute button + Amber volume bar
                                             div()
@@ -398,15 +410,20 @@ impl PlayerView {
                                                     div()
                                                         .relative()
                                                         .w_full()
-                                                        .h(px(4.0))
+                                                        .h(px(3.0))
                                                         .rounded(px(2.0))
-                                                        .bg(rgba(0xFFFF_FF2E))
+                                                        .opacity(if show_vol_track {
+                                                            1.0
+                                                        } else {
+                                                            0.0
+                                                        })
+                                                        .bg(rgba(0xFFFF_FF30))
                                                         .child(
                                                             div()
                                                                 .h_full()
                                                                 .w(gpui::relative(vol_ratio))
                                                                 .rounded(px(2.0))
-                                                                .bg(rgb(ACCENT_AMBER)),
+                                                                .bg(rgb(0xF8FAFC)),
                                                         ),
                                                 ),
                                         ),
@@ -616,7 +633,7 @@ impl PlayerView {
                                                 bar.child(
                                                     div()
                                                         .absolute()
-                                                        .top(px(-194.0))
+                                                        .top(px(-140.0))
                                                         .left(px(card_left))
                                                         .w(px(card_w))
                                                         .p(px(4.0))

@@ -60,24 +60,16 @@ impl PlayerView {
         let chrome_opacity = (1.0 - focus_t * 1.15).clamp(0.0, 1.0);
         let track_thick = self.is_dragging_seek || self.seek_hover_ratio.is_some();
 
-        // Scheme C: Solid Amber Inversion for active Music controls (`Shuffle`, `Repeat`)
+        // Proposal A: Minimalist optical active indicator (amber icon + 4px glowing dot, zero loud squares!)
         let ib = |id: &'static str, path: &'static str, sz: f32, active: bool| {
             div()
                 .id(id)
+                .relative()
                 .cursor_pointer()
-                .w(px(32.0))
-                .h(px(32.0))
+                .w(px(34.0))
+                .h(px(34.0))
                 .rounded(px(8.0))
-                .when(active, |st| {
-                    st.bg(rgb(ACCENT_AMBER)).shadow(subtle_shadow())
-                })
-                .hover(|st| {
-                    if active {
-                        st.bg(rgb(0xFFC46B))
-                    } else {
-                        st.bg(rgba(0xFFFF_FF18))
-                    }
-                })
+                .hover(|st| st.bg(rgba(0xFFFF_FF14)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -85,11 +77,22 @@ impl PlayerView {
                     path,
                     sz,
                     if active {
-                        rgb(ACCENT_INK)
+                        rgb(ACCENT_AMBER)
                     } else {
-                        rgba(0xFFFF_FFE0)
+                        rgba(0xFFFF_FFD9)
                     },
                 ))
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(2.5))
+                            .w(px(4.0))
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(ACCENT_AMBER)),
+                    )
+                })
         };
 
         div()
@@ -420,18 +423,13 @@ impl PlayerView {
                                             }
                                             box_el.child(lyr_col)
                                         })
-                                        // Unified Darkroom Optical Capsule (100% consistent with Video OSC!)
+                                        // Proposal A: Frameless Darkroom Control Deck (zero boxy rectangle border!)
                                         .child(
                                             div()
                                                 .mt(px(ml.seek_mt))
-                                                .px(px(16.0))
-                                                .pt(px(11.0))
-                                                .pb(px(11.0))
-                                                .rounded(px(12.0))
-                                                .bg(rgba(GLASS_OBSIDIAN))
-                                                .border_1()
-                                                .border_color(rgba(GLASS_BORDER))
-                                                .shadow(subtle_shadow())
+                                                .px(px(12.0))
+                                                .pt(px(6.0))
+                                                .pb(px(6.0))
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation();
                                                 })
@@ -550,9 +548,9 @@ impl PlayerView {
                                                                                 .w_full()
                                                                                 .h(px(
                                                                                     if track_thick {
-                                                                                        5.5
+                                                                                        5.0
                                                                                     } else {
-                                                                                        4.0
+                                                                                        3.0
                                                                                     },
                                                                                 ))
                                                                                 .rounded(px(3.0))
@@ -820,7 +818,7 @@ impl PlayerView {
                                                                                     div()
                                                                                         .relative()
                                                                                         .w_full()
-                                                                                        .h(px(4.0))
+                                                                                        .h(px(3.0))
                                                                                         .rounded(px(
                                                                                             2.0,
                                                                                         ))
@@ -836,8 +834,8 @@ impl PlayerView {
                                                                                                 .rounded(
                                                                                                     px(2.0),
                                                                                                 )
-                                                                                                .bg(rgb(
-                                                                                                    ACCENT_AMBER,
+                                                                                                .bg(rgba(
+                                                                                                    0xF8FA_FCD6,
                                                                                                 )),
                                                                                         ),
                                                                                 ),
