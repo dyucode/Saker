@@ -99,9 +99,19 @@ jobs:
             exit "$rc"
           fi
 
+      - name: Install Homebrew mpv & dylibbundler (self-contained Frameworks)
+        run: brew install mpv dylibbundler
+
       - name: Build Apple Silicon .app & .dmg bundle
         run: |
           chmod +x scripts/build-macos.sh
-          ./scripts/build-macos.sh 1.4.0
+          ./scripts/build-macos.sh 1.5.0
           file dist/Saker.app/Contents/MacOS/saker
-          ls -lh dist/Saker-1.4.0-macos-arm64.dmg
+          ls -lh dist/Saker-1.5.0-macos-arm64.dmg
+
+      - name: Upload macOS Apple Silicon DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Saker-1.5.0-macos-arm64-dmg
+          path: dist/Saker-1.5.0-macos-arm64.dmg
+          retention-days: 30
