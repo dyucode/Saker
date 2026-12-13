@@ -20,6 +20,7 @@ cbuffer PresentCB : register(b0) {
     uint   transfer_mode;   // 0 = SDR, 1 = PQ->SDR (BT.2390), 2 = HLG->SDR, 3 = PQ->HDR10, 4 = HLG->HDR10 PQ, 5 = DoVi P5 IPTPQc2->HDR10 PQ
     uint   quality_flags;   // bit0 = Catmull-Rom crisp HQ scaling, bit1 = ordered dithering, bit2 = 10-bit P010
     float  sdr_target_nits; // Reference display peak (e.g. 203.0 nits)
+    float4 dyn_hdr;         // x = scene/master peak nits, y = avg nits, z = min nits, w = display peak nits
 };
 
 struct PSIn {
@@ -213,9 +214,12 @@ float4 main(PSIn inp) : SV_TARGET {
     rgb = saturate(rgb);
 
     if (transfer_mode == 1u) {
-        // Dynamic Measured HDR10 PQ -> SDR (BT.2390 EETF Hermite Spline + BT.2020->BT.709)
+        // Dynamic Measured HDR10/HDR10+/DoVi PQ -> SDR (BT.2390 EETF Hermite Spline + BT.2020->BT.709)
         float3 lin_norm = pq_eotf(rgb); // [0..1] where 1.0 == 10000 nits
-        float measured_peak = max(hdr_state[0].y, 250.0);
+        float hist_peak = max(hdr_state[0].y, 250.0);
+        float measured_peak = (dyn_hdr.x > 100.0)
+            ? clamp(min(hist_peak, dyn_hdr.x), 250.0, 10000.0)
+            : hist_peak;
         float max_pq_src = pq_oetf_scalar(measured_peak / 10000.0);
         float max_pq_dst = pq_oetf_scalar(sdr_target_nits / 10000.0);
         float max_lum = saturate(max_pq_dst / max(max_pq_src, 1e-4));
@@ -245,8 +249,30 @@ float4 main(PSIn inp) : SV_TARGET {
         float3 lin_709 = bt2020_to_bt709(disp * 1.12);
         rgb = linear_to_srgb(lin_709);
     } else if (transfer_mode == 3u) {
-        // Native HDR10 PQ Pass-Through to 10-bit RGB10A2 HDR10 SwapChain (zero gamut loss!)
-        // rgb is already BT.2020 PQ [0..1]
+        // Native HDR10 PQ Pass-Through + Step 3 Dynamic HDR10+/DoVi Highlight Roll-Off when
+        // scene/mastering peak (`dyn_hdr.x`) exceeds the monitor's peak ceiling (`dyn_hdr.w`)!
+        float src_peak = dyn_hdr.x;
+        float dst_peak = dyn_hdr.w;
+        if (src_peak > dst_peak + 10.0 && dst_peak >= 300.0) {
+            float3 lin_norm = pq_eotf(rgb);
+            float max_pq_src = pq_oetf_scalar(clamp(src_peak, 300.0, 10000.0) / 10000.0);
+            float max_pq_dst = pq_oetf_scalar(clamp(dst_peak, 300.0, 10000.0) / 10000.0);
+            float max_lum = saturate(max_pq_dst / max(max_pq_src, 1e-4));
+
+            float luma_norm = max(dot(lin_norm, float3(0.2627, 0.6780, 0.0593)), 1e-7);
+            float luma_pq = pq_oetf_scalar(luma_norm);
+            float e1 = saturate(luma_pq / max(max_pq_src, 1e-4));
+            float e2 = bt2390_eetf_scalar(e1, max_lum);
+            float mapped_norm = pq_eotf_scalar(e2 * max_pq_src);
+            float scale = mapped_norm / max(luma_norm, 1e-7);
+            float3 mapped_lin = saturate(lin_norm * scale);
+            rgb = float3(
+                pq_oetf_scalar(mapped_lin.r),
+                pq_oetf_scalar(mapped_lin.g),
+                pq_oetf_scalar(mapped_lin.b)
+            );
+        }
+        // Otherwise rgb is already bit-exact BT.2020 PQ [0..1]
     } else if (transfer_mode == 4u) {
         // Step 1: Native ARIB STD-B67 HLG -> BT.2020 Linear (1000 nits ref) -> ST.2084 PQ HDR10!
         // Lights up Windows HDR10 monitors cleanly for CCTV 4K / NHK / iPhone HLG content!

@@ -1109,6 +1109,12 @@ impl MpvEngine {
                                 };
                             }
                             ev_hot.cold_gen.fetch_add(1, Ordering::Release);
+                            // Clear persistent `start` property once the file has loaded so
+                            // reloads/playlist advances never inherit a stale resume timestamp.
+                            // SAFETY: `raw_handle` is a valid active `mpv_handle` on the event thread.
+                            unsafe {
+                                ev_lib.set_prop_cstr(raw_handle, c"start", c"none");
+                            }
                             set_display_keep_awake(!ev_hot.is_paused.load(Ordering::Relaxed));
                             let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                         }
@@ -1785,10 +1791,11 @@ impl MpvEngine {
             );
             self.lib
                 .set_prop_cstr(self.handle.0, c"ytdl", if is_http { c"yes" } else { c"no" });
-            // Native single-pass resume: set `start` BEFORE `loadfile` so `libmpv` jumps straight
-            // to the saved timestamp on initial open (eliminates double-open, 00:00:00 decode, and
-            // 50GB+ NAS SMB cache flush on 4K UHD Blu-Ray REMUX files!).
+            // Native single-pass resume: set `hr-seek=no` + `start` BEFORE `loadfile` so `libmpv`
+            // snaps straight to the nearest IDR keyframe + TrueHD/DTS major sync unit without
+            // stalling 2-15s exact-decoding through a 70GB+ 4K UHD Blu-ray GOP!
             if let Some(resume_s) = start_secs.filter(|&p| p >= 5.0) {
+                self.lib.set_prop_cstr(self.handle.0, c"hr-seek", c"no");
                 let start_val = format!("+{resume_s:.2}");
                 self.lib.set_prop_string(self.handle.0, "start", &start_val);
             } else {
@@ -2997,6 +3004,8 @@ unsafe fn read_cstr_prop(data: *mut c_void) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "windows")]
+    use std::time::Instant;
 
     #[test]
     fn test_lock_free_seek_mailbox_latest_wins_and_exact_flag() -> Result<(), &'static str> {
@@ -3080,7 +3089,6 @@ mod tests {
     #[test]
     fn test_post_seek_4k_nas_stutter_diag() -> Result<(), &'static str> {
         use crate::rust_video::RustVideoEngine;
-        use std::time::Instant;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
         };
@@ -3122,7 +3130,7 @@ mod tests {
             let eng = RustVideoEngine::new(hwnd as i64, tx, &user_cfg);
             eng.set_volume(0.0);
             eng.load_file(e04, Some(120.0));
-            let t0 = Instant::now();
+            let t0 = std::time::Instant::now();
             let mut snap = PlaybackSnapshot::default();
             while t0.elapsed() < Duration::from_secs(4) {
                 eng.refresh_detailed_stats(&mut snap);
@@ -3210,7 +3218,7 @@ mod tests {
             if let Ok(eng) = MpvEngine::new(hwnd as i64, tx, &user_cfg) {
                 eng.set_volume(0.0);
                 eng.load_file(path, Some(300.0));
-                let t0 = Instant::now();
+                let t0 = std::time::Instant::now();
                 let mut snap = PlaybackSnapshot::default();
                 while t0.elapsed() < Duration::from_secs(8) {
                     eng.refresh_detailed_stats(&mut snap);
@@ -3289,7 +3297,6 @@ mod tests {
     #[test]
     fn test_bitstream_passthrough_falls_back_to_wasapi_pcm_on_non_avr() -> Result<(), &'static str>
     {
-        use std::time::Instant;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
         };
@@ -3335,7 +3342,7 @@ mod tests {
             .map_err(|_| "MpvEngine::new failed for TrueHD Atmos audio verification")?;
         eng.load_file(bvs, Some(0.0));
 
-        let t0 = Instant::now();
+        let t0 = std::time::Instant::now();
         let mut snap = PlaybackSnapshot::default();
         while t0.elapsed() < Duration::from_secs(12) {
             thread::sleep(Duration::from_millis(120));
@@ -3433,6 +3440,79 @@ mod tests {
         let b3 = m.detect_premium_badges(None);
         if b3.len() != 1 || b3[0].kind != FormatBadgeKind::HiResLossless {
             return Err("Expected Hi-Res Lossless badge when hardware DAC >= 96kHz");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_resume_from_saved_position_advances_playback_on_4k_remux() -> Result<(), &'static str> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
+        };
+
+        let bvs = r"\\192.168.0.99\Movie\Batman.vs.Superman.Dawn.Of.Justice.2016.2160p 4K UltraHD BluRay Atmos7.1 HDR.mkv";
+        if !std::path::Path::new(bvs).exists() {
+            return Ok(());
+        }
+
+        let cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: Temporary hidden Win32 HWND for live resume-playback regression test.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                cls.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                -3000,
+                -3000,
+                640,
+                360,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let cfg = SakerConfig::default();
+        let (tx, _rx) = async_channel::bounded(16);
+        let eng = MpvEngine::new(hwnd as usize as i64, tx, &cfg)
+            .map_err(|_| "MpvEngine::new failed in resume regression test")?;
+
+        // Reproduce the exact saved timestamp (5197.526s = 1:26:37) where resume froze!
+        eng.load_file(bvs, Some(5197.526));
+
+        let mut first_pos: Option<f64> = None;
+        let mut last_pos = 0.0_f64;
+        let mut snap = PlaybackSnapshot::default();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(9) {
+            thread::sleep(Duration::from_millis(250));
+            let _ = eng.sync_snapshot(&mut snap);
+            eng.refresh_detailed_stats(&mut snap);
+            if snap.has_media && snap.position >= 5000.0 && snap.audio_samplerate > 0 {
+                if first_pos.is_none() {
+                    first_pos = Some(snap.position);
+                }
+                last_pos = snap.position;
+                if last_pos - first_pos.unwrap_or(last_pos) >= 1.5 {
+                    break;
+                }
+            }
+        }
+        eng.stop_for_exit();
+        drop(eng);
+        thread::sleep(Duration::from_millis(100));
+        // SAFETY: Destroys temporary HWND.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        let Some(p0) = first_pos else {
+            return Err("Resume did not reach saved 5197s timestamp within 9s!");
+        };
+        if last_pos - p0 < 1.5 {
+            return Err("Playback froze at saved resume timestamp instead of advancing!");
         }
         Ok(())
     }

@@ -2012,8 +2012,24 @@ impl D3d11FlipPresenter {
             // 2. Rotated video (`90°/180°/270°`) or HQ Mode without active hardware VSR: runs optical shader!
             // 3. Hardware RTX VSR / Intel VPE / Fast Zero-Copy SDR: runs native `D3D11VP` directly!
             let is_hlg_to_hdr10 = stream.color_transfer == "hlg" && self.output_is_hdr10;
+            let src_peak_nits = stream.hdr_meta.map_or(0.0_f32, |m| {
+                if m.max_cll > 0 {
+                    f32::from(m.max_cll)
+                } else {
+                    m.max_mastering_nits as f32
+                }
+            });
+            let src_avg_nits = stream.hdr_meta.map_or(0.0_f32, |m| f32::from(m.max_fall));
+            let src_min_nits = stream
+                .hdr_meta
+                .map_or(0.0_f32, |m| (m.min_mastering_0001_nits as f32) * 0.0001);
+            let display_peak_nits = 1000.0_f32;
+            let needs_hdr10_rolloff = stream.source_is_hdr_pq
+                && self.output_is_hdr10
+                && src_peak_nits > display_peak_nits + 10.0;
             let use_optical_shader = (stream.source_is_hdr_pq && !self.output_is_hdr10)
                 || is_hlg_to_hdr10
+                || needs_hdr10_rolloff
                 || self.rotation_quadrant != 0
                 || (hq_mode && self.active_super_res == ActiveSuperResKind::None);
             if use_optical_shader && let Some(ref mut opt) = self.optical {
@@ -2048,6 +2064,7 @@ impl D3d11FlipPresenter {
                     dither: true,
                     rotation_quadrant: self.rotation_quadrant,
                     letterbox_rect: dst_rect,
+                    dyn_hdr_nits: [src_peak_nits, src_avg_nits, src_min_nits, display_peak_nits],
                 };
                 if opt.render_to_backbuffer(
                     &self.core.d3d_device,

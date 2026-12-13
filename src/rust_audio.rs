@@ -776,7 +776,7 @@ pub(crate) fn push_planar_audio_buffer<S>(
                 *pending_epoch_publish = false;
             }
             if pushed_in_chunk < chunk_len {
-                thread::park_timeout(Duration::from_millis(3));
+                thread::park_timeout(Duration::from_millis(12));
             }
         }
         offset += chunk_len;
@@ -930,15 +930,17 @@ fn decode_worker_loop(
             }
 
             let cur_speed = hot.speed().clamp(0.20, 8.0);
-            let base_watermark = (sample_rate as usize / 25).max(2048);
+            // 250ms decode cushion at 1.0x cuts steady-state decode-thread wakeups by ~6x
+            // while `seek()`/`load_file()` still `unpark()` instantaneously (<1ms latency).
+            let base_watermark = (sample_rate as usize / 4).max(4096);
             let target_ring_frames = if (cur_speed - 1.0).abs() >= 1e-3 {
                 (((base_watermark as f64) * cur_speed.max(1.0)).ceil() as usize + WSOLA_NEED)
                     .clamp(WSOLA_NEED * 2, (AUDIO_RING_CAP * 3) / 4)
             } else {
-                base_watermark.clamp(2048, AUDIO_RING_CAP / 2)
+                base_watermark.clamp(4096, AUDIO_RING_CAP / 2)
             };
             if !pending_epoch_publish && pcm_ring.len() >= target_ring_frames {
-                thread::park_timeout(Duration::from_millis(8));
+                thread::park_timeout(Duration::from_millis(45));
                 continue;
             }
 
@@ -1291,7 +1293,7 @@ fn run_dsd_decode_loop(
                 {
                     break;
                 }
-                thread::park_timeout(Duration::from_millis(2));
+                thread::park_timeout(Duration::from_millis(10));
             }
             if !published {
                 active_epoch.store(cur_epoch, Ordering::Release);

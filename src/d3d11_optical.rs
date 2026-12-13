@@ -253,6 +253,7 @@ struct PresentCb {
     transfer_mode: u32,
     quality_flags: u32,
     sdr_target_nits: f32,
+    dyn_hdr: [f32; 4],
 }
 
 /// Parameters controlling a single optical shader render pass.
@@ -268,6 +269,8 @@ pub struct OpticalRenderParams {
     /// Clockwise 90-degree rotation quadrant (`0 = 0°`, `1 = 90°`, `2 = 180°`, `3 = 270°`).
     pub rotation_quadrant: u32,
     pub letterbox_rect: RECT,
+    /// `[scene_peak_nits, scene_avg_nits, scene_min_nits, display_peak_nits]` for HDR10+/DoVi dynamic roll-off.
+    pub dyn_hdr_nits: [f32; 4],
 }
 
 struct CachedYuvStaging {
@@ -921,6 +924,7 @@ impl D3d11OpticalPipeline {
                 transfer_mode: params.transfer_mode,
                 quality_flags: qflags,
                 sdr_target_nits: 203.0,
+                dyn_hdr: params.dyn_hdr_nits,
             };
             ctx.UpdateSubresource(
                 &self.cb_present,
@@ -1106,6 +1110,7 @@ mod tests {
                     right: 3840,
                     bottom: 2160,
                 },
+                dyn_hdr_nits: [4000.0, 400.0, 0.005, 1000.0],
             };
             let t_cold = std::time::Instant::now();
             let ok = pipe.render_to_backbuffer(&dev, &ctx, &src_tex, 2, &rt_tex, params);

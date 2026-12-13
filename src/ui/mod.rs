@@ -754,7 +754,12 @@ impl PlayerView {
                             None
                         }
                     } else if view.snapshot.is_audio_only {
-                        if !view.show_chrome && !has_osd && !view.show_stats {
+                        if !view.is_dragging_seek
+                            && view.synced_lyrics.is_empty()
+                            && !has_osd
+                            && !view.show_stats
+                        {
+                            // Music deck displays mm:ss whole seconds: 1Hz tick matches foobar2000 CPU!
                             Some(1000)
                         } else {
                             Some(250)
@@ -866,6 +871,7 @@ impl PlayerView {
                                 .wrapping_add(eng.hot().audio_hotplug_gen.load(Ordering::Acquire));
                             if hp_gen != view.last_audio_hotplug_gen {
                                 view.last_audio_hotplug_gen = hp_gen;
+                                view.refresh_hw_format_caps();
                                 // Debounce 300ms for Bluetooth A2DP sink activation (retries up to 3.2s)
                                 view.pending_audio_reprobe =
                                     Some((Instant::now() + Duration::from_millis(300), 0));
@@ -982,9 +988,9 @@ impl PlayerView {
                                     view.flash_top_badges();
                                 }
                             }
-                            // Refresh real display HDR & audio hardware mix capabilities (every ~2s or on new file)
-                            // so format badges ONLY appear when the current hardware actually activates them!
-                            if view.last_format_sig.is_empty() || tick_count.is_multiple_of(8) {
+                            // Refresh real display HDR & audio hardware mix capabilities ONLY on
+                            // new file load or OS device/HDR change (zero periodic COM/CCD polling!).
+                            if view.last_format_sig.is_empty() {
                                 view.refresh_hw_format_caps();
                             }
                             if view.maybe_trigger_format_popup() {
