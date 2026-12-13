@@ -1502,8 +1502,9 @@ pub fn format_local_stats_date() -> String {
     "—".into()
 }
 
-/// Requests Windows to trim unused pages from the process working set (`K32EmptyWorkingSet`)
-/// when returning to the idle Welcome screen, minimizing idle RSS without freeing live objects.
+/// Requests the OS to trim cold/unused pages from the process working set (`K32EmptyWorkingSet`
+/// on Windows, `malloc_zone_pressure_relief` on macOS) when settling into idle Welcome or Pure-Rust
+/// Music Mode, keeping resident RSS minimal without freeing live audio/UI objects.
 pub fn trim_process_working_set() {
     #[cfg(target_os = "windows")]
     {
@@ -1513,6 +1514,16 @@ pub fn trim_process_working_set() {
         // safely hints the OS memory manager to trim cold pages from the current process.
         unsafe {
             let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing NULL trims all default macOS malloc zones cleanly.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
 }

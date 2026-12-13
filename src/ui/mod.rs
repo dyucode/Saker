@@ -610,6 +610,15 @@ impl PlayerView {
         // Lazy engine rule: ONLY load libmpv + D3D11 backdrop right away if launched with a file!
         if let Some(file) = initial_file {
             view.open_media_path(&file, true, false, cx);
+        } else {
+            // Trim cold one-shot DirectWrite/GPUI startup pages once Welcome Screen settles
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(850))
+                    .await;
+                crate::video_host::trim_process_working_set();
+            })
+            .detach();
         }
 
         // Single-instance IPC listener: brings Saker to front & loads double-clicked files
@@ -1459,6 +1468,34 @@ impl PlayerView {
             });
     }
 
+    /// Aggressive Music-Mode memory diet (chasing foobar2000 `< 50 MB` resident footprint):
+    /// releases video-only buffers, clears video thumbnail cache, drops any idle D3D11/DirectComposition
+    /// video backdrop, and trims cold one-shot GPUI/DirectWrite pages after the first frame paints.
+    fn reclaim_music_mode_memory(&mut self, cx: &mut Context<Self>) {
+        self.tracks.clear();
+        self.tracks.shrink_to_fit();
+        self.chapters.clear();
+        self.chapters.shrink_to_fit();
+        self.chapter_suffixes.clear();
+        self.chapter_suffixes.shrink_to_fit();
+        self.clear_active_sub_cues();
+        self.online_sub_hits.clear();
+        self.online_sub_hits.shrink_to_fit();
+        self.remote_browse_items.clear();
+        self.remote_browse_items.shrink_to_fit();
+        self.thumbnailer.clear();
+        if let Some(host) = self.handles.video_host.lock().take() {
+            host.set_visible(false);
+        }
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(650))
+                .await;
+            crate::video_host::trim_process_working_set();
+        })
+        .detach();
+    }
+
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.save_current_progress();
         self.display_ctrl.lock().restore_all();
@@ -1601,6 +1638,7 @@ impl PlayerView {
             None
         };
         if audio_only {
+            self.reclaim_music_mode_memory(cx);
             self.lyrics_loaded_path.clear();
             self.refresh_synced_lyrics(media_path, "");
         } else {

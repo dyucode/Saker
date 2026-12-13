@@ -7,3 +7,5 @@
 #[cfg(target_os = "macos")]
 pub mod coreaudio_macos;
 pub mod media_controls;
+#[cfg(target_os = "macos")]
+pub mod videotoolbox_macos;

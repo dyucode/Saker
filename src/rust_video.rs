@@ -1,8 +1,10 @@
 //! Cross-platform `RustVideoEngine` facade:
 //! - **Windows (`x64` & `ARM64`)**: Full pure-Rust Media Foundation + Zero-Copy D3D11VA Flip +
 //!   Optical HLSL HDR10 tone-mapping pipeline (`rust_video_win.rs`).
-//! - **macOS Apple Silicon (`aarch64-apple-darwin`)**: Clean stub delegating video playback to
-//!   `MpvEngine` (`vo=gpu-next` + Apple `VideoToolbox` hardware decode + `CoreAudio` + Metal).
+//! - **macOS Apple Silicon (`aarch64-apple-darwin`)**: Native `VideoToolbox` + `CoreMedia` +
+//!   `CoreVideo` (`IOSurface` / Metal zero-copy) hardware decoder in
+//!   [`crate::platform::videotoolbox_macos`], paired with `MpvEngine` (`vo=gpu-next` + Metal) for
+//!   live compositing until direct `AVSampleBufferDisplayLayer` Metal sublayer attachment lands.
 
 #[cfg(target_os = "windows")]
 #[path = "rust_video_win.rs"]
