@@ -1616,6 +1616,8 @@ impl MpvEngine {
         let want_excl = spdif_on || self.hot.audio_exclusive.load(Ordering::Relaxed);
         // SAFETY: Valid `mpv_handle`; async commands never block the Win32/GPUI UI thread.
         unsafe {
+            #[cfg(target_os = "windows")]
+            self.lib.set_prop_cstr(self.handle.0, c"ao", c"wasapi,null");
             self.lib
                 .set_prop_cstr(self.handle.0, c"audio-spdif", effective_spdif);
             self.lib.set_prop_cstr(

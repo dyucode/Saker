@@ -2400,6 +2400,8 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             if need_reopen {
                 seen_reload = rel;
                 attempted_open = true;
+                // Explicitly release any previous WASAPI client before opening the newly active BT/USB endpoint
+                drop(session.take());
                 session = open_wasapi_session(want_rate, want_ch, want_excl);
                 let is_null = session.is_none();
                 hot.current_ao_is_null.store(is_null, Ordering::Release);

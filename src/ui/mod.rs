@@ -857,9 +857,9 @@ impl PlayerView {
                                 .wrapping_add(eng.hot().audio_hotplug_gen.load(Ordering::Acquire));
                             if hp_gen != view.last_audio_hotplug_gen {
                                 view.last_audio_hotplug_gen = hp_gen;
-                                // Debounce 350ms for Bluetooth A2DP sink activation
+                                // Debounce 300ms for Bluetooth A2DP sink activation (retries up to 3.2s)
                                 view.pending_audio_reprobe =
-                                    Some((Instant::now() + Duration::from_millis(350), 0));
+                                    Some((Instant::now() + Duration::from_millis(300), 0));
                             }
                             if let Some((due_at, attempt)) = view.pending_audio_reprobe
                                 && Instant::now() >= due_at
@@ -873,10 +873,18 @@ impl PlayerView {
                                     view.last_default_audio_endpoint.clone_from(&cur_ep);
                                     changed = true;
                                 }
-                                if attempt == 0 && (on_null || cur_ep.is_none()) {
-                                    // Second check +800ms later for slower BT A2DP handshakes
-                                    view.pending_audio_reprobe =
-                                        Some((Instant::now() + Duration::from_millis(800), 1));
+                                // Retry schedule: 300ms -> +700ms -> +1100ms -> +1400ms (covers slow BT A2DP handshakes up to 3.5s)
+                                let next_delay_ms = match attempt {
+                                    0 => Some(700),
+                                    1 if on_null || cur_ep.is_none() => Some(1100),
+                                    2 if on_null || cur_ep.is_none() => Some(1400),
+                                    _ => None,
+                                };
+                                if let Some(ms) = next_delay_ms {
+                                    view.pending_audio_reprobe = Some((
+                                        Instant::now() + Duration::from_millis(ms),
+                                        attempt + 1,
+                                    ));
                                 } else {
                                     view.pending_audio_reprobe = None;
                                 }
@@ -1670,6 +1678,8 @@ impl PlayerView {
             self.flash_top_badges();
         }
 
+        self.last_default_audio_endpoint =
+            crate::video_host::query_default_audio_render_endpoint_id();
         eng.load_file(media_path, resume);
 
         // Background `EcoQoS` directory scan:

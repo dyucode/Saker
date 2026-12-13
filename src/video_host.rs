@@ -97,11 +97,183 @@ const WS_EX_NOREDIRECTIONBITMAP_U32: u32 = 0x0020_0000;
 
 static DEVICE_CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
 static DEVICE_CHANGE_WAKER: OnceLock<Sender<WakeSignal>> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static CORE_AUDIO_NOTIFIER_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Registers the UI event-loop waker so Win32 `WM_DEVICECHANGE` (Bluetooth/USB audio hot-plug)
-/// wakes even a `0 Hz` parked UI loop in `< 1 ms`.
+/// Registers the UI event-loop waker AND installs a zero-polling Windows Core Audio
+/// `IMMNotificationClient` callback (`OnDefaultDeviceChanged` / `OnDeviceStateChanged` /
+/// `OnDeviceAdded`) so Bluetooth A2DP reconnects and Windows taskbar output switches wake
+/// even a `0 Hz` parked UI loop in `< 1 ms` — even when `WM_DEVICECHANGE` never fires.
 pub fn register_device_change_waker(tx: Sender<WakeSignal>) {
     let _ = DEVICE_CHANGE_WAKER.set(tx);
+    #[cfg(target_os = "windows")]
+    install_core_audio_endpoint_notifier();
+}
+
+#[cfg(target_os = "windows")]
+fn notify_audio_endpoint_changed() {
+    DEVICE_CHANGE_GEN.fetch_add(1, Ordering::Release);
+    if let Some(tx) = DEVICE_CHANGE_WAKER.get() {
+        let _ = tx.try_send(WakeSignal::StateChanged);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn install_core_audio_endpoint_notifier() {
+    if CORE_AUDIO_NOTIFIER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("saker-audio-notify".into())
+        .spawn(|| {
+            use std::ffi::c_void;
+            use windows::Win32::{
+                Media::Audio::{
+                    IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator, eRender,
+                },
+                System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+            };
+            use windows_core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
+
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct PropertyKey {
+                fmtid: GUID,
+                pid: u32,
+            }
+
+            #[repr(C)]
+            struct NotificationClientVtbl {
+                query_interface: unsafe extern "system" fn(
+                    *mut c_void,
+                    *const GUID,
+                    *mut *mut c_void,
+                ) -> HRESULT,
+                add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+                release: unsafe extern "system" fn(*mut c_void) -> u32,
+                on_device_state_changed:
+                    unsafe extern "system" fn(*mut c_void, PCWSTR, u32) -> HRESULT,
+                on_device_added: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+                on_device_removed: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+                on_default_device_changed:
+                    unsafe extern "system" fn(*mut c_void, i32, i32, PCWSTR) -> HRESULT,
+                on_property_value_changed:
+                    unsafe extern "system" fn(*mut c_void, PCWSTR, PropertyKey) -> HRESULT,
+            }
+
+            #[repr(C)]
+            struct StaticNotificationClient {
+                vtbl: *const NotificationClientVtbl,
+            }
+            // SAFETY: Immutable static COM singleton with atomic-only callbacks.
+            unsafe impl Sync for StaticNotificationClient {}
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                riid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if ppv.is_null() || riid.is_null() {
+                    return HRESULT(0x8000_4003_u32 as i32); // E_POINTER
+                }
+                // SAFETY: `riid` and `ppv` are non-null COM out-parameters.
+                unsafe {
+                    let iid = *riid;
+                    if iid == IUnknown::IID || iid == IMMNotificationClient::IID {
+                        *ppv = this;
+                        return HRESULT(0); // S_OK
+                    }
+                    *ppv = std::ptr::null_mut();
+                }
+                HRESULT(0x8000_4002_u32 as i32) // E_NOINTERFACE
+            }
+
+            unsafe extern "system" fn add_ref(_this: *mut c_void) -> u32 {
+                1
+            }
+
+            unsafe extern "system" fn release(_this: *mut c_void) -> u32 {
+                1
+            }
+
+            unsafe extern "system" fn on_state_changed(
+                _this: *mut c_void,
+                _device_id: PCWSTR,
+                _new_state: u32,
+            ) -> HRESULT {
+                notify_audio_endpoint_changed();
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn on_added(_this: *mut c_void, _device_id: PCWSTR) -> HRESULT {
+                notify_audio_endpoint_changed();
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn on_removed(
+                _this: *mut c_void,
+                _device_id: PCWSTR,
+            ) -> HRESULT {
+                notify_audio_endpoint_changed();
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn on_default_changed(
+                _this: *mut c_void,
+                flow: i32,
+                _role: i32,
+                _default_device_id: PCWSTR,
+            ) -> HRESULT {
+                if flow == eRender.0 {
+                    notify_audio_endpoint_changed();
+                }
+                HRESULT(0)
+            }
+
+            unsafe extern "system" fn on_prop_changed(
+                _this: *mut c_void,
+                _device_id: PCWSTR,
+                _key: PropertyKey,
+            ) -> HRESULT {
+                HRESULT(0)
+            }
+
+            static VTBL: NotificationClientVtbl = NotificationClientVtbl {
+                query_interface: qi,
+                add_ref,
+                release,
+                on_device_state_changed: on_state_changed,
+                on_device_added: on_added,
+                on_device_removed: on_removed,
+                on_default_device_changed: on_default_changed,
+                on_property_value_changed: on_prop_changed,
+            };
+            static CLIENT: StaticNotificationClient = StaticNotificationClient {
+                vtbl: &raw const VTBL,
+            };
+
+            // SAFETY: Initializes COM MTA on this dedicated thread, registers our immortal static
+            // `IMMNotificationClient` with Windows Core Audio, and parks indefinitely at 0% CPU so
+            // `enumerator` remains alive for the process lifetime.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let Ok(enumerator): windows_core::Result<IMMDeviceEnumerator> =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                else {
+                    return;
+                };
+                let client_raw = (&raw const CLIENT).cast::<c_void>().cast_mut();
+                let client = IMMNotificationClient::from_raw(client_raw);
+                if enumerator
+                    .RegisterEndpointNotificationCallback(&client)
+                    .is_ok()
+                {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            }
+        });
 }
 
 #[must_use]
