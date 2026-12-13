@@ -212,7 +212,7 @@ impl PlayerView {
     }
 
     // =========================================================================
-    // Page 2B: IINA-Minimal Floating Glass Video OSC (Responsive Centered Capsule)
+    // Page 2B: Pure Transparent 2-Row Edge-to-Edge Video OSC (Netflix / YouTube Layout)
     // =========================================================================
     pub(super) fn render_video_osc(
         &self,
@@ -223,7 +223,6 @@ impl PlayerView {
         let duration = s.duration;
         let win_w = f32::from(window.viewport_size().width);
         let dock_w = self.video_osc_width(win_w);
-        let side_w = Self::video_side_cluster_width(dock_w);
 
         let live_pct = if duration > 0.1 {
             (s.position / duration).clamp(0.0, 1.0) as f32
@@ -248,10 +247,14 @@ impl PlayerView {
         let track_thick = self.is_dragging_seek || hover_ratio.is_some();
 
         let has_active_sub = self.tracks.iter().any(|t| t.kind == "sub" && t.selected);
-        let seek_track_w =
-            (dock_w - 2.0 * (1.0 + VIDEO_OSC_PAD_X + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP)).max(80.0);
+        let seek_pad_x = if self.is_pip { 12.0 } else { VIDEO_OSC_PAD_X };
+        let seek_track_w = if self.is_pip {
+            (dock_w - 2.0 * seek_pad_x).max(80.0)
+        } else {
+            (dock_w - 2.0 * (seek_pad_x + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP)).max(80.0)
+        };
 
-        // Proposal A: Minimalist optical active indicator (amber icon + 4px glowing dot, zero loud squares!)
+        // Minimalist optical active indicator (amber icon + 4px glowing dot)
         let ib = |id: &'static str, path: &'static str, sz: f32, active: bool| {
             div()
                 .id(id)
@@ -260,7 +263,7 @@ impl PlayerView {
                 .w(px(34.0))
                 .h(px(34.0))
                 .rounded(px(8.0))
-                .hover(|st| st.bg(rgba(0xFFFF_FF14)))
+                .hover(|st| st.bg(rgba(0xFFFF_FF18)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -270,7 +273,7 @@ impl PlayerView {
                     if active {
                         rgb(ACCENT_AMBER)
                     } else {
-                        rgba(0xFFFF_FFD9)
+                        rgba(0xFFFF_FFE0)
                     },
                 ))
                 .when(active, |el| {
@@ -286,25 +289,22 @@ impl PlayerView {
                 })
         };
 
-        let show_vol_track = self.vol_hovered || self.is_dragging_volume;
-
         div()
             .absolute()
             .bottom(px(-10.0 * (1.0 - self.chrome_alpha)))
             .left_0()
             .right_0()
             .opacity(self.chrome_alpha)
-            .border_t_1()
-            .border_color(rgba(0xFFFF_FF1E))
+            // Pure transparent bottom vignette (zero top border, zero gray frosted slab!)
             .bg(linear_gradient(
                 180.0,
-                linear_color_stop(rgba(0x1318_26B2), 0.0),
-                linear_color_stop(rgba(0x080A_0FE2), 1.0),
+                linear_color_stop(rgba(0x080A_0F00), 0.0),
+                linear_color_stop(rgba(0x080A_0FA8), 1.0),
             ))
             .flex()
             .items_end()
             .justify_center()
-            .pt(px(if self.is_pip { 6.0 } else { 10.0 }))
+            .pt(px(if self.is_pip { 12.0 } else { 28.0 }))
             .pb(px(if self.is_pip { 10.0 } else { 14.0 }))
             .child(
                 div()
@@ -312,156 +312,144 @@ impl PlayerView {
                     .occlude()
                     .relative()
                     .w(px(dock_w))
-                    .px(px(if self.is_pip { 12.0 } else { VIDEO_OSC_PAD_X }))
-                    .pt(px(2.0))
-                    .pb(px(2.0))
+                    .px(px(seek_pad_x))
                     .flex()
                     .flex_col_reverse()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(self.active_popover == ActivePopover::Tracks, |el| {
                         let win_h = f32::from(window.viewport_size().height);
                         el.child(self.render_tracks_popover(dock_w, win_h, cx))
                     })
-                    // Row 1: Volume | Rewind · Play/Pause · Forward | Subs · Chapters · PiP · FS
+                    // Row 2 (Bottom): Netflix / YouTube Left-Aligned Transport + Compact 92px Volume | Fitts-Ordered Right Cluster
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
-                            .when(!self.is_pip, |el| {
-                                el.child(
-                                    div()
-                                        .id("vol-hover-group")
-                                        .w(px(side_w))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                            if this.vol_hovered != *hovered {
-                                                this.vol_hovered = *hovered;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(
-                                            // Scheme C: Red-locked mute button + Amber volume bar
-                                            div()
-                                                .id("mute-btn")
-                                                .cursor_pointer()
-                                                .w(px(32.0))
-                                                .h(px(32.0))
-                                                .rounded(px(8.0))
-                                                .border_1()
-                                                .border_color(if s.is_muted {
-                                                    rgba(0xF871_7173)
-                                                } else {
-                                                    rgba(0x0000_0000)
-                                                })
-                                                .when(s.is_muted, |st| st.bg(rgba(0xF871_711F)))
-                                                .hover(|st| st.bg(rgba(0xFFFF_FF18)))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(icon(
-                                                    volume_icon_for(s.is_muted, s.volume),
-                                                    17.0,
-                                                    if s.is_muted {
-                                                        rgb(0xF87171)
-                                                    } else {
-                                                        rgba(0xFFFF_FFE0)
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        if let Some(eng) = this.engine() {
-                                                            eng.toggle_mute();
-                                                            this.snapshot.is_muted =
-                                                                !this.snapshot.is_muted;
-                                                            cx.notify();
-                                                        }
-                                                        cx.stop_propagation();
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("vol-slider")
-                                                .cursor_pointer()
-                                                .flex_1()
-                                                .h(px(20.0))
-                                                .flex()
-                                                .items_center()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(
-                                                        |this, ev: &MouseDownEvent, window, cx| {
-                                                            this.is_dragging_volume = true;
-                                                            let vp = window.viewport_size();
-                                                            this.apply_volume_from_mouse_x(
-                                                                f32::from(vp.width),
-                                                                f32::from(vp.height),
-                                                                f32::from(ev.position.x),
-                                                                cx,
-                                                            );
-                                                            this.wake_chrome(cx);
-                                                            cx.stop_propagation();
-                                                        },
-                                                    ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .relative()
-                                                        .w_full()
-                                                        .h(px(3.0))
-                                                        .rounded(px(2.0))
-                                                        .opacity(if show_vol_track {
-                                                            1.0
-                                                        } else {
-                                                            0.0
-                                                        })
-                                                        .bg(rgba(0xFFFF_FF30))
-                                                        .child(
-                                                            div()
-                                                                .h_full()
-                                                                .w(gpui::relative(vol_ratio))
-                                                                .rounded(px(2.0))
-                                                                .bg(rgb(0xF8FAFC)),
-                                                        ),
-                                                ),
-                                        ),
-                                )
-                            })
                             .child(
                                 div()
-                                    .flex_1()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
                                     .gap(px(8.0))
+                                    .child(self.render_hero_play_button("play-btn", 42.0, 19.0, cx))
                                     .when(!self.is_pip, |row| {
                                         row.child(self.render_speed_transport_button(
                                             "seek-back",
                                             false,
                                             34.0,
-                                            17.5,
+                                            17.0,
                                             cx,
                                         ))
-                                    })
-                                    .child(self.render_hero_play_button("play-btn", 44.0, 21.0, cx))
-                                    .when(!self.is_pip, |row| {
-                                        row.child(self.render_speed_transport_button(
-                                            "seek-fwd", true, 34.0, 17.5, cx,
+                                        .child(self.render_speed_transport_button(
+                                            "seek-fwd", true, 34.0, 17.0, cx,
                                         ))
+                                        .child(
+                                            div()
+                                                .id("vol-hover-group")
+                                                .ml(px(6.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("mute-btn")
+                                                        .cursor_pointer()
+                                                        .w(px(32.0))
+                                                        .h(px(32.0))
+                                                        .rounded(px(8.0))
+                                                        .border_1()
+                                                        .border_color(if s.is_muted {
+                                                            rgba(0xF871_7173)
+                                                        } else {
+                                                            rgba(0x0000_0000)
+                                                        })
+                                                        .when(s.is_muted, |st| {
+                                                            st.bg(rgba(0xF871_711F))
+                                                        })
+                                                        .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(icon(
+                                                            volume_icon_for(s.is_muted, s.volume),
+                                                            17.0,
+                                                            if s.is_muted {
+                                                                rgb(0xF87171)
+                                                            } else {
+                                                                rgba(0xFFFF_FFE0)
+                                                            },
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.toggle_mute();
+                                                                    this.snapshot.is_muted =
+                                                                        !this.snapshot.is_muted;
+                                                                    cx.notify();
+                                                                }
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("vol-slider")
+                                                        .cursor_pointer()
+                                                        .w(px(VOL_TRACK_W))
+                                                        .h(px(20.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                |this,
+                                                                 ev: &MouseDownEvent,
+                                                                 window,
+                                                                 cx| {
+                                                                    this.is_dragging_volume = true;
+                                                                    let vp = window.viewport_size();
+                                                                    this.apply_volume_from_mouse_x(
+                                                                        f32::from(vp.width),
+                                                                        f32::from(vp.height),
+                                                                        f32::from(ev.position.x),
+                                                                        cx,
+                                                                    );
+                                                                    this.wake_chrome(cx);
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .relative()
+                                                                .w_full()
+                                                                .h(px(3.0))
+                                                                .rounded(px(2.0))
+                                                                .bg(rgba(0xFFFF_FF38))
+                                                                .child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .w(gpui::relative(
+                                                                            vol_ratio,
+                                                                        ))
+                                                                        .rounded(px(2.0))
+                                                                        .bg(rgb(0xF8FAFC)),
+                                                                ),
+                                                        ),
+                                                ),
+                                        )
                                     }),
                             )
+                            .child(div().flex_1())
                             .when(!self.is_pip, |el| {
                                 el.child(
                                     div()
-                                        .w(px(side_w))
                                         .flex()
                                         .items_center()
                                         .justify_end()
-                                        .gap(px(2.5))
+                                        .gap(px(4.0))
                                         .child(
                                             ib(
                                                 "tracks-btn",

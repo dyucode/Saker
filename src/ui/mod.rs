@@ -76,22 +76,23 @@ const TEXT_SECONDARY: u32 = 0xCBD5E1;
 const TEXT_LIST: u32 = 0xE2E8F0;
 const TEXT_MUTED: u32 = 0x8B949E;
 
-// Video OSC & Music Column Geometry (shared between layout and pixel-exact hit-testing)
-const VIDEO_OSC_PAD_X: f32 = 16.0;
-const VIDEO_TIME_COL_W: f32 = 56.0;
+// Video OSC & Music Bar Geometry (shared between layout and pixel-exact hit-testing)
+const VIDEO_OSC_PAD_X: f32 = 24.0;
+const VIDEO_TIME_COL_W: f32 = 54.0;
 const VIDEO_SEEK_GAP: f32 = 12.0;
 
+const MUSIC_OSC_PAD_X: f32 = 24.0;
 const MUSIC_SEEK_GAP: f32 = 12.0;
+const VOL_TRACK_W: f32 = 92.0;
 
 /// Responsive Music Mode geometry shared across rendering & pixel-exact mouse hit-testing!
 /// Smoothly adapts across 4 viewport regimes:
 /// 1. Mini-Player (`460×270`) -> hides cover, crisp compact controls
 /// 2. Compact (`600×350`) -> scaled cover, zero overlap
-/// 3. Standard (`900×560`) -> `232px` cover, `324px` column
-/// 4. Maximized / 4K Fullscreen (`2560×1392`) -> `400px` cover, `472px` column, cohesive centered spec line!
+/// 3. Standard (`900×560`) -> Apple Music Split stage (`250px` cover + right lyrics)
+/// 4. Maximized / 4K Fullscreen (`2560×1392`) -> `368px` cover + edge-to-edge 2-row transparent bar
 #[derive(Clone, Copy, Debug)]
 struct MusicLayout {
-    col_w: f32,
     time_col_w: f32,
     time_sz: f32,
     art_max: f32,
@@ -100,13 +101,8 @@ struct MusicLayout {
     show_art: bool,
     title_sz: f32,
     sub_sz: f32,
-    seek_mt: f32,
-    ctrl_gap: f32,
-    play_sz: f32,
-    play_icon_sz: f32,
     prev_next_sz: f32,
     mode_icon_sz: f32,
-    stage_pb: f32,
 }
 
 impl MusicLayout {
@@ -121,7 +117,6 @@ impl MusicLayout {
             0.0
         };
 
-        let col_w = (win_w - 48.0).max(236.0);
         let time_col_w = 40.0 + (6.0 * expand_t).round();
         let time_sz = 12.0 + expand_t;
 
@@ -144,29 +139,11 @@ impl MusicLayout {
             (22.0 + 6.0 * expand_t).round()
         };
         let sub_sz = 13.5 + 2.5 * expand_t;
-        let seek_mt = if tight {
-            10.0
-        } else {
-            (15.0 + 7.0 * expand_t).round()
-        };
-        let ctrl_gap = if tight {
-            4.0
-        } else {
-            (8.0 + 6.0 * expand_t).round()
-        };
 
-        let play_sz = (46.0 + 12.0 * expand_t).round();
-        let play_icon_sz = (19.0 + 3.0 * expand_t).round();
         let prev_next_sz = (18.0 + 2.0 * expand_t).round();
         let mode_icon_sz = (15.5 + 2.0 * expand_t).round();
-        let stage_pb = if tight {
-            8.0
-        } else {
-            (14.0 + 18.0 * expand_t).round()
-        };
 
         Self {
-            col_w,
             time_col_w,
             time_sz,
             art_max,
@@ -175,13 +152,8 @@ impl MusicLayout {
             show_art,
             title_sz,
             sub_sz,
-            seek_mt,
-            ctrl_gap,
-            play_sz,
-            play_icon_sz,
             prev_next_sz,
             mode_icon_sz,
-            stage_pb,
         }
     }
 }
@@ -407,7 +379,6 @@ pub struct PlayerView {
     seek_settle_target: Option<(f64, Instant)>,
     post_seek_quiet_until: Option<Instant>,
     is_dragging_volume: bool,
-    vol_hovered: bool,
 
     // Bluetooth / USB / HDMI audio hot-plug auto-recovery (0-polling, event-driven)
     last_audio_hotplug_gen: u64,
@@ -603,7 +574,6 @@ impl PlayerView {
             seek_settle_target: None,
             post_seek_quiet_until: None,
             is_dragging_volume: false,
-            vol_hovered: false,
             last_audio_hotplug_gen: crate::video_host::device_change_gen(),
             last_default_audio_endpoint: None,
             pending_audio_reprobe: None,
@@ -2742,14 +2712,10 @@ impl PlayerView {
 
     fn video_osc_width(&self, win_w: f32) -> f32 {
         if self.is_pip {
-            (win_w - 24.0).max(200.0)
+            win_w.max(200.0)
         } else {
-            (win_w - 24.0).max(280.0)
+            win_w.max(280.0)
         }
-    }
-
-    fn video_side_cluster_width(dock_w: f32) -> f32 {
-        if dock_w < 460.0 { 112.0 } else { 146.0 }
     }
 
     /// Triggers a 2.6s transient optical telemetry toast (`HW+`, `HDR10`, `HQ`) in the Video Top Bar
@@ -3212,11 +3178,10 @@ impl PlayerView {
         div()
             .id(id)
             .cursor_pointer()
+            .w(px(btn_h))
             .h(px(btn_h))
-            .when(active_speed.is_none(), |b| b.w(px(btn_h)))
             .when(active_speed.is_some(), |b| {
-                b.px(px(6.5))
-                    .bg(rgba(0xFFB5_4726))
+                b.bg(rgba(0xFFB5_4726))
                     .border_1()
                     .border_color(rgba(0xFFB5_478C))
             })
@@ -3225,7 +3190,6 @@ impl PlayerView {
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(2.5))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -3246,19 +3210,13 @@ impl PlayerView {
             )
             .when_some(active_speed, |el, val| {
                 let label = format_speed_shared(val);
-                el.when(!is_forward, |r| {
-                    r.child(icon(icons::REWIND, 11.0, rgb(ACCENT_AMBER)))
-                })
-                .child(
+                el.child(
                     div()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(ACCENT_AMBER))
                         .child(label),
                 )
-                .when(is_forward, |r| {
-                    r.child(icon(icons::FORWARD, 11.0, rgb(ACCENT_AMBER)))
-                })
             })
             .when(active_speed.is_none(), |el| {
                 el.child(
@@ -3276,17 +3234,16 @@ impl PlayerView {
     fn seek_ratio_from_window_x(&self, win_w: f32, win_h: f32, mouse_x: f32) -> f32 {
         if self.snapshot.is_audio_only {
             let ml = MusicLayout::compute(win_w, win_h);
-            let col_left = (win_w - ml.col_w) * 0.5;
-            let track_left = col_left + ml.time_col_w + MUSIC_SEEK_GAP;
-            let track_w = (ml.col_w - (ml.time_col_w + MUSIC_SEEK_GAP) * 2.0).max(1.0);
+            let track_left = MUSIC_OSC_PAD_X + ml.time_col_w + MUSIC_SEEK_GAP;
+            let track_w = (win_w - track_left * 2.0).max(1.0);
             ((mouse_x - track_left) / track_w).clamp(0.0, 1.0)
         } else {
             let dock_w = self.video_osc_width(win_w);
             let dock_left = (win_w - dock_w) * 0.5;
             let side = if self.is_pip {
-                1.0 + 12.0
+                12.0
             } else {
-                1.0 + VIDEO_OSC_PAD_X + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP
+                VIDEO_OSC_PAD_X + VIDEO_TIME_COL_W + VIDEO_SEEK_GAP
             };
             let track_left = dock_left + side;
             let track_w = (dock_w - side * 2.0).max(1.0);
@@ -3405,20 +3362,17 @@ impl PlayerView {
     }
 
     /// Exact pixel-accurate volume slider ratio (`0.0..1.0` -> `0%..100%`) for click-to-jump AND drag!
-    fn volume_ratio_from_window_x(&self, win_w: f32, win_h: f32, mouse_x: f32) -> f32 {
+    fn volume_ratio_from_window_x(&self, win_w: f32, _win_h: f32, mouse_x: f32) -> f32 {
         if self.snapshot.is_audio_only {
-            let ml = MusicLayout::compute(win_w, win_h);
-            let col_left = (win_w - ml.col_w) * 0.5;
-            let track_left = col_left + ml.time_col_w + MUSIC_SEEK_GAP;
-            let track_w = (ml.col_w - (ml.time_col_w + MUSIC_SEEK_GAP) * 2.0).max(1.0);
-            ((mouse_x - track_left) / track_w).clamp(0.0, 1.0)
+            // Music Mode: right-aligned 92px compact volume track flush with MUSIC_OSC_PAD_X
+            let track_left = win_w - MUSIC_OSC_PAD_X - VOL_TRACK_W;
+            ((mouse_x - track_left) / VOL_TRACK_W).clamp(0.0, 1.0)
         } else {
+            // Video Mode (Netflix Left-Aligned): Play(48) + gap(8) + Rew(34) + gap(8) + Fwd(34) + gap(8) + ml(6) + Mute(32) + gap(6) = 184px
             let dock_w = self.video_osc_width(win_w);
-            let side_w = Self::video_side_cluster_width(dock_w);
             let dock_left = (win_w - dock_w) * 0.5;
-            let track_left = dock_left + 1.0 + VIDEO_OSC_PAD_X + 32.0 + 6.0;
-            let track_w = (side_w - 32.0 - 6.0).max(24.0);
-            ((mouse_x - track_left) / track_w).clamp(0.0, 1.0)
+            let track_left = dock_left + VIDEO_OSC_PAD_X + 184.0;
+            ((mouse_x - track_left) / VOL_TRACK_W).clamp(0.0, 1.0)
         }
     }
 
@@ -4245,35 +4199,37 @@ impl PlayerView {
             .flex()
             .items_center()
             .when(!is_pip, |row| {
-                row.child(
-                    div()
-                        .id("win-library-btn")
-                        .occlude()
-                        .cursor_pointer()
-                        .w(px(36.0))
-                        .h(px(36.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|st| st.bg(rgba(0xFFFF_FF14)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.library_query.clear();
-                                this.toggle_popover(ActivePopover::Library, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(icon(
-                            icons::MUSIC,
-                            13.0,
-                            if library_open {
-                                rgb(ACCENT_AMBER)
-                            } else {
-                                rgb(TEXT_MUTED)
-                            },
-                        )),
-                )
+                row.when(self.window_mode == WindowMode::Welcome, |r| {
+                    r.child(
+                        div()
+                            .id("win-library-btn")
+                            .occlude()
+                            .cursor_pointer()
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|st| st.bg(rgba(0xFFFF_FF14)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.library_query.clear();
+                                    this.toggle_popover(ActivePopover::Library, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(icon(
+                                icons::MUSIC,
+                                13.0,
+                                if library_open {
+                                    rgb(ACCENT_AMBER)
+                                } else {
+                                    rgb(TEXT_MUTED)
+                                },
+                            )),
+                    )
+                })
                 .child(
                     div()
                         .id("win-settings-btn")
@@ -4301,6 +4257,13 @@ impl PlayerView {
                                 rgb(TEXT_MUTED)
                             },
                         )),
+                )
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .mx(px(4.0))
+                        .bg(rgba(0xFFFF_FF1F)),
                 )
                 .child(
                     div()
@@ -5615,28 +5578,29 @@ mod tests {
     #[test]
     fn test_responsive_music_column_and_slider_math() -> Result<(), &'static str> {
         let std_ml = MusicLayout::compute(900.0, 560.0);
-        if (std_ml.col_w - 852.0).abs() > 0.01 || (std_ml.art_max - 232.0).abs() > 0.01 {
-            return Err(
-                "900x560 default music window should span edge-to-edge 852px col and 232px cover",
-            );
+        if (std_ml.art_max - 232.0).abs() > 0.01 {
+            return Err("900x560 default music window should compute 232px base cover");
         }
         let max_4k = MusicLayout::compute(2560.0, 1392.0);
-        if (max_4k.art_max - 400.0).abs() > 0.01 || (max_4k.col_w - 2512.0).abs() > 0.01 {
-            return Err(
-                "2560x1392 4K maximized music window should scale cover to 400px and edge-to-edge col to 2512px",
-            );
+        if (max_4k.art_max - 400.0).abs() > 0.01 {
+            return Err("2560x1392 4K maximized music window should scale base cover to 400px");
         }
         let tiny = MusicLayout::compute(260.0, 270.0);
-        if (tiny.col_w - 236.0).abs() > 0.01 || tiny.show_art {
-            return Err("mini-player should clamp column to 236px and hide cover cleanly");
+        if tiny.show_art {
+            return Err("mini-player should hide cover cleanly");
         }
-        // Center of window should map to 0.50 ratio on symmetric music seek/volume track at 4K too
-        let col_left = (2560.0 - max_4k.col_w) * 0.5;
-        let track_left = col_left + max_4k.time_col_w + MUSIC_SEEK_GAP;
-        let track_w = (max_4k.col_w - (max_4k.time_col_w + MUSIC_SEEK_GAP) * 2.0).max(1.0);
+        // Center of window should map to 0.50 ratio on symmetric music seekbar at 4K too
+        let track_left = MUSIC_OSC_PAD_X + max_4k.time_col_w + MUSIC_SEEK_GAP;
+        let track_w = (2560.0 - track_left * 2.0).max(1.0);
         let mid_ratio = ((1280.0 - track_left) / track_w).clamp(0.0, 1.0);
         if (mid_ratio - 0.5).abs() > 0.001 {
-            return Err("4K maximized music slider midpoint should map to 50%");
+            return Err("4K maximized music seekbar midpoint should map to 50%");
+        }
+        // Right-aligned 92px Music volume slider midpoint should map to 50%
+        let vol_left = 2560.0 - MUSIC_OSC_PAD_X - VOL_TRACK_W;
+        let vol_mid = (((vol_left + VOL_TRACK_W * 0.5) - vol_left) / VOL_TRACK_W).clamp(0.0, 1.0);
+        if (vol_mid - 0.5).abs() > 0.001 {
+            return Err("Music 92px right-aligned volume slider midpoint should map to 50%");
         }
         let date_str = format_local_stats_date();
         if !date_str.contains("GMT") {

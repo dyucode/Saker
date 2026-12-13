@@ -51,16 +51,28 @@ impl PlayerView {
             (true, false) => s.album.clone(),
             (true, true) => SharedString::new_static(lang.tr("本地音频", "Local Audio")),
         };
+
         let focus_t = self.album_focus_t;
+        let show_art = ml.show_art || focus_t > 0.05;
+        let is_split = win_w >= 680.0 && focus_t < 0.5 && show_art;
         let focus_art_max = (win_h - 86.0).min(win_w - 64.0).clamp(160.0, 560.0);
-        let base_art_max = ml.art_max + (focus_art_max - ml.art_max) * focus_t;
+        let split_base_art = if is_split {
+            (ml.art_max * 1.08)
+                .min((win_h - 196.0).max(180.0))
+                .min(368.0)
+        } else {
+            ml.art_max
+        };
+        let base_art_max = split_base_art + (focus_art_max - split_base_art) * focus_t;
         let art_sz = (base_art_max * self.music_pause_scale).round();
         let art_radius = ml.art_radius + 6.0 * focus_t;
-        let show_art = ml.show_art || focus_t > 0.05;
         let chrome_opacity = (1.0 - focus_t * 1.15).clamp(0.0, 1.0);
         let track_thick = self.is_dragging_seek || self.seek_hover_ratio.is_some();
+        let dsp_active = self.config.peq.enabled || self.config.crossfeed;
+        let show_speed_btns = win_w >= 540.0;
+        let show_vol_slider = win_w >= 460.0;
 
-        // Proposal A: Minimalist optical active indicator (amber icon + 4px glowing dot, zero loud squares!)
+        // Minimalist optical active indicator (amber icon + 4px glowing dot)
         let ib = |id: &'static str, path: &'static str, sz: f32, active: bool| {
             div()
                 .id(id)
@@ -69,7 +81,7 @@ impl PlayerView {
                 .w(px(34.0))
                 .h(px(34.0))
                 .rounded(px(8.0))
-                .hover(|st| st.bg(rgba(0xFFFF_FF14)))
+                .hover(|st| st.bg(rgba(0xFFFF_FF18)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -79,7 +91,7 @@ impl PlayerView {
                     if active {
                         rgb(ACCENT_AMBER)
                     } else {
-                        rgba(0xFFFF_FFD9)
+                        rgba(0xFFFF_FFE0)
                     },
                 ))
                 .when(active, |el| {
@@ -93,6 +105,12 @@ impl PlayerView {
                             .bg(rgb(ACCENT_AMBER)),
                     )
                 })
+        };
+
+        let info_w = if is_split {
+            (win_w - base_art_max - 144.0).clamp(260.0, 480.0)
+        } else {
+            (win_w - 72.0).clamp(220.0, 560.0)
         };
 
         div()
@@ -138,7 +156,7 @@ impl PlayerView {
                     cx.notify();
                 }),
             )
-            // Fixed 36px Top Row (`←` Back & Win11 Caption Buttons)
+            // Fixed 36px Clean Transparent Top Bar (`←` Back · Drag · Settings | Min Max Close)
             .child(
                 div()
                     .h(px(36.0))
@@ -185,28 +203,30 @@ impl PlayerView {
                     )
                     .child(self.render_caption_buttons(window, cx)),
             )
-            // Centered Immersive Stage: Click Album Cover to toggle Pure Album-Centric Minimal Stage!
+            // Apple Music Split Stage (Left: Large Album Cover | Right: Title, Artist & Synced Lyrics)
+            // Gracefully collapses to centered column on narrow windows or Album Focus Mode.
             .child(
                 div()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .pb(px(ml.stage_pb * (1.0 - focus_t)))
+                    .px(px(36.0))
                     .flex()
-                    .flex_col()
                     .items_center()
                     .justify_center()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .items_center()
-                            .when(show_art, |col| {
-                                col.child(
+                            .when(is_split, |st| st.flex_row().items_center().gap(px(44.0)))
+                            .when(!is_split, |st| {
+                                st.flex_col().items_center().gap(px(ml.art_mb * (1.0 - focus_t)))
+                            })
+                            .when(show_art, |stage| {
+                                stage.child(
                                     div()
                                         .w(px(base_art_max))
                                         .h(px(base_art_max))
-                                        .mb(px(ml.art_mb * (1.0 - focus_t)))
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -222,7 +242,7 @@ impl PlayerView {
                                                 .border_color(if focus_t > 0.5 {
                                                     rgba(0xFFB5_4738)
                                                 } else {
-                                                    rgba(0xFFFF_FF1A)
+                                                    rgba(0xFFFF_FF1E)
                                                 })
                                                 .shadow(elevated_shadow())
                                                 .bg(linear_gradient(
@@ -263,639 +283,615 @@ impl PlayerView {
                                         ),
                                 )
                             })
-                            // Title + Unified Darkroom Optical Control Capsule (dissolves cleanly in Album Focus Mode!)
-                            .when(chrome_opacity > 0.01, |col| {
-                                let title_box_w = (win_w - 72.0).clamp(ml.col_w, 680.0);
-                                col.child(
+                            // Right Column (Apple Music Split) or Centered Title + Lyrics
+                            .when(chrome_opacity > 0.01, |stage| {
+                                stage.child(
                                     div()
+                                        .w(px(info_w))
                                         .opacity(chrome_opacity)
                                         .flex()
                                         .flex_col()
-                                        .items_center()
+                                        .when(is_split, Styled::items_start)
+                                        .when(!is_split, Styled::items_center)
+                                        .gap(px(6.0))
                                         .child(
                                             div()
-                                                .w(px(title_box_w))
-                                                .flex()
-                                                .flex_col()
-                                                .items_center()
-                                                .gap(px(3.5))
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .text_center()
-                                                        .font(self.display_font.clone())
-                                                        .text_size(px(ml.title_sz))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(TEXT_PRIMARY))
-                                                        .truncate()
-                                                        .child(title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .text_center()
-                                                        .text_size(px(ml.sub_sz))
-                                                        .text_color(rgb(TEXT_MUTED))
-                                                        .truncate()
-                                                        .child(subtitle),
-                                                ),
-                                        )
-                                        // Darkroom 120fps Synced Lyrics Stage (`.lrc` + embedded, click any line to seek!)
-                                        .when(!self.synced_lyrics.is_empty() && win_h >= 420.0, |box_el| {
-                                            let active_idx = self
-                                                .synced_lyrics
-                                                .active_index(self.snapshot.position);
-                                            let cur_i = active_idx.unwrap_or(0);
-                                            let prev_line = cur_i
-                                                .checked_sub(1)
-                                                .and_then(|i| self.synced_lyrics.lines.get(i));
-                                            let active_line = self.synced_lyrics.lines.get(cur_i);
-                                            let next_line = self.synced_lyrics.lines.get(cur_i + 1);
-                                            let mut lyr_col = div()
-                                                .mt(px(10.0))
-                                                .w(px(title_box_w))
-                                                .px(px(12.0))
-                                                .py(px(6.0))
-                                                .flex()
-                                                .flex_col()
-                                                .items_center()
-                                                .gap(px(4.0));
-                                            if let Some(pl) = prev_line {
-                                                let seek_t = pl.time_secs;
-                                                lyr_col = lyr_col.child(
-                                                    div()
-                                                        .id("lrc-prev")
-                                                        .cursor_pointer()
-                                                        .w_full()
-                                                        .text_center()
-                                                        .text_size(px(12.0))
-                                                        .text_color(rgba(0x94A3_B880))
-                                                        .hover(|st| st.text_color(rgb(TEXT_SECONDARY)))
-                                                        .truncate()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                if let Some(eng) = this.engine() {
-                                                                    eng.seek_exact(seek_t);
-                                                                }
-                                                                cx.stop_propagation();
-                                                            }),
-                                                        )
-                                                        .child(pl.text.clone()),
-                                                );
-                                            }
-                                            if let Some(al) = active_line {
-                                                let seek_t = al.time_secs;
-                                                let is_started = active_idx.is_some();
-                                                lyr_col = lyr_col.child(
-                                                    div()
-                                                        .id("lrc-active")
-                                                        .cursor_pointer()
-                                                        .w_full()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .items_center()
-                                                        .gap(px(2.0))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                if let Some(eng) = this.engine() {
-                                                                    eng.seek_exact(seek_t);
-                                                                }
-                                                                cx.stop_propagation();
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .text_center()
-                                                                .text_size(px(14.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(if is_started {
-                                                                    rgb(ACCENT_AMBER)
-                                                                } else {
-                                                                    rgb(TEXT_SECONDARY)
-                                                                })
-                                                                .truncate()
-                                                                .child(al.text.clone()),
-                                                        )
-                                                        .when_some(
-                                                            al.translation.clone(),
-                                                            |c, tr| {
-                                                                c.child(
-                                                                    div()
-                                                                        .w_full()
-                                                                        .text_center()
-                                                                        .text_size(px(11.5))
-                                                                        .text_color(rgba(
-                                                                            0xE2E8_F0B0,
-                                                                        ))
-                                                                        .truncate()
-                                                                        .child(tr),
-                                                                )
-                                                            },
-                                                        ),
-                                                );
-                                            }
-                                            if let Some(nl) = next_line {
-                                                let seek_t = nl.time_secs;
-                                                lyr_col = lyr_col.child(
-                                                    div()
-                                                        .id("lrc-next")
-                                                        .cursor_pointer()
-                                                        .w_full()
-                                                        .text_center()
-                                                        .text_size(px(12.0))
-                                                        .text_color(rgba(0x94A3_B880))
-                                                        .hover(|st| st.text_color(rgb(TEXT_SECONDARY)))
-                                                        .truncate()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                if let Some(eng) = this.engine() {
-                                                                    eng.seek_exact(seek_t);
-                                                                }
-                                                                cx.stop_propagation();
-                                                            }),
-                                                        )
-                                                        .child(nl.text.clone()),
-                                                );
-                                            }
-                                            box_el.child(lyr_col)
-                                        })
-                                        // Proposal A: Edge-to-Edge Frosted Smoked-Glass Music Control Deck
-                                        .child(
-                                            div()
-                                                .mt(px(ml.seek_mt))
                                                 .w_full()
-                                                .px(px(24.0))
-                                                .pt(px(14.0))
-                                                .pb(px(14.0))
-                                                .border_t_1()
-                                                .border_color(rgba(0xFFFF_FF1C))
-                                                .bg(linear_gradient(
-                                                    180.0,
-                                                    linear_color_stop(rgba(0x1318_26A8), 0.0),
-                                                    linear_color_stop(rgba(0x080A_0FDC), 1.0),
-                                                ))
-                                                .flex()
-                                                .justify_center()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .child(
-                                                    div()
-                                                        .w(px(ml.col_w))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(ml.ctrl_gap.max(7.0)))
-                                                        // Row 1: Current Time | Amber Seekbar | Remaining Time
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(MUSIC_SEEK_GAP))
-                                                                .text_size(px(ml.time_sz))
-                                                                .text_color(rgb(TEXT_MUTED))
-                                                                .child(
-                                                                    div()
-                                                                        .w(px(ml.time_col_w))
-                                                                        .flex_shrink_0()
-                                                                        .flex()
-                                                                        .justify_end()
-                                                                        .text_color(rgba(
-                                                                            0xFFFF_FFE0,
-                                                                        ))
-                                                                        .child(cur_str),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .id("music-seek-hit")
-                                                                        .cursor_pointer()
-                                                                        .flex_1()
-                                                                        .h(px(20.0))
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .on_hover(cx.listener(
-                                                                            |this,
-                                                                             hovered: &bool,
-                                                                             _,
-                                                                             cx| {
-                                                                                if !*hovered
-                                                                                    && !this
-                                                                                        .is_dragging_seek
-                                                                                {
-                                                                                    this.seek_hover_ratio =
-                                                                                        None;
-                                                                                    cx.notify();
-                                                                                }
-                                                                            },
-                                                                        ))
-                                                                        .on_mouse_move(cx.listener(
-                                                                            |this,
-                                                                             ev: &MouseMoveEvent,
-                                                                             window,
-                                                                             cx| {
-                                                                                if this
-                                                                                    .is_dragging_seek
-                                                                                {
-                                                                                    return;
-                                                                                }
-                                                                                let vp = window
-                                                                                    .viewport_size();
-                                                                                this.seek_hover_ratio =
-                                                                                    Some(
-                                                                                        this.seek_ratio_from_window_x(
-                                                                                            f32::from(
-                                                                                                vp.width,
-                                                                                            ),
-                                                                                            f32::from(
-                                                                                                vp.height,
-                                                                                            ),
-                                                                                            f32::from(
-                                                                                                ev.position
-                                                                                                    .x,
-                                                                                            ),
-                                                                                        ),
-                                                                                    );
-                                                                                this.wake_chrome(cx);
-                                                                                cx.notify();
-                                                                            },
-                                                                        ))
-                                                                        .on_mouse_down(
-                                                                            MouseButton::Left,
-                                                                            cx.listener(
-                                                                                |this,
-                                                                                 ev: &MouseDownEvent,
-                                                                                 window,
-                                                                                 cx| {
-                                                                                    let vp = window
-                                                                                        .viewport_size();
-                                                                                    let rel = this
-                                                                                        .seek_ratio_from_window_x(
-                                                                                            f32::from(
-                                                                                                vp.width,
-                                                                                            ),
-                                                                                            f32::from(
-                                                                                                vp.height,
-                                                                                            ),
-                                                                                            f32::from(
-                                                                                                ev.position
-                                                                                                    .x,
-                                                                                            ),
-                                                                                        );
-                                                                                    this.begin_seek_drag(
-                                                                                        rel, cx,
-                                                                                    );
-                                                                                    cx.stop_propagation();
-                                                                                },
-                                                                            ),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .relative()
-                                                                                .w_full()
-                                                                                .h(px(
-                                                                                    if track_thick {
-                                                                                        5.0
-                                                                                    } else {
-                                                                                        3.0
-                                                                                    },
-                                                                                ))
-                                                                                .rounded(px(3.0))
-                                                                                .bg(rgba(0xFFFF_FF29))
-                                                                                .child(
-                                                                                    div()
-                                                                                        .h_full()
-                                                                                        .w(gpui::relative(
-                                                                                            display_pct,
-                                                                                        ))
-                                                                                        .rounded(px(3.0))
-                                                                                        .bg(rgb(
-                                                                                            ACCENT_AMBER,
-                                                                                        )),
-                                                                                )
-                                                                                .when(
-                                                                                    track_thick,
-                                                                                    |bar| {
-                                                                                        bar.child(
-                                                                                            div()
-                                                                                                .absolute()
-                                                                                                .top(px(
-                                                                                                    -3.25,
-                                                                                                ))
-                                                                                                .left(
-                                                                                                    gpui::relative(
-                                                                                                        display_pct,
-                                                                                                    ),
-                                                                                                )
-                                                                                                .ml(px(
-                                                                                                    -6.0,
-                                                                                                ))
-                                                                                                .w(px(12.0))
-                                                                                                .h(px(12.0))
-                                                                                                .rounded(px(
-                                                                                                    6.0,
-                                                                                                ))
-                                                                                                .bg(rgb(
-                                                                                                    0xFFFFFF,
-                                                                                                ))
-                                                                                                .shadow(
-                                                                                                    subtle_shadow(),
-                                                                                                ),
-                                                                                        )
-                                                                                    },
-                                                                                ),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .w(px(ml.time_col_w))
-                                                                        .flex_shrink_0()
-                                                                        .child(rem_str),
+                                                .when(!is_split, Styled::text_center)
+                                                .font(self.display_font.clone())
+                                                .text_size(px(if is_split {
+                                                    ml.title_sz + 4.0
+                                                } else {
+                                                    ml.title_sz
+                                                }))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .when(!is_split, Styled::text_center)
+                                                .text_size(px(ml.sub_sz))
+                                                .text_color(rgba(0xCBD5_E1B8))
+                                                .truncate()
+                                                .child(subtitle),
+                                        )
+                                        // Apple Music 120fps Synced Lyrics Stage (`.lrc` + embedded, click any line to seek!)
+                                        .when(
+                                            !self.synced_lyrics.is_empty() && win_h >= 400.0,
+                                            |box_el| {
+                                                let active_idx = self
+                                                    .synced_lyrics
+                                                    .active_index(self.snapshot.position);
+                                                let cur_i = active_idx.unwrap_or(0);
+                                                let prev_line = cur_i
+                                                    .checked_sub(1)
+                                                    .and_then(|i| self.synced_lyrics.lines.get(i));
+                                                let active_line =
+                                                    self.synced_lyrics.lines.get(cur_i);
+                                                let next_line =
+                                                    self.synced_lyrics.lines.get(cur_i + 1);
+                                                let mut lyr_col = div()
+                                                    .mt(px(if is_split { 14.0 } else { 10.0 }))
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .when(is_split, Styled::items_start)
+                                                    .when(!is_split, Styled::items_center)
+                                                    .gap(px(if is_split { 7.0 } else { 4.0 }));
+                                                if let Some(pl) = prev_line {
+                                                    let seek_t = pl.time_secs;
+                                                    lyr_col = lyr_col.child(
+                                                        div()
+                                                            .id("lrc-prev")
+                                                            .cursor_pointer()
+                                                            .w_full()
+                                                            .when(!is_split, Styled::text_center)
+                                                            .text_size(px(if is_split {
+                                                                14.0
+                                                            } else {
+                                                                12.0
+                                                            }))
+                                                            .text_color(rgba(0xFFFF_FF4D))
+                                                            .hover(|st| {
+                                                                st.text_color(rgb(TEXT_SECONDARY))
+                                                            })
+                                                            .truncate()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if let Some(eng) =
+                                                                            this.engine()
+                                                                        {
+                                                                            eng.seek_exact(seek_t);
+                                                                        }
+                                                                        cx.stop_propagation();
+                                                                    },
                                                                 ),
-                                                        )
-                                                        // Row 2: Unified Transport (Shuffle · Prev · « · Solid Amber Hero Play · » · Next · Repeat)
-                                                        .when(show_controls, |capsule| {
-                                                            capsule
-                                                                .child(
-                                                                    div()
-                                                                        .w_full()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_between()
-                                                                        .child(
-                                                                            ib(
-                                                                                "m-shuffle-btn",
-                                                                                icons::SHUFFLE,
-                                                                                ml.mode_icon_sz,
-                                                                                self.music_shuffle,
+                                                            )
+                                                            .child(pl.text.clone()),
+                                                    );
+                                                }
+                                                if let Some(al) = active_line {
+                                                    let seek_t = al.time_secs;
+                                                    let is_started = active_idx.is_some();
+                                                    lyr_col = lyr_col.child(
+                                                        div()
+                                                            .id("lrc-active")
+                                                            .cursor_pointer()
+                                                            .w_full()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .when(is_split, Styled::items_start)
+                                                            .when(!is_split, Styled::items_center)
+                                                            .gap(px(2.0))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if let Some(eng) =
+                                                                            this.engine()
+                                                                        {
+                                                                            eng.seek_exact(seek_t);
+                                                                        }
+                                                                        cx.stop_propagation();
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .when(
+                                                                        !is_split,
+                                                                        Styled::text_center,
+                                                                    )
+                                                                    .text_size(px(if is_split {
+                                                                        16.5
+                                                                    } else {
+                                                                        14.0
+                                                                    }))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(if is_started {
+                                                                        rgb(TEXT_PRIMARY)
+                                                                    } else {
+                                                                        rgb(TEXT_SECONDARY)
+                                                                    })
+                                                                    .truncate()
+                                                                    .child(al.text.clone()),
+                                                            )
+                                                            .when_some(
+                                                                al.translation.clone(),
+                                                                |c, tr| {
+                                                                    c.child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .when(
+                                                                                !is_split,
+                                                                                Styled::text_center,
                                                                             )
-                                                                            .on_mouse_down(
-                                                                                MouseButton::Left,
-                                                                                cx.listener(
-                                                                                    |this, _, _, cx| {
-                                                                                        this.music_shuffle =
-                                                                                            !this
-                                                                                                .music_shuffle;
-                                                                                        this.refresh_gapless_next();
-                                                                                        cx.stop_propagation();
-                                                                                        cx.notify();
-                                                                                    },
-                                                                                ),
-                                                                            ),
-                                                                        )
-                                                                        .child(
-                                                                            ib(
-                                                                                "m-prev-btn",
-                                                                                icons::PREV,
-                                                                                ml.prev_next_sz,
-                                                                                false,
-                                                                            )
-                                                                            .on_mouse_down(
-                                                                                MouseButton::Left,
-                                                                                cx.listener(
-                                                                                    |this, _, _, cx| {
-                                                                                        this.play_playlist_delta(
-                                                                                            -1, cx,
-                                                                                        );
-                                                                                        cx.stop_propagation();
-                                                                                    },
-                                                                                ),
-                                                                            ),
-                                                                        )
-                                                                        .child(
-                                                                            self.render_speed_transport_button(
-                                                                                "m-rew-btn",
-                                                                                false,
-                                                                                32.0,
-                                                                                16.0,
-                                                                                cx,
-                                                                            ),
-                                                                        )
-                                                                        .child(
-                                                                            self.render_hero_play_button(
-                                                                                "m-play-btn",
-                                                                                ml.play_sz,
-                                                                                ml.play_icon_sz,
-                                                                                cx,
-                                                                            ),
-                                                                        )
-                                                                        .child(
-                                                                            self.render_speed_transport_button(
-                                                                                "m-fwd-btn",
-                                                                                true,
-                                                                                32.0,
-                                                                                16.0,
-                                                                                cx,
-                                                                            ),
-                                                                        )
-                                                                        .child(
-                                                                            ib(
-                                                                                "m-next-btn",
-                                                                                icons::NEXT,
-                                                                                ml.prev_next_sz,
-                                                                                false,
-                                                                            )
-                                                                            .on_mouse_down(
-                                                                                MouseButton::Left,
-                                                                                cx.listener(
-                                                                                    |this, _, _, cx| {
-                                                                                        this.play_playlist_delta(
-                                                                                            1, cx,
-                                                                                        );
-                                                                                        cx.stop_propagation();
-                                                                                    },
-                                                                                ),
-                                                                            ),
-                                                                        )
-                                                                        .child(
-                                                                            ib(
-                                                                                "m-repeat-btn",
-                                                                                icons::REPEAT,
-                                                                                ml.mode_icon_sz,
-                                                                                self.music_repeat,
-                                                                            )
-                                                                            .on_mouse_down(
-                                                                                MouseButton::Left,
-                                                                                cx.listener(
-                                                                                    |this, _, _, cx| {
-                                                                                        this.music_repeat =
-                                                                                            !this
-                                                                                                .music_repeat;
-                                                                                        this.refresh_gapless_next();
-                                                                                        cx.stop_propagation();
-                                                                                        cx.notify();
-                                                                                    },
-                                                                                ),
-                                                                            ),
-                                                                        ),
-                                                                )
-                                                                // Row 3: Unified Single-Mute-Icon Volume Bar + Right Playlist Queue Button
-                                                                .child(
-                                                                    div()
-                                                                        .w_full()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .gap(px(MUSIC_SEEK_GAP))
-                                                                        .child(
-                                                                            div()
-                                                                                .id("m-mute-btn")
-                                                                                .cursor_pointer()
-                                                                                .w(px(ml.time_col_w))
-                                                                                .h(px(26.0))
-                                                                                .flex_shrink_0()
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .justify_end()
-                                                                                .on_mouse_down(
-                                                                                    MouseButton::Left,
-                                                                                    cx.listener(
-                                                                                        |this,
-                                                                                         _,
-                                                                                         _,
-                                                                                         cx| {
-                                                                                            if let Some(
-                                                                                                eng,
-                                                                                            ) = this
-                                                                                                .engine()
-                                                                                            {
-                                                                                                eng.toggle_mute();
-                                                                                                this.snapshot
-                                                                                                    .is_muted = !this
-                                                                                                    .snapshot
-                                                                                                    .is_muted;
-                                                                                                cx.notify();
-                                                                                            }
-                                                                                            cx.stop_propagation();
-                                                                                        },
-                                                                                    ),
-                                                                                )
-                                                                                .child(icon(
-                                                                                    volume_icon_for(
-                                                                                        s.is_muted,
-                                                                                        s.volume,
-                                                                                    ),
-                                                                                    15.5,
-                                                                                    if s.is_muted {
-                                                                                        rgb(0xF87171)
-                                                                                    } else {
-                                                                                        rgba(0xFFFF_FFD9)
-                                                                                    },
-                                                                                )),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .id("music-vol-slider")
-                                                                                .cursor_pointer()
-                                                                                .flex_1()
-                                                                                .h(px(20.0))
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .on_mouse_down(
-                                                                                    MouseButton::Left,
-                                                                                    cx.listener(
-                                                                                        |this,
-                                                                                         ev: &MouseDownEvent,
-                                                                                         window,
-                                                                                         cx| {
-                                                                                            this.is_dragging_volume =
-                                                                                                true;
-                                                                                            let vp = window
-                                                                                                .viewport_size();
-                                                                                            this.apply_volume_from_mouse_x(
-                                                                                                f32::from(
-                                                                                                    vp.width,
-                                                                                                ),
-                                                                                                f32::from(
-                                                                                                    vp.height,
-                                                                                                ),
-                                                                                                f32::from(
-                                                                                                    ev.position
-                                                                                                        .x,
-                                                                                                ),
-                                                                                                cx,
-                                                                                            );
-                                                                                            this.wake_chrome(
-                                                                                                cx,
-                                                                                            );
-                                                                                            cx.stop_propagation();
-                                                                                        },
-                                                                                    ),
-                                                                                )
-                                                                                .child(
-                                                                                    div()
-                                                                                        .relative()
-                                                                                        .w_full()
-                                                                                        .h(px(3.0))
-                                                                                        .rounded(px(
-                                                                                            2.0,
-                                                                                        ))
-                                                                                        .bg(rgba(
-                                                                                            0xFFFF_FF26,
-                                                                                        ))
-                                                                                        .child(
-                                                                                            div()
-                                                                                                .h_full()
-                                                                                                .w(gpui::relative(
-                                                                                                    vol_ratio,
-                                                                                                ))
-                                                                                                .rounded(
-                                                                                                    px(2.0),
-                                                                                                )
-                                                                                                .bg(rgba(
-                                                                                                    0xF8FA_FCD6,
-                                                                                                )),
-                                                                                        ),
-                                                                                ),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .id("m-queue-btn")
-                                                                                .cursor_pointer()
-                                                                                .w(px(ml.time_col_w))
-                                                                                .h(px(26.0))
-                                                                                .flex_shrink_0()
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .justify_start()
-                                                                                .on_mouse_down(
-                                                                                    MouseButton::Left,
-                                                                                    cx.listener(
-                                                                                        |this,
-                                                                                         _,
-                                                                                         _,
-                                                                                         cx| {
-                                                                                            this.drawer_tab =
-                                                                                                DrawerTab::Queue;
-                                                                                            this.toggle_drawer(
-                                                                                                cx,
-                                                                                            );
-                                                                                            cx.stop_propagation();
-                                                                                        },
-                                                                                    ),
-                                                                                )
-                                                                                .child(icon(
-                                                                                    icons::CHAPTERS,
-                                                                                    15.5,
-                                                                                    if self
-                                                                                        .drawer_open
-                                                                                    {
-                                                                                        rgb(ACCENT_AMBER)
-                                                                                    } else {
-                                                                                        rgba(0xFFFF_FFB3)
-                                                                                    },
-                                                                                )),
-                                                                        ),
-                                                                )
-                                                        }),
-                                                ),
+                                                                            .text_size(px(
+                                                                                if is_split {
+                                                                                    12.5
+                                                                                } else {
+                                                                                    11.5
+                                                                                },
+                                                                            ))
+                                                                            .text_color(rgba(
+                                                                                0xFFB5_47CC,
+                                                                            ))
+                                                                            .truncate()
+                                                                            .child(tr),
+                                                                    )
+                                                                },
+                                                            ),
+                                                    );
+                                                }
+                                                if let Some(nl) = next_line {
+                                                    let seek_t = nl.time_secs;
+                                                    lyr_col = lyr_col.child(
+                                                        div()
+                                                            .id("lrc-next")
+                                                            .cursor_pointer()
+                                                            .w_full()
+                                                            .when(!is_split, Styled::text_center)
+                                                            .text_size(px(if is_split {
+                                                                14.0
+                                                            } else {
+                                                                12.0
+                                                            }))
+                                                            .text_color(rgba(0xFFFF_FF4D))
+                                                            .hover(|st| {
+                                                                st.text_color(rgb(TEXT_SECONDARY))
+                                                            })
+                                                            .truncate()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if let Some(eng) =
+                                                                            this.engine()
+                                                                        {
+                                                                            eng.seek_exact(seek_t);
+                                                                        }
+                                                                        cx.stop_propagation();
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(nl.text.clone()),
+                                                    );
+                                                }
+                                                box_el.child(lyr_col)
+                                            },
                                         ),
                                 )
                             }),
                     ),
             )
+            // 100% Pure Transparent 2-Row Full-Width Bottom Control Bar
+            // (Row 1: Edge-to-Edge Seekbar | Row 2: Library+DSP · Symmetric 7-Key Transport · Queue+92px Volume)
+            .when(chrome_opacity > 0.01, |root| {
+                root.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(MUSIC_OSC_PAD_X))
+                        .pb(px(16.0))
+                        .pt(px(6.0))
+                        .opacity(chrome_opacity)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        // Row 1: Full-Width Edge-to-Edge Seekbar
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(MUSIC_SEEK_GAP))
+                                .text_size(px(ml.time_sz))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(
+                                    div()
+                                        .w(px(ml.time_col_w))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .text_color(rgba(0xFFFF_FFE0))
+                                        .child(cur_str),
+                                )
+                                .child(
+                                    div()
+                                        .id("music-seek-hit")
+                                        .cursor_pointer()
+                                        .flex_1()
+                                        .h(px(20.0))
+                                        .flex()
+                                        .items_center()
+                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                            if !*hovered && !this.is_dragging_seek {
+                                                this.seek_hover_ratio = None;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .on_mouse_move(cx.listener(
+                                            |this, ev: &MouseMoveEvent, window, cx| {
+                                                if this.is_dragging_seek {
+                                                    return;
+                                                }
+                                                let vp = window.viewport_size();
+                                                this.seek_hover_ratio = Some(
+                                                    this.seek_ratio_from_window_x(
+                                                        f32::from(vp.width),
+                                                        f32::from(vp.height),
+                                                        f32::from(ev.position.x),
+                                                    ),
+                                                );
+                                                this.wake_chrome(cx);
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                                let vp = window.viewport_size();
+                                                let rel = this.seek_ratio_from_window_x(
+                                                    f32::from(vp.width),
+                                                    f32::from(vp.height),
+                                                    f32::from(ev.position.x),
+                                                );
+                                                this.begin_seek_drag(rel, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .h(px(if track_thick { 5.0 } else { 3.0 }))
+                                                .rounded(px(3.0))
+                                                .bg(rgba(0xFFFF_FF30))
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(gpui::relative(display_pct))
+                                                        .rounded(px(3.0))
+                                                        .bg(rgb(ACCENT_AMBER)),
+                                                )
+                                                .when(track_thick, |bar| {
+                                                    bar.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(-3.5))
+                                                            .left(gpui::relative(display_pct))
+                                                            .ml(px(-6.0))
+                                                            .w(px(12.0))
+                                                            .h(px(12.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(rgb(0xFFFFFF))
+                                                            .shadow(subtle_shadow()),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(ml.time_col_w))
+                                        .flex_shrink_0()
+                                        .child(rem_str),
+                                ),
+                        )
+                        // Row 2: 3-Zone Mainstream Bar (Left: Library + DSP | Center: 7-Key Transport | Right: Queue + 92px Volume)
+                        .when(show_controls, |deck| {
+                            deck.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    // Left Zone: Lightning Music Library + Audiophile DSP / PEQ
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_start()
+                                            .gap(px(6.0))
+                                            .child(
+                                                ib(
+                                                    "m-library-btn",
+                                                    icons::MUSIC,
+                                                    16.0,
+                                                    self.active_popover == ActivePopover::Library,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.library_query.clear();
+                                                        this.toggle_popover(
+                                                            ActivePopover::Library,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                            )
+                                            .child(
+                                                ib(
+                                                    "m-dsp-btn",
+                                                    icons::AUDIO_LINES,
+                                                    16.5,
+                                                    dsp_active,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.toggle_popover(
+                                                            ActivePopover::Settings,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                            ),
+                                    )
+                                    // Center Zone: Symmetric 7-Key Transport
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                ib(
+                                                    "m-shuffle-btn",
+                                                    icons::SHUFFLE,
+                                                    ml.mode_icon_sz,
+                                                    self.music_shuffle,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.music_shuffle = !this.music_shuffle;
+                                                        this.refresh_gapless_next();
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                            )
+                                            .child(
+                                                ib(
+                                                    "m-prev-btn",
+                                                    icons::PREV,
+                                                    ml.prev_next_sz,
+                                                    false,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.play_playlist_delta(-1, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                            )
+                                            .when(show_speed_btns, |row| {
+                                                row.child(self.render_speed_transport_button(
+                                                    "m-rew-btn",
+                                                    false,
+                                                    34.0,
+                                                    16.5,
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(self.render_hero_play_button(
+                                                "m-play-btn",
+                                                42.0,
+                                                19.0,
+                                                cx,
+                                            ))
+                                            .when(show_speed_btns, |row| {
+                                                row.child(self.render_speed_transport_button(
+                                                    "m-fwd-btn",
+                                                    true,
+                                                    34.0,
+                                                    16.5,
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(
+                                                ib(
+                                                    "m-next-btn",
+                                                    icons::NEXT,
+                                                    ml.prev_next_sz,
+                                                    false,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.play_playlist_delta(1, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                            )
+                                            .child(
+                                                ib(
+                                                    "m-repeat-btn",
+                                                    icons::REPEAT,
+                                                    ml.mode_icon_sz,
+                                                    self.music_repeat,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.music_repeat = !this.music_repeat;
+                                                        this.refresh_gapless_next();
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                            ),
+                                    )
+                                    // Right Zone: Queue + Compact 92px Volume Slider (Spotify / Apple Music / Tidal standard)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(4.0))
+                                            .child(
+                                                ib(
+                                                    "m-queue-btn",
+                                                    icons::CHAPTERS,
+                                                    16.5,
+                                                    self.drawer_open,
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.drawer_tab = DrawerTab::Queue;
+                                                        this.toggle_drawer(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .ml(px(4.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .id("m-mute-btn")
+                                                            .cursor_pointer()
+                                                            .w(px(32.0))
+                                                            .h(px(32.0))
+                                                            .rounded(px(8.0))
+                                                            .border_1()
+                                                            .border_color(if s.is_muted {
+                                                                rgba(0xF871_7173)
+                                                            } else {
+                                                                rgba(0x0000_0000)
+                                                            })
+                                                            .when(s.is_muted, |st| {
+                                                                st.bg(rgba(0xF871_711F))
+                                                            })
+                                                            .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    if let Some(eng) = this.engine()
+                                                                    {
+                                                                        eng.toggle_mute();
+                                                                        this.snapshot.is_muted =
+                                                                            !this.snapshot.is_muted;
+                                                                        cx.notify();
+                                                                    }
+                                                                    cx.stop_propagation();
+                                                                }),
+                                                            )
+                                                            .child(icon(
+                                                                volume_icon_for(
+                                                                    s.is_muted, s.volume,
+                                                                ),
+                                                                16.5,
+                                                                if s.is_muted {
+                                                                    rgb(0xF87171)
+                                                                } else {
+                                                                    rgba(0xFFFF_FFE0)
+                                                                },
+                                                            )),
+                                                    )
+                                                    .when(show_vol_slider, |vol_box| {
+                                                        vol_box.child(
+                                                            div()
+                                                                .id("music-vol-slider")
+                                                                .cursor_pointer()
+                                                                .w(px(VOL_TRACK_W))
+                                                                .h(px(20.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        |this,
+                                                                         ev: &MouseDownEvent,
+                                                                         window,
+                                                                         cx| {
+                                                                            this.is_dragging_volume =
+                                                                                true;
+                                                                            let vp = window
+                                                                                .viewport_size();
+                                                                            this.apply_volume_from_mouse_x(
+                                                                                f32::from(vp.width),
+                                                                                f32::from(
+                                                                                    vp.height,
+                                                                                ),
+                                                                                f32::from(
+                                                                                    ev.position.x,
+                                                                                ),
+                                                                                cx,
+                                                                            );
+                                                                            this.wake_chrome(cx);
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .relative()
+                                                                        .w_full()
+                                                                        .h(px(3.0))
+                                                                        .rounded(px(2.0))
+                                                                        .bg(rgba(0xFFFF_FF30))
+                                                                        .child(
+                                                                            div()
+                                                                                .h_full()
+                                                                                .w(gpui::relative(
+                                                                                    vol_ratio,
+                                                                                ))
+                                                                                .rounded(px(2.0))
+                                                                                .bg(rgb(0xF8FAFC)),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                        }),
+                )
+            })
             // Pure Album-Centric Minimal Stage: 2px whisper-thin bottom amber progress hairline
             .when(focus_t > 0.05, |root| {
                 root.child(
@@ -917,8 +913,4 @@ impl PlayerView {
             })
             .when(self.drawer_open, |root| root.child(self.render_right_drawer(cx)))
     }
-
-    // =========================================================================
-    // Open URL Modal (`打开链接…` — Paste / Edit / Enter to Play)
-    // =========================================================================
 }
