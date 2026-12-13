@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Native macOS Apple Silicon `VideoToolbox` + `CoreMedia` + `CoreVideo` (`IOSurface` / Metal)
 //! Zero-Copy Hardware Video Decoder (`v1.5`).
 //!
@@ -305,7 +307,6 @@ pub struct VtHardwareDecoder {
     session: VTDecompressionSessionRef,
     format_desc: CMFormatDescriptionRef,
     queue: Arc<VtOutputQueue>,
-    queue_raw: *const VtOutputQueue,
 }
 
 // SAFETY: `VtHardwareDecoder` synchronizes output via `Mutex` and is owned by a single decode worker.
@@ -462,7 +463,6 @@ impl VtHardwareDecoder {
             session,
             format_desc,
             queue,
-            queue_raw,
         })
     }
 
@@ -555,6 +555,7 @@ impl VtHardwareDecoder {
         }
     }
 
+    #[must_use]
     pub fn pop_frame(&self) -> Option<VtDecodedFrame> {
         self.queue.frames.lock().pop_front()
     }
@@ -562,7 +563,6 @@ impl VtHardwareDecoder {
 
 impl Drop for VtHardwareDecoder {
     fn drop(&mut self) {
-        let _ = self.queue_raw;
         if !self.session.is_null() {
             // SAFETY: Wait for in-flight callbacks and invalidate before dropping `self.queue`.
             unsafe {
