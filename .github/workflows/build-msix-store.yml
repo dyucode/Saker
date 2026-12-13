@@ -1,0 +1,68 @@
+name: Build Microsoft Store MSIX (x64 + ARM64 · Artifact Only)
+
+# Manual-trigger ONLY: produces unsigned Partner Center MSIX packages as private
+# GitHub Actions Artifacts without creating any GitHub Release or tag.
+on:
+  workflow_dispatch:
+    inputs:
+      version_quad:
+        description: "4-part Microsoft Store quad version (must be > current Store version, e.g. 1.5.1.0)"
+        required: true
+        default: "1.5.1.0"
+
+jobs:
+  msix-x64:
+    name: Build Store MSIX (Windows x64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pack Saker x64 MSIX
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          .\scripts\build-msix.ps1 -Version "${{ inputs.version_quad }}" -Arch "x64"
+
+      - name: Upload x64 MSIX artifact (Partner Center)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Saker-${{ inputs.version_quad }}-x64-msix
+          path: dist/msstore/Saker-*-x64.msix
+          retention-days: 30
+
+  msix-arm64:
+    name: Build Store MSIX (Windows 11 ARM64 Native)
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (aarch64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pack Saker ARM64 MSIX
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          .\scripts\build-msix.ps1 -Version "${{ inputs.version_quad }}" -Arch "arm64"
+
+      - name: Upload ARM64 MSIX artifact (Partner Center)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Saker-${{ inputs.version_quad }}-arm64-msix
+          path: dist/msstore/Saker-*-arm64.msix
+          retention-days: 30

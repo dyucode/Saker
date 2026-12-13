@@ -16,7 +16,7 @@ if ($inPath -and (Test-Path $inPath.Source)) {
 $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
 if (Test-Path $kitsRoot) {
     $sdkFxc = Get-ChildItem -Path $kitsRoot -Recurse -Filter "fxc.exe" -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match "\\x64\\fxc\.exe$" } |
+        Where-Object { $_.FullName -match "\\(arm64|x64)\\fxc\.exe$" } |
         Sort-Object FullName -Descending |
         Select-Object -First 1
     if ($sdkFxc) {

@@ -39,7 +39,7 @@ function Find-WinSdkTool([string]$ToolName) {
     foreach ($r in $searchRoots) {
         if (Test-Path $r) {
             $found = Get-ChildItem -Path $r -Recurse -Filter $ToolName -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -match "\\x64\\$([regex]::Escape($ToolName))$" } |
+                Where-Object { $_.FullName -match "\\(arm64|x64)\\$([regex]::Escape($ToolName))$" } |
                 Sort-Object FullName -Descending |
                 Select-Object -First 1
             if ($found) { return $found.FullName }
