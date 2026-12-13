@@ -1,10 +1,6 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-
 mod artwork;
 mod audio_dsp;
 mod cue_sheet;
-#[cfg(target_os = "windows")]
-mod d3d11_optical;
 mod display_ctrl;
 mod glsl_shaders;
 mod hw_thumbnailer;

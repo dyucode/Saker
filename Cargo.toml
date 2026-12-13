@@ -2,7 +2,7 @@
 name = "saker"
 version = "1.5.0"
 edition = "2024"
-description = "Saker — Zero-wakeup, zero-copy 4K HDR native cinema player built with Rust, Zed GPUI, and libmpv (vo=gpu-next)"
+description = "Saker — Pure-Rust native 8K HDR & Hi-Fi media player for macOS Apple Silicon"
 license = "GPL-3.0"
 
 [dependencies]
@@ -30,51 +30,6 @@ symphonia = { version = "0.5", default-features = false, features = [
     "wav",
     "mkv",
 ] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-core = "0.61"
-windows = { version = "0.61", features = [
-    "Foundation",
-    "Media",
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D10",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_DirectComposition",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Media_Audio",
-    "Win32_Media_KernelStreaming",
-    "Win32_Media_MediaFoundation",
-    "Win32_Media_Multimedia",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Memory",
-    "Win32_System_Performance",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-    "Win32_System_WinRT",
-] }
-windows-sys = { version = "0.59", features = [
-    "Win32_Devices_Display",
-    "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Pipes",
-    "Win32_System_Power",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Threading",
-    "Win32_UI_Shell",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_WindowsAndMessaging",
-] }
-
-[target.'cfg(target_os = "windows")'.build-dependencies]
-embed-resource = "3.0"
 
 # =============================================================================
 # Saker Rust Coding Guidelines (MISRA-equivalent static enforcement via rustc/clippy)

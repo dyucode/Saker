@@ -1,56 +1,12 @@
-name: CI (Windows x64 · Windows ARM64 · macOS Apple Silicon)
+name: CI (macOS Apple Silicon Native)
 
 on:
   push:
-    branches: [main, "1.2-next", "1.3-arm64", "1.4-macos", "feat/**"]
+    branches: ["macos-native"]
   pull_request:
+    branches: ["macos-native"]
 
 jobs:
-  check-x64:
-    name: Windows x64 (fmt · clippy -D warnings · test)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Format check
-        run: cargo fmt --check
-
-      - name: Strict static analysis (MISRA-inspired lint gate)
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Unit tests
-        run: cargo test -- --test-threads=1
-
-  test-arm64-native:
-    name: Windows 11 ARM64 Native (Real ARM64 Silicon · NEON Tests)
-    runs-on: windows-11-arm
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust stable (native aarch64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: ARM64 NEON strict static analysis (clippy -D warnings)
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Native ARM64 unit & NEON SIMD test suite
-        run: cargo test -- --test-threads=1
-
   test-macos-apple-silicon:
     name: macOS Apple Silicon M-Series (aarch64-apple-darwin · Metal & NEON)
     runs-on: macos-15
@@ -68,36 +24,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Format check
+        run: cargo fmt --check
+
       - name: Apple Silicon strict static analysis (clippy -D warnings)
-        run: |
-          set +e
-          set -o pipefail
-          cargo clippy --all-targets --message-format=short -- -D warnings 2>&1 | tee /tmp/clippy.log
-          rc=${PIPESTATUS[0]}
-          if [ "$rc" -ne 0 ]; then
-            grep -E '^src/|^error(\[|:)' /tmp/clippy.log | head -n 10 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit "$rc"
-          fi
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Native Apple Silicon unit & NEON SIMD test suite
-        run: |
-          set +e
-          set -o pipefail
-          cargo test -- --test-threads=1 2>&1 | tee /tmp/test.log
-          rc=${PIPESTATUS[0]}
-          if [ "$rc" -ne 0 ]; then
-            grep -E '(FAILED|Error:|panicked|error\[)' /tmp/test.log | head -n 25 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit "$rc"
-          fi
+        run: cargo test -- --test-threads=1
 
       - name: Install Homebrew mpv & dylibbundler (self-contained Frameworks)
         run: brew install mpv dylibbundler
@@ -112,6 +51,6 @@ jobs:
       - name: Upload macOS Apple Silicon DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Saker-1.5.0-macos-arm64-dmg
+          name: Saker-macos-native-arm64-dmg
           path: dist/Saker-1.5.0-macos-arm64.dmg
           retention-days: 30
