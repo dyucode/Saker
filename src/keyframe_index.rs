@@ -101,6 +101,7 @@ impl KeyframeIndex {
 
     /// Decides whether an active drag-scrub seek can afford exact frame decoding (`< 18 ms`)
     /// or should jump straight to the nearest IDR keyframe (`< 10 ms`, zero P/B discard backlog).
+    #[allow(dead_code)]
     #[must_use]
     pub fn should_scrub_exact(&self, target_secs: f64, current_secs: f64) -> bool {
         // Short forward micro-scrub inside the currently decoded GOP window: reuse live DPB chain!

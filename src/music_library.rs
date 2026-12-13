@@ -166,7 +166,7 @@ pub fn scan_library_folders(folders: &[String]) -> Vec<LibraryTrack> {
 }
 
 fn walk_audio_dir(dir: &Path, depth: usize, out: &mut Vec<LibraryTrack>) {
-    if depth > 6 {
+    if depth > 12 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -183,14 +183,17 @@ fn walk_audio_dir(dir: &Path, depth: usize, out: &mut Vec<LibraryTrack>) {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_dir() {
+        // Follow Windows junctions/symlinks/NAS reparse points safely (depth-bounded to 12)
+        let is_dir = ft.is_dir() || (!ft.is_file() && path.is_dir());
+        let is_file = ft.is_file() || (!is_dir && path.is_file());
+        if is_dir {
             let name = entry.file_name();
             let s = name.to_string_lossy();
             if s.starts_with('.') || s.starts_with('#') || s.eq_ignore_ascii_case("@eaDir") {
                 continue;
             }
             walk_audio_dir(&path, depth + 1, out);
-        } else if ft.is_file() {
+        } else if is_file {
             let path_str = path.to_string_lossy().into_owned();
             if !crate::storage::is_audio_path(&path_str) {
                 continue;
@@ -233,17 +236,36 @@ pub fn search_tracks<'a>(
     query: &str,
     limit: usize,
 ) -> Vec<&'a LibraryTrack> {
+    search_tracks_filtered(tracks, query, LibrarySmartFilter::All, limit)
+}
+
+/// Multi-token search with `LibrarySmartFilter` applied BEFORE `limit` truncation so Lossless/DSD
+/// tracks past index 200 are never hidden behind MP3s!
+#[must_use]
+pub fn search_tracks_filtered<'a>(
+    tracks: &'a [LibraryTrack],
+    query: &str,
+    filter: LibrarySmartFilter,
+    limit: usize,
+) -> Vec<&'a LibraryTrack> {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(str::to_lowercase)
         .filter(|t| !t.is_empty())
         .collect();
     if tokens.is_empty() {
-        return tracks.iter().take(limit).collect();
+        return tracks
+            .iter()
+            .filter(|tr| filter.matches_ext(&tr.ext))
+            .take(limit)
+            .collect();
     }
     tracks
         .iter()
         .filter(|tr| {
+            if !filter.matches_ext(&tr.ext) {
+                return false;
+            }
             let t_low = tr.title.to_lowercase();
             let a_low = tr.artist.to_lowercase();
             let alb_low = tr.album.to_lowercase();

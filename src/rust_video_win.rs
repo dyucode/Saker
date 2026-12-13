@@ -3443,15 +3443,14 @@ fn video_decode_present_loop(
                                     let half_frame_hns =
                                         ((0.45 / p_fps.max(24.0)) * 10_000_000.0).round() as i64;
                                     if seek_mf_reader_all_hns(&reader, target_hns) {
-                                        // P2-3: IDR Frame 0 preview is already presented at ~6 ms;
-                                        // 260 frames / 240 ms covers 4.3s long-GOP 60fps streams cleanly
-                                        // while remaining immediately preemptible by newer drags!
+                                        // Cap exact-seek chase to 45 ms / 24 frames so long-GOP 4K60
+                                        // streams resume smooth playback immediately with zero hitch!
                                         let chase_deadline =
-                                            Instant::now() + Duration::from_millis(240);
+                                            Instant::now() + Duration::from_millis(45);
                                         let mut sent_idr_preview = false;
                                         let mut settled: Option<(IMFSample, i64)> = None;
 
-                                        for _ in 0..260 {
+                                        for _ in 0..24 {
                                             if p_seek.has_newer(seen_seek_seq)
                                                 || p_stop.load(Ordering::Acquire)
                                             {

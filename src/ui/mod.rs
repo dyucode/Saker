@@ -706,12 +706,13 @@ impl PlayerView {
                     )
                 })
                 .await;
-            let _ = update_view_safe(ep_win, &this, cx, |view, _| {
+            let _ = update_view_safe(ep_win, &this, cx, |view, cx| {
                 if view.last_default_audio_endpoint.is_none() {
                     view.last_default_audio_endpoint = ep;
                 }
                 if view.library_tracks.is_empty() && !cached_lib.is_empty() {
                     view.library_tracks = cached_lib;
+                    cx.notify();
                 }
             })
             .await;
@@ -1953,10 +1954,15 @@ impl PlayerView {
     }
 
     fn start_library_scan(&mut self, cx: &mut Context<Self>) {
-        if self.library_scanning || self.config.library_folders.is_empty() {
+        if self.library_scanning {
+            return;
+        }
+        if self.config.library_folders.is_empty() {
+            Self::pick_library_folder(self.win_handle, self.config.lang(), cx);
             return;
         }
         self.library_scanning = true;
+        cx.notify();
         let folders = self.config.library_folders.clone();
         let win_handle = self.win_handle;
         let (tx, rx) = async_channel::bounded::<Vec<crate::music_library::LibraryTrack>>(1);
@@ -1979,6 +1985,7 @@ impl PlayerView {
                         UiLang::En => format!("Indexed {count} music tracks"),
                     };
                     view.show_osd(icons::MUSIC, msg, cx);
+                    let _ = view.wake_tx.try_send(WakeSignal::StateChanged);
                     cx.notify();
                 })
                 .await;
@@ -1987,20 +1994,42 @@ impl PlayerView {
         .detach();
     }
 
+    fn remove_library_folder(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.config.library_folders.len() {
+            self.config.library_folders.remove(idx);
+            save_config(&self.config);
+            if self.config.library_folders.is_empty() {
+                self.library_tracks.clear();
+                crate::music_library::save_library_cache(&self.library_tracks);
+                cx.notify();
+            } else {
+                self.start_library_scan(cx);
+            }
+        }
+    }
+
     fn pick_library_folder(win_handle: AnyWindowHandle, lang: UiLang, cx: &mut Context<Self>) {
+        if FILE_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let title = lang
             .tr("添加本地或 NAS 音乐目录", "Add Local or NAS Music Folder")
             .to_string();
         let (tx, rx) = async_channel::bounded::<Option<String>>(1);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("saker-lib-folder".into())
             .spawn(move || {
                 let picked = rfd::FileDialog::new()
                     .set_title(&title)
                     .pick_folder()
                     .map(|p| p.to_string_lossy().into_owned());
+                FILE_DIALOG_OPEN.store(false, Ordering::SeqCst);
                 let _ = tx.try_send(picked);
             });
+        if spawned.is_err() {
+            FILE_DIALOG_OPEN.store(false, Ordering::SeqCst);
+            return;
+        }
         cx.spawn(async move |this, cx| {
             if let Ok(Some(folder)) = rx.recv().await {
                 let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
@@ -2014,6 +2043,7 @@ impl PlayerView {
                         save_config(&view.config);
                     }
                     view.start_library_scan(cx);
+                    let _ = view.wake_tx.try_send(WakeSignal::StateChanged);
                     cx.notify();
                 })
                 .await;
@@ -3407,7 +3437,13 @@ impl PlayerView {
                     eng.hot()
                         .position_bits
                         .store(target.to_bits(), Ordering::Relaxed);
-                    eng.seek_exact(target);
+                    if self.snapshot.is_audio_only {
+                        eng.seek_exact(target);
+                    } else {
+                        // Video progress-bar drop: use instant IDR keyframe seek (`< 15 ms`)
+                        // instead of multi-hundred-frame exact GOP chase to eliminate post-drag hitch!
+                        eng.seek_fast(target);
+                    }
                 }
             }
         }

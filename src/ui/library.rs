@@ -18,12 +18,9 @@ impl PlayerView {
         let queue_len = self.music_queue.len();
         let smart_filter = self.library_smart_filter;
         let hits: Vec<&crate::music_library::LibraryTrack> =
-            crate::music_library::search_tracks(&self.library_tracks, q, 200)
-                .into_iter()
-                .filter(|t| smart_filter.matches_ext(&t.ext))
-                .take(60)
-                .collect();
+            crate::music_library::search_tracks_filtered(&self.library_tracks, q, smart_filter, 80);
         let albums = crate::music_library::group_albums(&self.library_tracks);
+        let folders = self.config.library_folders.clone();
 
         div()
             .id("library-backdrop")
@@ -143,6 +140,54 @@ impl PlayerView {
                                     ),
                             ),
                     )
+                    // Active Indexed Folders Strip (transparent status + 1-click remove)
+                    .when(!folders.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.0))
+                                .children(folders.into_iter().enumerate().map(|(i, f)| {
+                                    let short = Path::new(&f)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(&f)
+                                        .to_string();
+                                    div()
+                                        .id(("lib-folder-chip", i))
+                                        .h(px(22.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgba(0xFFFF_FF0C))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFF_FF14))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .child(short)
+                                        .child(
+                                            div()
+                                                .id(("lib-folder-del", i))
+                                                .cursor_pointer()
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .hover(|st| st.text_color(rgb(0xF87171)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.remove_library_folder(i, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("×"),
+                                        )
+                                })),
+                        )
+                    })
                     // Search Bar (`Ctrl+K`)
                     .child(
                         div()

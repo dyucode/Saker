@@ -688,13 +688,6 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"slang", c"zh,zh-CN,chi,zho,chs,sc,en");
             lib.set_option_cstr(handle, c"alang", c"zh,zh-CN,chi,zho,jpn,ja,en");
             lib.set_option_cstr(handle, c"volume-max", c"150");
-            // Built-in GLSL shader preset (if selected in Settings)
-            if let Some(shader_path) =
-                crate::glsl_shaders::materialize_glsl_preset(&cfg.glsl_shader_preset)
-            {
-                let sp = shader_path.to_string_lossy();
-                lib.set_option(handle, "glsl-shaders", &sp);
-            }
             // Power-user drop-in `<data_dir>/mpv.conf` overrides (`wid` is strictly blocked)
             for (k, v) in crate::glsl_shaders::load_user_mpv_conf_options() {
                 lib.set_option(handle, &k, &v);
@@ -1055,7 +1048,6 @@ impl MpvEngine {
         let sk_shutdown = shutdown.clone();
         let sk_mailbox = seek_mailbox.clone();
         let sk_hot = hot.clone();
-        let sk_kf = keyframe_index.clone();
 
         let seek_thread = thread::Builder::new()
             .name("saker-seek-worker".into())
@@ -1065,19 +1057,15 @@ impl MpvEngine {
                 let sk_handle = sk_handle;
                 let raw_handle = sk_handle.0;
                 let mut last_seq = 0_u32;
-                let mut last_dispatched_secs = 0.0_f64;
 
                 while !sk_shutdown.load(Ordering::Acquire) {
                     if let Some((target_secs, force_exact)) =
                         sk_mailbox.take_if_newer(&mut last_seq)
                     {
                         let audio_only = sk_hot.is_audio_only.load(Ordering::Relaxed);
-                        let use_exact = if force_exact || audio_only {
-                            true
-                        } else {
-                            let kf = sk_kf.read().clone();
-                            kf.should_scrub_exact(target_secs, last_dispatched_secs)
-                        };
+                        // Keep Video scrub/drop strictly on instant IDR keyframes (`absolute+keyframes`)
+                        // to eliminate the 250-600ms post-seek multi-frame decode hitch on 4K60 HEVC!
+                        let use_exact = force_exact || audio_only;
                         let flags = if use_exact {
                             c"absolute+exact"
                         } else {
@@ -1096,7 +1084,6 @@ impl MpvEngine {
                                 unsafe {
                                     sk_lib.command_cstr(raw_handle, &[c"seek", target_cstr, flags]);
                                 }
-                                last_dispatched_secs = target_secs;
                             }
                         }
                         continue;
@@ -1560,18 +1547,6 @@ impl MpvEngine {
             self.lib.set_prop_flag_async(self.handle.0, c"pause", false);
         }
         set_display_keep_awake(!audio_only);
-    }
-
-    pub fn set_glsl_shader_preset(&self, preset: &str) {
-        // SAFETY: Valid `mpv_handle`.
-        unsafe {
-            if let Some(shader_path) = crate::glsl_shaders::materialize_glsl_preset(preset) {
-                let sp = shader_path.to_string_lossy();
-                self.lib.set_prop_string(self.handle.0, "glsl-shaders", &sp);
-            } else {
-                self.lib.set_prop_cstr(self.handle.0, c"glsl-shaders", c"");
-            }
-        }
     }
 
     pub fn toggle_hq_mode(&self) -> bool {
@@ -2256,12 +2231,6 @@ impl MediaBackend {
             Self::Mpv(e) => e.reload_audio_output(),
             Self::RustAudio(e) => e.reload_audio_output(),
             Self::RustVideo(e) => e.reload_audio_output(),
-        }
-    }
-
-    pub fn set_glsl_shader_preset(&self, preset: &str) {
-        if let Self::Mpv(e) = self {
-            e.set_glsl_shader_preset(preset);
         }
     }
 

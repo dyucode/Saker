@@ -1,4 +1,6 @@
-//! Built-in `libplacebo` / `mpv` GLSL shader presets & user `mpv.conf` loader (`v1.7` P2-2).
+#![allow(dead_code)]
+
+//! User `mpv.conf` loader & shader helpers.
 //!
 //! Materializes lightweight, zero-dependency GLSL shaders into Saker's local `shaders/` folder
 //! on demand and applies them live via `glsl-shaders` without restarting playback.
