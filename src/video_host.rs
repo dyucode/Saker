@@ -2,7 +2,7 @@
 
 //! macOS Native Video Host & Window Integration Skeleton (`macos-native` branch).
 //!
-//! All Windows DirectComposition / Win32 `HWND` code has been stripped on this branch so macOS
+//! All Windows `DirectComposition` / Win32 `HWND` code has been stripped on this branch so macOS
 //! Apple Silicon can be architected cleanly from scratch using native `AppKit` / `CoreAnimation`
 //! (`NSView` + `CAMetalLayer` / `AVSampleBufferDisplayLayer`) and `CoreAudio` / `IOKit`.
 
