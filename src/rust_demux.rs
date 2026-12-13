@@ -2413,6 +2413,7 @@ fn is_pure_rust_text_subtitle_codec(codec: &str) -> bool {
         || codec.eq_ignore_ascii_case("S_TEXT/ASS")
         || codec.eq_ignore_ascii_case("S_TEXT/SSA")
         || codec.eq_ignore_ascii_case("S_TEXT/WEBVTT")
+        || codec.eq_ignore_ascii_case("S_HDMV/PGS")
         || codec.eq_ignore_ascii_case("utf8")
         || codec.eq_ignore_ascii_case("srt")
         || codec.eq_ignore_ascii_case("ass")

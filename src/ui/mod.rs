@@ -232,6 +232,7 @@ struct CachedSubtitleLayout {
     top: Vec<CachedSubtitleCue>,
     mid: Vec<CachedSubtitleCue>,
     bot: Vec<CachedSubtitleCue>,
+    bitmaps: Vec<crate::rust_subtitle::SubtitleBitmap>,
 }
 
 impl CachedSubtitleLayout {
@@ -239,11 +240,16 @@ impl CachedSubtitleLayout {
         self.top.clear();
         self.mid.clear();
         self.bot.clear();
+        self.bitmaps.clear();
     }
 
     fn rebuild_from(&mut self, cues: &[crate::rust_subtitle::ActiveSubtitleCue]) {
         self.clear();
         for c in cues {
+            if let Some(ref bmp) = c.bitmap {
+                self.bitmaps.push(bmp.clone());
+                continue;
+            }
             let lines: Vec<SharedString> = c
                 .text
                 .lines()

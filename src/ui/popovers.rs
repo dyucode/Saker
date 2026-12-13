@@ -543,6 +543,28 @@ impl PlayerView {
                 }
                 root.child(col)
             })
+            // Native Pure-Rust Blu-ray HDMV PGS Bitmap Subtitle Layer (zero-swizzle BGRA8 RenderImage)
+            .when(!self.sub_layout_cache.bitmaps.is_empty(), |mut root| {
+                for bmp in &self.sub_layout_cache.bitmaps {
+                    let vw = f32::from(bmp.video_w.max(1));
+                    let vh = f32::from(bmp.video_h.max(1));
+                    let left = (f32::from(bmp.x) / vw) * win_w;
+                    let raw_top = (f32::from(bmp.y) / vh) * win_h - sub_pos_offset;
+                    let bw = (f32::from(bmp.width) / vw) * win_w;
+                    let bh = (f32::from(bmp.height) / vh) * win_h;
+                    let top = raw_top.clamp(8.0, (win_h - bh - 8.0).max(8.0));
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .w(px(bw))
+                            .h(px(bh))
+                            .child(img(ImageSource::Render(bmp.image.clone())).size_full()),
+                    );
+                }
+                root
+            })
     }
 
     // =========================================================================

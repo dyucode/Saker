@@ -22,6 +22,7 @@ mod ring_buffer;
 mod rust_audio;
 mod rust_demux;
 mod rust_dsd;
+mod rust_pgs;
 mod rust_subtitle;
 mod rust_video;
 mod single_instance;

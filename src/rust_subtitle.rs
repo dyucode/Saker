@@ -78,7 +78,66 @@ impl SubtitleAlign {
     }
 }
 
-/// Parsed timed subtitle cue stored in memory (`~64 bytes` + UTF-8 text).
+/// Decoded Blu-ray PGS bitmap overlay ready for zero-swizzle GPUI `RenderImage` display.
+#[derive(Clone)]
+pub struct SubtitleBitmap {
+    pub id: u64,
+    pub video_w: u16,
+    pub video_h: u16,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub image: Arc<gpui::RenderImage>,
+}
+
+impl std::fmt::Debug for SubtitleBitmap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubtitleBitmap")
+            .field("id", &self.id)
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for SubtitleBitmap {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for SubtitleBitmap {}
+
+static NEXT_PGS_BMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn pgs_cue_to_subtitle_cue(pgs: &crate::rust_pgs::PgsBitmapCue) -> Option<SubtitleCue> {
+    let image = pgs.to_render_image()?;
+    let id = NEXT_PGS_BMP_ID.fetch_add(1, Ordering::Relaxed);
+    Some(SubtitleCue {
+        start_secs: pgs.start_secs,
+        end_secs: pgs.end_secs,
+        text: String::new(),
+        align: SubtitleAlign::BottomCenter,
+        color_rgb: None,
+        bold: false,
+        italic: false,
+        bitmap: Some(SubtitleBitmap {
+            id,
+            video_w: pgs.video_w,
+            video_h: pgs.video_h,
+            x: pgs.x,
+            y: pgs.y,
+            width: pgs.width,
+            height: pgs.height,
+            image,
+        }),
+    })
+}
+
+/// Parsed timed subtitle cue stored in memory (`~64 bytes` + UTF-8 text or PGS bitmap).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubtitleCue {
     pub start_secs: f64,
@@ -88,9 +147,10 @@ pub struct SubtitleCue {
     pub color_rgb: Option<u32>,
     pub bold: bool,
     pub italic: bool,
+    pub bitmap: Option<SubtitleBitmap>,
 }
 
-/// Lightweight active cue snapshot delivered to the GPUI DirectWrite overlay layer.
+/// Lightweight active cue snapshot delivered to the GPUI DirectWrite / PGS overlay layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveSubtitleCue {
     pub text: String,
@@ -98,6 +158,7 @@ pub struct ActiveSubtitleCue {
     pub color_rgb: Option<u32>,
     pub bold: bool,
     pub italic: bool,
+    pub bitmap: Option<SubtitleBitmap>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,8 +179,8 @@ struct RustSubtitleTrack {
     cue_keys: HashSet<(u64, i64, u64)>,
 }
 
-/// Returns `true` if `path` is a text subtitle file natively rendered by `saker-subtitle`
-/// (`.srt`, `.vtt`, `.ass`, `.ssa`), vs bitmap formats (`.sup`, `.sub`, `.idx`) that need `libmpv`.
+/// Returns `true` if `path` is natively rendered by `saker-subtitle` + `saker-pgs`
+/// (`.srt`, `.vtt`, `.ass`, `.ssa`, and Blu-ray `.sup` PGS bitmaps), vs legacy DVD `VobSub` (`.sub`/`.idx`).
 #[must_use]
 pub fn is_native_text_subtitle_path(path: &str) -> bool {
     Path::new(path)
@@ -130,6 +191,7 @@ pub fn is_native_text_subtitle_path(path: &str) -> bool {
                 || ext.eq_ignore_ascii_case("vtt")
                 || ext.eq_ignore_ascii_case("ass")
                 || ext.eq_ignore_ascii_case("ssa")
+                || ext.eq_ignore_ascii_case("sup")
         })
 }
 
@@ -473,6 +535,7 @@ pub fn parse_srt_or_vtt_str(input: &str) -> Vec<SubtitleCue> {
             color_rgb: styled.color_rgb,
             bold: styled.bold,
             italic: styled.italic,
+            bitmap: None,
         });
     }
 
@@ -605,6 +668,7 @@ pub fn parse_ass_str(input: &str) -> (HashMap<String, AssStyleInfo>, Vec<Subtitl
                 color_rgb: styled.color_rgb,
                 bold: styled.bold,
                 italic: styled.italic,
+                bitmap: None,
             });
         }
     }
@@ -659,6 +723,7 @@ pub fn parse_mkv_subtitle_block(
         color_rgb: styled.color_rgb,
         bold: styled.bold,
         italic: styled.italic,
+        bitmap: None,
     })
 }
 
@@ -785,6 +850,7 @@ fn is_supported_mkv_text_sub_codec(codec_id: &str) -> bool {
         || codec_id.eq_ignore_ascii_case("S_TEXT/ASS")
         || codec_id.eq_ignore_ascii_case("S_TEXT/SSA")
         || codec_id.eq_ignore_ascii_case("S_TEXT/WEBVTT")
+        || codec_id.eq_ignore_ascii_case("S_HDMV/PGS")
 }
 
 fn parse_mkv_tracks_for_subs(buf: &[u8], out: &mut Vec<MkvSubTrackMeta>) {
@@ -1137,6 +1203,7 @@ fn scan_mkv_clusters_for_subtitles(
     const ID_SIMPLE_BLOCK: u64 = 0xA3;
 
     let mut extracted: Vec<(u64, SubtitleCue)> = Vec::new();
+    let mut pgs_decoders: HashMap<u64, crate::rust_pgs::PgsDecoder> = HashMap::new();
     let track_map: HashMap<u64, &MkvSubTrackMeta> =
         index.tracks.iter().map(|t| (t.track_number, t)).collect();
 
@@ -1221,7 +1288,28 @@ fn scan_mkv_clusters_for_subtitles(
                             let start_s = ((pts_ticks.max(0) as f64)
                                 * (index.timestamp_scale_ns as f64))
                                 * 1e-9;
-                            if let Some(cue) = parse_mkv_subtitle_block(
+                            if meta.codec_id.eq_ignore_ascii_case("S_HDMV/PGS") {
+                                let dec = pgs_decoders.entry(track_num).or_default();
+                                for ev in dec.feed_mkv_block(start_s, &blk[3..]) {
+                                    match ev {
+                                        crate::rust_pgs::PgsDisplayEvent::Show(pgs) => {
+                                            if let Some(cue) = pgs_cue_to_subtitle_cue(&pgs) {
+                                                extracted.push((track_num, cue));
+                                            }
+                                        }
+                                        crate::rust_pgs::PgsDisplayEvent::Clear(clear_s) => {
+                                            if let Some((_, prev)) = extracted
+                                                .iter_mut()
+                                                .rev()
+                                                .find(|(tn, _)| *tn == track_num)
+                                                && clear_s > prev.start_secs
+                                            {
+                                                prev.end_secs = clear_s;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Some(cue) = parse_mkv_subtitle_block(
                                 &meta.codec_id,
                                 &blk[3..],
                                 start_s,
@@ -1234,8 +1322,8 @@ fn scan_mkv_clusters_for_subtitles(
                     }
                 }
                 ID_BLOCK_GROUP if csz <= 256 * 1024 => {
-                    // Check BlockGroup: peek first child if it's Block, or read small group (subtitles are < 4 KiB)
-                    if csz <= 16 * 1024 {
+                    // Check BlockGroup: read text subtitles & PGS bitmap blocks (up to 128 KiB)
+                    if csz <= 128 * 1024 {
                         let mut gbuf = vec![0_u8; csz as usize];
                         reader.read_exact(&mut gbuf)?;
                         let mut blk_slice: Option<&[u8]> = None;
@@ -1268,7 +1356,28 @@ fn scan_mkv_clusters_for_subtitles(
                                 * 1e-9;
                             let dur_s =
                                 (dur_ticks as f64) * (index.timestamp_scale_ns as f64) * 1e-9;
-                            if let Some(cue) = parse_mkv_subtitle_block(
+                            if meta.codec_id.eq_ignore_ascii_case("S_HDMV/PGS") {
+                                let dec = pgs_decoders.entry(track_num).or_default();
+                                for ev in dec.feed_mkv_block(start_s, &bs[vlen + 3..]) {
+                                    match ev {
+                                        crate::rust_pgs::PgsDisplayEvent::Show(pgs) => {
+                                            if let Some(cue) = pgs_cue_to_subtitle_cue(&pgs) {
+                                                extracted.push((track_num, cue));
+                                            }
+                                        }
+                                        crate::rust_pgs::PgsDisplayEvent::Clear(clear_s) => {
+                                            if let Some((_, prev)) = extracted
+                                                .iter_mut()
+                                                .rev()
+                                                .find(|(tn, _)| *tn == track_num)
+                                                && clear_s > prev.start_secs
+                                            {
+                                                prev.end_secs = clear_s;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Some(cue) = parse_mkv_subtitle_block(
                                 &meta.codec_id,
                                 &bs[vlen + 3..],
                                 start_s,
@@ -1343,6 +1452,7 @@ impl SubtitleStoreInner {
                     color_rgb: c.color_rgb,
                     bold: c.bold,
                     italic: c.italic,
+                    bitmap: c.bitmap.clone(),
                 });
             }
         }
@@ -1528,16 +1638,23 @@ impl RustSubtitleManager {
             return Err("Non-text bitmap subtitle requires full compat engine".into());
         }
         let bytes = std::fs::read(path).map_err(|e| format!("read subtitle failed: {e}"))?;
-        let text = decode_subtitle_bytes(&bytes);
         let ext = Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
             .map_or_default(str::to_ascii_lowercase);
 
-        let cues = if ext == "ass" || ext == "ssa" {
-            parse_ass_str(&text).1
+        let cues = if ext == "sup" {
+            crate::rust_pgs::parse_sup_bytes(&bytes)
+                .iter()
+                .filter_map(pgs_cue_to_subtitle_cue)
+                .collect()
         } else {
-            parse_srt_or_vtt_str(&text)
+            let text = decode_subtitle_bytes(&bytes);
+            if ext == "ass" || ext == "ssa" {
+                parse_ass_str(&text).1
+            } else {
+                parse_srt_or_vtt_str(&text)
+            }
         };
 
         let stem = Path::new(path)
