@@ -1317,14 +1317,19 @@ impl PlayerView {
         if !self.config.sub_auto_fit || !self.snapshot.has_media || self.snapshot.is_audio_only {
             return;
         }
+        let is_bitmap = self
+            .engine()
+            .is_some_and(|eng| eng.active_subtitle_is_bitmap());
         let (scale, pos, margin_y) = crate::player::compute_auto_letterbox_subtitle(
             1920.0,
             1080.0,
             self.snapshot.video_width,
             self.snapshot.video_height,
+            is_bitmap,
         );
         self.config.sub_scale = scale;
         self.config.sub_pos = pos;
+        save_config(&self.config);
         if let Some(eng) = self.engine() {
             eng.set_sub_scale(scale);
             eng.set_sub_pos(pos);
@@ -1802,6 +1807,7 @@ impl PlayerView {
                                     }
                                 }
                                 view.tracks = sub_eng.query_tracks();
+                                view.apply_auto_subtitle_fit();
                                 let (cg, tg) = sub_eng.subtitle_state_gens();
                                 view.last_sub_cue_gen = cg;
                                 view.last_sub_tracks_gen = tg;
@@ -3770,7 +3776,8 @@ impl PlayerView {
                 }
             }
             "up" if (alt || shift) && self.snapshot.has_media && !self.snapshot.is_audio_only => {
-                let next = (self.config.sub_pos - 2).clamp(50, 120);
+                let next = (self.config.sub_pos - 2).clamp(50, 135);
+                self.config.sub_auto_fit = false;
                 self.config.sub_pos = next;
                 save_config(&self.config);
                 if let Some(eng) = self.engine() {
@@ -3784,7 +3791,8 @@ impl PlayerView {
                 cx.notify();
             }
             "down" if (alt || shift) && self.snapshot.has_media && !self.snapshot.is_audio_only => {
-                let next = (self.config.sub_pos + 2).clamp(50, 120);
+                let next = (self.config.sub_pos + 2).clamp(50, 135);
+                self.config.sub_auto_fit = false;
                 self.config.sub_pos = next;
                 save_config(&self.config);
                 if let Some(eng) = self.engine() {

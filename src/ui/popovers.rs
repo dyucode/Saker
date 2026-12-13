@@ -387,7 +387,7 @@ impl PlayerView {
         } else {
             8.0
         };
-        let sub_pos_offset = ((100 - self.config.sub_pos.clamp(50, 120)) as f32) * (win_h * 0.008);
+        let sub_pos_offset = ((100 - self.config.sub_pos.clamp(50, 135)) as f32) * (win_h * 0.008);
         let bottom_margin = (base_bottom_margin + sub_pos_offset).clamp(6.0, win_h * 0.75);
         let top_margin = if show_video_chrome { 54.0 } else { 24.0 };
         let max_line_w = (win_w * 0.88).max(240.0);
@@ -1240,7 +1240,7 @@ impl PlayerView {
                             .child(lang.tr("字幕位置", "Subtitle Pos")),
                     )
                     .child({
-                        let cur_pos = self.config.sub_pos.clamp(50, 120);
+                        let cur_pos = self.config.sub_pos.clamp(50, 135);
                         let is_bar = cur_pos >= 106;
                         div()
                             .flex()
@@ -1263,7 +1263,7 @@ impl PlayerView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            let next = (this.config.sub_pos - 2).clamp(50, 120);
+                                            let next = (this.config.sub_pos - 2).clamp(50, 135);
                                             this.config.sub_auto_fit = false;
                                             this.config.sub_pos = next;
                                             save_config(&this.config);
@@ -1355,7 +1355,7 @@ impl PlayerView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            let next = (this.config.sub_pos + 2).clamp(50, 120);
+                                            let next = (this.config.sub_pos + 2).clamp(50, 135);
                                             this.config.sub_auto_fit = false;
                                             this.config.sub_pos = next;
                                             save_config(&this.config);
@@ -1414,16 +1414,28 @@ impl PlayerView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            this.config.sub_pos = 108;
+                                            let target = if this
+                                                .engine()
+                                                .is_some_and(|e| e.active_subtitle_is_bitmap())
+                                            {
+                                                113
+                                            } else {
+                                                100
+                                            };
+                                            this.config.sub_auto_fit = false;
+                                            this.config.sub_pos = target;
                                             save_config(&this.config);
                                             if let Some(eng) = this.engine() {
-                                                eng.set_sub_pos(108);
+                                                eng.set_sub_pos(target);
                                             }
                                             this.show_osd(
                                                 icons::SUBTITLES,
-                                                this.config.lang().tr(
-                                                    "字幕位置: 底部黑边 (108%)",
-                                                    "Sub Position: Black Bar (108%)",
+                                                format!(
+                                                    "{} ({target}%)",
+                                                    this.config.lang().tr(
+                                                        "字幕位置: 底部黑边",
+                                                        "Sub Position: Black Bar",
+                                                    )
                                                 ),
                                                 cx,
                                             );

@@ -774,14 +774,35 @@ fn should_allow_display_resample() -> bool {
     }
 }
 
+/// Returns `true` for image/bitmap subtitle codecs (Blu-ray PGS, DVD `VobSub`, DVB) whose authored
+/// coordinates sit inside the video picture when `sub-pos=100` and require `sub-pos > 100` to
+/// shift cleanly down into the bottom cinema black bar.
+#[must_use]
+pub fn is_bitmap_subtitle_codec(codec: &str) -> bool {
+    contains_ascii_nocase(codec, b"pgs")
+        || contains_ascii_nocase(codec, b"dvd_subtitle")
+        || contains_ascii_nocase(codec, b"vobsub")
+        || contains_ascii_nocase(codec, b"dvb_subtitle")
+        || contains_ascii_nocase(codec, b"xsub")
+        || contains_ascii_nocase(codec, b"bitmap")
+        || contains_ascii_nocase(codec, b"sup")
+}
+
 /// Computes cinema-calibrated `(sub_scale, sub_pos, bottom_margin_y)` so 2-line CJK/English
 /// subtitles sit cleanly inside the bottom black letterbox bar without overlapping the picture.
+///
+/// - For **text** subtitles (SRT/ASS/VTT): `sub-pos=100` + `sub-margin-y=8` aligns the bottom line
+///   flush inside the black bar.
+/// - For **bitmap** subtitles (Blu-ray PGS / `VobSub` / DVB): `sub-pos=100` keeps the disc's authored
+///   Y coordinate (typically inside the picture at `~84%`), so `sub-pos` is shifted to `113`
+///   (`100 + bar_frac * 104`) to drop 1–2 lines cleanly into the center of the bottom black bar.
 #[must_use]
 pub fn compute_auto_letterbox_subtitle(
     win_w: f32,
     win_h: f32,
     vid_w: u32,
     vid_h: u32,
+    is_bitmap_sub: bool,
 ) -> (f32, i32, i64) {
     let win_ar = if win_h > 1.0 {
         win_w / win_h
@@ -800,11 +821,21 @@ pub fn compute_auto_letterbox_subtitle(
     } else {
         0.125
     };
-    // Two CJK lines at `sub-font-size=38, sub-scale=1.0` occupy ~13.5% of 720p virtual height.
-    // Targeting 72% of the bottom black bar leaves crisp breathing room below the active picture!
-    let auto_scale = ((bar_frac * 0.72) / 0.135).clamp(0.50, 0.85);
-    let rounded_scale = (auto_scale * 50.0).round() / 50.0;
-    (rounded_scale, 100, 8)
+    if is_bitmap_sub {
+        // Visually verified on 4K UHD Blu-ray PGS (Batman v Superman 2160p):
+        // `sub-scale=0.62, sub-pos=113` drops authored PGS bitmaps out of the active picture
+        // and centers 1–2 lines cleanly inside the bottom 12.5% black bar.
+        let auto_scale = ((bar_frac * 0.68) / 0.135).clamp(0.50, 0.72);
+        let rounded_scale = (auto_scale * 50.0).round() / 50.0;
+        let auto_pos = (100.0 + bar_frac * 104.0).round().clamp(108.0, 120.0) as i32;
+        (rounded_scale, auto_pos, 8)
+    } else {
+        // Two CJK lines at `sub-font-size=38, sub-scale=1.0` occupy ~13.5% of 720p virtual height.
+        // Targeting 72% of the bottom black bar leaves crisp breathing room below the active picture!
+        let auto_scale = ((bar_frac * 0.72) / 0.135).clamp(0.50, 0.85);
+        let rounded_scale = (auto_scale * 50.0).round() / 50.0;
+        (rounded_scale, 100, 8)
+    }
 }
 
 pub struct MpvEngine {
@@ -997,7 +1028,7 @@ impl MpvEngine {
             lib.set_option(handle, "sub-scale", &sub_scale_s);
             lib.set_option_cstr(handle, c"sub-use-margins", c"yes");
             lib.set_option_cstr(handle, c"sub-ass-force-margins", c"yes");
-            let sub_pos_s = format!("{}", cfg.sub_pos.clamp(50, 120));
+            let sub_pos_s = format!("{}", cfg.sub_pos.clamp(50, 135));
             lib.set_option(handle, "sub-pos", &sub_pos_s);
             lib.set_option_cstr(handle, c"sub-back-color", c"#00000000");
             lib.set_option_cstr(handle, c"sub-border-color", c"#D8000000");
@@ -2076,12 +2107,52 @@ impl MpvEngine {
     }
 
     pub fn set_sub_pos(&self, pos: i32) {
-        let clamped = i64::from(pos.clamp(50, 120));
+        let clamped = i64::from(pos.clamp(50, 135));
         // SAFETY: Valid `mpv_handle`; zero-allocation async property write (works on SRT/ASS/PGS!).
         unsafe {
             self.lib
                 .set_prop_i64_async(self.handle.0, c"sub-pos", clamped);
         }
+    }
+
+    /// Returns `true` when the currently selected subtitle track is a bitmap/image stream
+    /// (e.g. Blu-ray `hdmv_pgs_subtitle` / DVD `dvd_subtitle`).
+    #[must_use]
+    pub fn active_subtitle_is_bitmap(&self) -> bool {
+        let h = self.handle.0;
+        // SAFETY: `self.handle.0` is valid for the entire lifetime of `MpvEngine`.
+        if let Some(codec) = unsafe { self.lib.get_prop_string(h, "current-tracks/sub/codec") }
+            && !codec.is_empty()
+        {
+            return is_bitmap_subtitle_codec(&codec);
+        }
+        // Fallback: inspect `track-list` in case `current-tracks/sub` hasn't settled yet.
+        // SAFETY: Valid `mpv_handle`.
+        let count = unsafe { self.lib.get_prop_i64_cstr(h, c"track-list/count") }.unwrap_or(0);
+        for i in 0..count.clamp(0, 64) {
+            // SAFETY: Valid `mpv_handle`.
+            let is_sub = unsafe { self.lib.get_prop_string(h, &format!("track-list/{i}/type")) }
+                .is_some_and(|t| t == "sub");
+            if !is_sub {
+                continue;
+            }
+            // SAFETY: Valid `mpv_handle`.
+            let selected = unsafe {
+                self.lib
+                    .get_prop_string(h, &format!("track-list/{i}/selected"))
+            }
+            .is_some_and(|v| v == "yes");
+            if selected {
+                // SAFETY: Valid `mpv_handle`.
+                if let Some(codec) = unsafe {
+                    self.lib
+                        .get_prop_string(h, &format!("track-list/{i}/codec"))
+                } {
+                    return is_bitmap_subtitle_codec(&codec);
+                }
+            }
+        }
+        false
     }
 
     pub fn set_secondary_subtitle_track(&self, id: i64) {
@@ -2772,6 +2843,14 @@ impl MediaBackend {
     pub fn set_sub_pos(&self, pos: i32) {
         if let Self::Mpv(e) = self {
             e.set_sub_pos(pos);
+        }
+    }
+
+    #[must_use]
+    pub fn active_subtitle_is_bitmap(&self) -> bool {
+        match self {
+            Self::Mpv(e) => e.active_subtitle_is_bitmap(),
+            _ => false,
         }
     }
 
@@ -3737,17 +3816,34 @@ mod tests {
     fn test_auto_letterbox_subtitle_fits_two_lines_in_black_bar() -> Result<(), &'static str> {
         // 1. 2.39:1 cropped widescreen (3840x1600) on 16:9 (1920x1080) -> bottom bar ~12.9%
         let (scale_wide, pos_wide, margin_wide) =
-            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 1600);
+            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 1600, false);
         if !(0.60..=0.74).contains(&scale_wide) || pos_wide != 100 || margin_wide != 8 {
             return Err(
-                "2.39:1 widescreen auto subtitle scale should fit 2 lines inside black bar",
+                "2.39:1 widescreen text auto subtitle scale should fit 2 lines inside black bar",
             );
         }
         // 2. 16:9 UHD Blu-ray with baked-in black bars (3840x2160) on 16:9 -> bottom bar ~12.5%
         let (scale_bd, pos_bd, margin_bd) =
-            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 2160);
+            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 2160, false);
         if !(0.60..=0.72).contains(&scale_bd) || pos_bd != 100 || margin_bd != 8 {
-            return Err("UHD Blu-ray 16:9 auto subtitle scale should fit 2 lines inside black bar");
+            return Err(
+                "UHD Blu-ray 16:9 text auto subtitle scale should fit 2 lines inside black bar",
+            );
+        }
+        // 3. 4K UHD Blu-ray PGS bitmap subtitle (authored inside video at ~84% when sub-pos=100)
+        let (scale_pgs, pos_pgs, margin_pgs) =
+            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 2160, true);
+        if !(0.58..=0.68).contains(&scale_pgs) || !(111..=115).contains(&pos_pgs) || margin_pgs != 8
+        {
+            return Err(
+                "UHD Blu-ray PGS bitmap subtitle must shift down (sub-pos ~113) and scale (~0.62) into black bar",
+            );
+        }
+        if !is_bitmap_subtitle_codec("hdmv_pgs_subtitle")
+            || is_bitmap_subtitle_codec("subrip")
+            || is_bitmap_subtitle_codec("ass")
+        {
+            return Err("is_bitmap_subtitle_codec classification mismatch");
         }
         Ok(())
     }
