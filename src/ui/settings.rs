@@ -32,8 +32,8 @@ impl PlayerView {
             .child(
                 div()
                     .id("settings-modal-card")
-                    .w(px(472.0))
-                    .max_w(gpui::relative(0.92))
+                    .w(px(516.0))
+                    .max_w(gpui::relative(0.94))
                     .max_h(gpui::relative(0.97))
                     .overflow_y_scroll()
                     .p(px(13.0))
@@ -44,15 +44,42 @@ impl PlayerView {
                     .shadow(elevated_shadow())
                     .flex()
                     .flex_col()
-                    .gap(px(7.0))
+                    .gap(px(8.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Modal Header: Segmented Tabs (`常规设置 | 关于` / `General | About`) + Close `✕`
+                    // Modal Header: 4 Hierarchical Category Tabs (`通用 | 视频 | 音频 | 关于`) + Close `✕`
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
+                            .child({
+                                let tabs: [(SettingsTab, &'static str, &'static str, &'static str);
+                                    4] = [
+                                    (
+                                        SettingsTab::General,
+                                        "settings-tab-general",
+                                        icons::SETTINGS,
+                                        lang.tr("通用", "General"),
+                                    ),
+                                    (
+                                        SettingsTab::Video,
+                                        "settings-tab-video",
+                                        icons::HQ_OPTICAL_ON,
+                                        lang.tr("视频", "Video"),
+                                    ),
+                                    (
+                                        SettingsTab::Audio,
+                                        "settings-tab-audio",
+                                        icons::AUDIO_LINES,
+                                        lang.tr("音频", "Audio"),
+                                    ),
+                                    (
+                                        SettingsTab::About,
+                                        "settings-tab-about",
+                                        icons::UPDATE_ARROW,
+                                        lang.tr("关于", "About"),
+                                    ),
+                                ];
                                 div()
                                     .p(px(3.0))
                                     .rounded(px(9.0))
@@ -61,98 +88,54 @@ impl PlayerView {
                                     .border_color(rgba(0xFFFF_FF10))
                                     .flex()
                                     .items_center()
-                                    .gap(px(3.0))
-                                    .child(
+                                    .gap(px(2.0))
+                                    .children(tabs.into_iter().map(|(target, id, ic, label)| {
+                                        let active = tab == target;
                                         div()
-                                            .id("settings-tab-general")
+                                            .id(id)
                                             .cursor_pointer()
-                                            .px(px(14.0))
+                                            .px(px(12.0))
                                             .h(px(28.0))
                                             .rounded(px(6.5))
-                                            .bg(if tab == SettingsTab::General {
+                                            .bg(if active {
                                                 rgba(0xFFFF_FF18)
                                             } else {
                                                 rgba(0x0000_0000)
                                             })
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(12.5))
-                                            .font_weight(if tab == SettingsTab::General {
+                                            .gap(px(5.0))
+                                            .text_size(px(12.0))
+                                            .font_weight(if active {
                                                 FontWeight::SEMIBOLD
                                             } else {
                                                 FontWeight::NORMAL
                                             })
-                                            .text_color(if tab == SettingsTab::General {
+                                            .text_color(if active {
                                                 rgb(TEXT_PRIMARY)
                                             } else {
                                                 rgb(TEXT_MUTED)
                                             })
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.settings_tab = SettingsTab::General;
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.settings_tab = target;
                                                     cx.stop_propagation();
                                                     cx.notify();
                                                 }),
                                             )
                                             .child(icon(
-                                                icons::SETTINGS,
-                                                13.0,
-                                                if tab == SettingsTab::General {
+                                                ic,
+                                                12.5,
+                                                if active {
                                                     rgb(ACCENT_AMBER)
                                                 } else {
                                                     rgb(TEXT_MUTED)
                                                 },
                                             ))
-                                            .child(lang.tr("常规设置", "Preferences")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("settings-tab-about")
-                                            .cursor_pointer()
-                                            .px(px(14.0))
-                                            .h(px(28.0))
-                                            .rounded(px(6.5))
-                                            .bg(if tab == SettingsTab::About {
-                                                rgba(0xFFFF_FF18)
-                                            } else {
-                                                rgba(0x0000_0000)
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(12.5))
-                                            .font_weight(if tab == SettingsTab::About {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if tab == SettingsTab::About {
-                                                rgb(TEXT_PRIMARY)
-                                            } else {
-                                                rgb(TEXT_MUTED)
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.settings_tab = SettingsTab::About;
-                                                    cx.stop_propagation();
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(icon(
-                                                icons::UPDATE_ARROW,
-                                                13.0,
-                                                if tab == SettingsTab::About {
-                                                    rgb(ACCENT_AMBER)
-                                                } else {
-                                                    rgb(TEXT_MUTED)
-                                                },
-                                            ))
-                                            .child(lang.tr("关于与更新", "About & Updates")),
-                                    ),
-                            )
+                                            .child(label)
+                                    }))
+                            })
                             .child(
                                 div()
                                     .id("close-settings-btn")
@@ -176,18 +159,24 @@ impl PlayerView {
                                     .child(icon(icons::CLOSE, 13.0, rgb(TEXT_MUTED))),
                             ),
                     )
-                    // TAB 1: General Preferences (Language Switcher + Engine Toggles)
-                    .when(tab == SettingsTab::General, |card| {
+                    // TABS 1–3: Hierarchical Preferences (`General` | `Video` | `Audio`)
+                    .when(tab != SettingsTab::About, |card| {
                         card.child(
                             div()
                                 .id("settings-general-scroll")
-                                .max_h(px(396.0))
+                                .max_h(px(412.0))
                                 .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
-                                // Language Switcher Row (`简体中文` | `English`)
-                                .child(
+                                .gap(px(5.0))
+                                // ── TAB: GENERAL (Language + Playback & Queue) ──
+                                .when(tab == SettingsTab::General, |list| {
+                                    list.child(Self::setting_section_header(lang.tr(
+                                        "外观与语言",
+                                        "Appearance & Language",
+                                    )))
+                                    // Language Switcher Row (`简体中文` | `English`)
+                                    .child(
                                     div()
                                         .px(px(12.0))
                                         .py(px(4.5))
@@ -310,7 +299,14 @@ impl PlayerView {
                                                 ),
                                         ),
                                 )
-                                .child(self.setting_toggle_row(
+                                })
+                                // ── TAB: VIDEO (Decode & Quality + Display/HDR + Color EQ) ──
+                                .when(tab == SettingsTab::Video, |list| {
+                                    list.child(Self::setting_section_header(lang.tr(
+                                        "解码与画质",
+                                        "Decode & Image Quality",
+                                    )))
+                                    .child(self.setting_toggle_row(
                                     "sw-hq",
                                     icons::HQ_OPTICAL_ON,
                                     lang.tr(
@@ -463,7 +459,14 @@ impl PlayerView {
                                         cx.stop_propagation();
                                     }),
                                 ))
-                                .child(self.setting_toggle_row(
+                                })
+                                // ── TAB: AUDIO (Hardware Output + Audiophile DSP) ──
+                                .when(tab == SettingsTab::Audio, |list| {
+                                    list.child(Self::setting_section_header(lang.tr(
+                                        "硬件输出",
+                                        "Hardware Output",
+                                    )))
+                                    .child(self.setting_toggle_row(
                                     "sw-wasapi",
                                     icons::AUDIO_LINES,
                                     lang.tr(
@@ -513,6 +516,10 @@ impl PlayerView {
                                     }),
                                 ))
                                 // Phase M1/M2 Pure-Rust Audiophile DSP: ReplayGain 2.0 + 10-Band PEQ / AutoEQ + Bauer Crossfeed
+                                .child(Self::setting_section_header(lang.tr(
+                                    "发烧级 DSP",
+                                    "Audiophile DSP",
+                                )))
                                 .child({
                                     let rg = cfg.replay_gain;
                                     div()
@@ -826,7 +833,14 @@ impl PlayerView {
                                         cx.stop_propagation();
                                     }),
                                 ))
-                                .child(self.setting_toggle_row(
+                                })
+                                // ── TAB: GENERAL (Playback & Queue) ──
+                                .when(tab == SettingsTab::General, |list| {
+                                    list.child(Self::setting_section_header(lang.tr(
+                                        "播放与列表",
+                                        "Playback & Queue",
+                                    )))
+                                    .child(self.setting_toggle_row(
                                     "sw-auto-next",
                                     icons::NEXT,
                                     lang.tr("追剧自动连播下一集", "Auto-Next Episode"),
@@ -843,8 +857,15 @@ impl PlayerView {
                                         cx.stop_propagation();
                                     }),
                                 ))
-                                // Video Color Equalizer (Brightness / Contrast / Saturation / Gamma)
-                                .child({
+                                })
+                                // ── TAB: VIDEO (Color EQ + Display & HDR) ──
+                                .when(tab == SettingsTab::Video, |list| {
+                                    list.child(Self::setting_section_header(lang.tr(
+                                        "画面调色",
+                                        "Color Equalizer",
+                                    )))
+                                    // Video Color Equalizer (Brightness / Contrast / Saturation / Gamma)
+                                    .child({
                                     let b = self.video_brightness;
                                     let c = self.video_contrast;
                                     let s = self.video_saturation;
@@ -996,6 +1017,10 @@ impl PlayerView {
                                             }),
                                         ))
                                 })
+                                .child(Self::setting_section_header(lang.tr(
+                                    "显示与 HDR",
+                                    "Display & HDR",
+                                )))
                                 .child(self.setting_toggle_row(
                                     "sw-auto-hdr",
                                     icons::HQ_OPTICAL_ON,
@@ -1041,7 +1066,10 @@ impl PlayerView {
                                         cx.stop_propagation();
                                     }),
                                 ))
-                                .child(self.setting_toggle_row(
+                                })
+                                // ── TAB: GENERAL (Resume + Folder Queue + Stats) ──
+                                .when(tab == SettingsTab::General, |list| {
+                                    list.child(self.setting_toggle_row(
                                     "sw-resume",
                                     icons::CLOCK,
                                     lang.tr(
@@ -1098,9 +1126,11 @@ impl PlayerView {
                                             cx.stop_propagation();
                                         }),
                                     ))
+                                })
                                 }),
                         )
-                        .child(
+                        .when(tab == SettingsTab::General, |card| {
+                            card.child(
                             div()
                                 .px(px(11.0))
                                 .py(px(6.5))
@@ -1210,6 +1240,7 @@ impl PlayerView {
                                         ),
                                 ),
                         )
+                        })
                     })
                     // TAB 2: About Page (Rich Version Metadata + Async Check for Updates)
                     .when(tab == SettingsTab::About, |card| {
@@ -1681,6 +1712,17 @@ impl PlayerView {
                             ),
                     ),
             )
+    }
+
+    fn setting_section_header(title: &'static str) -> impl IntoElement {
+        div()
+            .pt(px(4.0))
+            .pb(px(1.0))
+            .px(px(4.0))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgba(0xFFFF_FF78))
+            .child(title)
     }
 
     fn setting_toggle_row(

@@ -196,6 +196,8 @@ enum DrawerTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
     General,
+    Video,
+    Audio,
     About,
 }
 
@@ -2990,10 +2992,6 @@ impl PlayerView {
         {
             return true;
         }
-        let target_focus = if self.music_album_focus { 1.0 } else { 0.0 };
-        if self.snapshot.is_audio_only && (self.album_focus_t - target_focus).abs() > 0.006 {
-            return true;
-        }
         let target_pause_scale = if self.snapshot.is_paused { 0.935 } else { 1.0 };
         if self.snapshot.is_audio_only
             && (self.music_pause_scale - target_pause_scale).abs() > 0.004
@@ -3066,13 +3064,7 @@ impl PlayerView {
         }
 
         let target_focus = if self.music_album_focus { 1.0 } else { 0.0 };
-        if (self.album_focus_t - target_focus).abs() > 0.006 {
-            self.album_focus_t += (target_focus - self.album_focus_t) * 0.26;
-            if (self.album_focus_t - target_focus).abs() <= 0.008 {
-                self.album_focus_t = target_focus;
-            }
-            changed = true;
-        } else if (self.album_focus_t - target_focus).abs() > 0.0 {
+        if (self.album_focus_t - target_focus).abs() > 0.0 {
             self.album_focus_t = target_focus;
             changed = true;
         }
@@ -4062,6 +4054,7 @@ impl PlayerView {
                     cx.notify();
                 } else if self.snapshot.is_audio_only && self.music_album_focus {
                     self.music_album_focus = false;
+                    self.album_focus_t = 0.0;
                     let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
                     cx.notify();
                 } else if self.is_pip {

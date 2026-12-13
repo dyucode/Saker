@@ -258,6 +258,15 @@ impl PlayerView {
                                                     cx.listener(|this, _, _, cx| {
                                                         this.music_album_focus =
                                                             !this.music_album_focus;
+                                                        // Instant 1-frame snap avoids 25-frame GPU
+                                                        // album-cover re-rasterization & mid-flight
+                                                        // split/centered layout flip stutter!
+                                                        this.album_focus_t =
+                                                            if this.music_album_focus {
+                                                                1.0
+                                                            } else {
+                                                                0.0
+                                                            };
                                                         let _ = this
                                                             .wake_tx
                                                             .try_send(WakeSignal::StateChanged);

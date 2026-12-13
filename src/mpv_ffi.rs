@@ -105,7 +105,8 @@ unsafe impl Send for MpvLib {}
 // SAFETY: Same as `Send` — immutable function pointers to thread-safe `libmpv` C exports.
 unsafe impl Sync for MpvLib {}
 
-static CACHED_MPV_LIB: OnceLock<Result<Arc<MpvLib>, String>> = OnceLock::new();
+static CACHED_MPV_LIB: OnceLock<Arc<MpvLib>> = OnceLock::new();
+static MPV_LOAD_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// P0 Parallel Cold-Start Pipeline:
 /// 1. Invokes Win32 `PrefetchVirtualMemory` on `libmpv-2.dll` (single batched `NVMe` DMA read).
@@ -266,6 +267,9 @@ impl MpvLib {
                 candidates.push(dir.join("..\\..").join(arch_dir));
                 candidates.push(dir.join("..\\..\\..").join(arch_dir));
             }
+            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                candidates.push(PathBuf::from(local_app).join("Programs\\Saker\\libmpv-2.dll"));
+            }
             if let Ok(cwd) = std::env::current_dir() {
                 candidates.push(cwd.join(arch_dir));
                 candidates.push(cwd.join("libmpv-2.dll"));
@@ -276,36 +280,70 @@ impl MpvLib {
     }
 
     /// Returns the process-wide cached `Arc<MpvLib>`, joining the parallel cold-start loader
-    /// with `< 1 µs` wait once `libmpv-2.dll` has been resolved.
+    /// with `< 1 µs` wait once `libmpv-2.dll` has been resolved. Never permanently caches an error!
     pub fn load_cached() -> Result<Arc<Self>, String> {
-        CACHED_MPV_LIB
-            .get_or_init(|| Self::load().map(Arc::new))
-            .clone()
+        if let Some(lib) = CACHED_MPV_LIB.get() {
+            return Ok(Arc::clone(lib));
+        }
+        let _guard = MPV_LOAD_LOCK.lock();
+        if let Some(lib) = CACHED_MPV_LIB.get() {
+            return Ok(Arc::clone(lib));
+        }
+        let loaded = Arc::new(Self::load()?);
+        let _ = CACHED_MPV_LIB.set(Arc::clone(&loaded));
+        Ok(loaded)
     }
 
     pub fn load() -> Result<Self, String> {
         let candidates = Self::candidate_paths();
 
+        let mut first_real_err = String::new();
         let mut last_err = String::new();
         let mut loaded: Option<Library> = None;
         for path in &candidates {
-            if path.exists() || path == &PathBuf::from("libmpv-2.dll") {
-                // SAFETY: Loading the verified native `libmpv-2.dll` shared library.
-                match unsafe { Library::new(path) } {
+            let is_bare = path == &PathBuf::from("libmpv-2.dll");
+            if path.exists() || is_bare {
+                #[cfg(target_os = "windows")]
+                let res = if is_bare {
+                    // SAFETY: Fallback bare DLL lookup via standard Windows loader search path.
+                    unsafe { Library::new(path) }
+                } else {
+                    // SAFETY: Loading verified `libmpv-2.dll` with `LOAD_WITH_ALTERED_SEARCH_PATH`
+                    // (0x8) so Windows resolves side-by-side DLLs from `saker.exe`'s own folder.
+                    unsafe {
+                        libloading::os::windows::Library::load_with_flags(path, 0x0000_0008)
+                            .map(Library::from)
+                            .or_else(|_| Library::new(path))
+                    }
+                };
+                #[cfg(not(target_os = "windows"))]
+                // SAFETY: Loading verified `libmpv` shared library on non-Windows platform.
+                let res = unsafe { Library::new(path) };
+
+                match res {
                     Ok(lib) => {
                         loaded = Some(lib);
                         break;
                     }
                     Err(e) => {
-                        last_err = format!("{}: {e}", path.display());
+                        let msg = format!("{}: {e}", path.display());
+                        if !is_bare && first_real_err.is_empty() {
+                            first_real_err.clone_from(&msg);
+                        }
+                        last_err = msg;
                     }
                 }
             }
         }
 
+        let diag = if first_real_err.is_empty() {
+            last_err
+        } else {
+            first_real_err
+        };
         let lib = loaded.ok_or_else(|| {
             format!(
-                "Could not load libmpv-2.dll (run scripts/fetch-libmpv.ps1). Last error: {last_err}"
+                "Could not load libmpv-2.dll (run scripts/fetch-libmpv.ps1). Last error: {diag}"
             )
         })?;
 
