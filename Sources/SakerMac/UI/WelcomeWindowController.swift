@@ -6,7 +6,13 @@ public final class WelcomeWindowController: NSWindowController {
     public var onOpenPath: ((String) -> Void)?
 
     private let recentStack = NSStackView()
-    private let emptyLabel = NSTextField(labelWithString: "Drag & drop any 4K/8K video or lossless audio file here")
+    private let emptyLabel = NSTextField(
+        labelWithString: L10n.tr(
+            "拖入任意 4K/8K 视频或无损音乐文件到此处即可播放",
+            "Drag & drop any 4K/8K video or lossless audio file here"
+        )
+    )
+    private let clearBtn = NSButton(title: L10n.tr("清除记录", "Clear"), target: nil, action: nil)
 
     public init() {
         let win = NSWindow(
@@ -87,7 +93,7 @@ public final class WelcomeWindowController: NSWindowController {
         nameLbl.font = .systemFont(ofSize: 28, weight: .bold)
         nameLbl.textColor = SakerTheme.textPrimary
 
-        let subLbl = NSTextField(labelWithString: "Native macOS 8K HDR & Hi-Fi Cinema Player")
+        let subLbl = NSTextField(labelWithString: L10n.tr("原生 macOS 8K HDR 与无损影院播放器", "Native macOS 8K HDR & Hi-Fi Cinema Player"))
         subLbl.font = .systemFont(ofSize: 12.5, weight: .medium)
         subLbl.textColor = SakerTheme.textSecondary
 
@@ -97,8 +103,8 @@ public final class WelcomeWindowController: NSWindowController {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let openBtn = SakerTheme.pillButton(title: "Open File…", accent: true, target: self, action: #selector(handleOpenFile))
-        let urlBtn = SakerTheme.pillButton(title: "Open URL…", accent: false, target: self, action: #selector(handleOpenURL))
+        let openBtn = SakerTheme.pillButton(title: L10n.tr("打开文件…", "Open File…"), accent: true, target: self, action: #selector(handleOpenFile))
+        let urlBtn = SakerTheme.pillButton(title: L10n.tr("打开链接…", "Open URL…"), accent: false, target: self, action: #selector(handleOpenURL))
 
         header.addArrangedSubview(logoTile)
         header.addArrangedSubview(titleCol)
@@ -110,9 +116,27 @@ public final class WelcomeWindowController: NSWindowController {
         divider.boxType = .separator
         divider.translatesAutoresizingMaskIntoConstraints = false
 
-        let recentTitle = NSTextField(labelWithString: "Recent Files")
+        let recentHeader = NSStackView()
+        recentHeader.orientation = .horizontal
+        recentHeader.alignment = .centerY
+        recentHeader.translatesAutoresizingMaskIntoConstraints = false
+
+        let recentTitle = NSTextField(labelWithString: L10n.tr("最近播放", "Recent Files"))
         recentTitle.font = .systemFont(ofSize: 12, weight: .semibold)
         recentTitle.textColor = SakerTheme.textSecondary
+
+        let rhSpacer = NSView()
+        rhSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        clearBtn.isBordered = false
+        clearBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+        clearBtn.contentTintColor = SakerTheme.textSecondary
+        clearBtn.target = self
+        clearBtn.action = #selector(handleClearRecent)
+
+        recentHeader.addArrangedSubview(recentTitle)
+        recentHeader.addArrangedSubview(rhSpacer)
+        recentHeader.addArrangedSubview(clearBtn)
 
         recentStack.orientation = .vertical
         recentStack.alignment = .leading
@@ -134,7 +158,7 @@ public final class WelcomeWindowController: NSWindowController {
 
         root.addArrangedSubview(header)
         root.addArrangedSubview(divider)
-        root.addArrangedSubview(recentTitle)
+        root.addArrangedSubview(recentHeader)
         root.addArrangedSubview(scroll)
 
         win.contentView = dropHost
@@ -162,6 +186,7 @@ public final class WelcomeWindowController: NSWindowController {
 
             header.widthAnchor.constraint(equalTo: root.widthAnchor),
             divider.widthAnchor.constraint(equalTo: root.widthAnchor),
+            recentHeader.widthAnchor.constraint(equalTo: root.widthAnchor),
             scroll.widthAnchor.constraint(equalTo: root.widthAnchor),
             flipDoc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
             recentStack.topAnchor.constraint(equalTo: flipDoc.topAnchor),
@@ -179,6 +204,7 @@ public final class WelcomeWindowController: NSWindowController {
         }
 
         let items = HistoryStore.shared.items
+        clearBtn.isHidden = items.isEmpty
         if items.isEmpty {
             recentStack.addArrangedSubview(emptyLabel)
             return
@@ -195,6 +221,10 @@ public final class WelcomeWindowController: NSWindowController {
 
     @objc private func handleOpenFile() { onOpenFileRequested?() }
     @objc private func handleOpenURL() { onOpenURLRequested?() }
+    @objc private func handleClearRecent() {
+        HistoryStore.shared.clearAll()
+        reloadRecentFiles()
+    }
 }
 
 private final class DropContainerView: NSView {

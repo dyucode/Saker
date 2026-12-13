@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-macos-native:
-    name: macOS Apple Silicon (Swift + AppKit + VideoToolbox)
+    name: macOS Apple Silicon (Full Regression + DMG)
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -29,11 +29,19 @@ jobs:
           fi
           echo "Static analysis gate PASSED (0 C warnings, 0 forbidden Swift crash patterns)."
 
-      - name: Run Automated Button-by-Button & Unit XCTest Suite
-        run: swift test
-
-      - name: Install Homebrew mpv & dylibbundler (self-contained Frameworks)
+      - name: Install Homebrew mpv & dylibbundler (self-contained Frameworks + E2E test runtime)
         run: brew install mpv dylibbundler
+
+      - name: Generate Real 1080p MP4 + SRT E2E Regression Fixture
+        run: |
+          ffmpeg -y -f lavfi -i testsrc2=size=1920x1080:rate=24:duration=2 \
+            -f lavfi -i sine=frequency=440:duration=2 \
+            -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest /tmp/saker_e2e_test.mp4
+          printf "1\n00:00:00,100 --> 00:00:01,800\nSaker macOS E2E Test Line 1\nSecond Subtitle Line 2\n" > /tmp/saker_e2e_test.srt
+          ls -lh /tmp/saker_e2e_test.mp4 /tmp/saker_e2e_test.srt
+
+      - name: Run Full Regression Suite (Unit + Button Torture + Live libmpv 1080p Decode E2E)
+        run: swift test
 
       - name: Build Apple Silicon Saker.app & DMG
         run: |
@@ -41,6 +49,22 @@ jobs:
           ./scripts/build-macos.sh 1.5.0
           file dist/Saker.app/Contents/MacOS/Saker
           ls -lh dist/Saker-1.5.0-macos-arm64.dmg
+
+      - name: Post-Build DMG & Bundle Verification Gate
+        run: |
+          MOUNT_DIR="$(hdiutil attach dist/Saker-1.5.0-macos-arm64.dmg -nobrowse | awk '/\/Volumes\// {print substr($0, index($0, "/Volumes/"))}')"
+          echo "Mounted DMG at: $MOUNT_DIR"
+          test -x "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker"
+          test -f "$MOUNT_DIR/Saker.app/Contents/Resources/Saker.icns"
+          test -f "$MOUNT_DIR/Saker.app/Contents/Frameworks/libmpv.2.dylib"
+          if otool -L "$MOUNT_DIR/Saker.app/Contents/Frameworks/libmpv.2.dylib" | grep -q "/opt/homebrew"; then
+            echo "::error::Unbundled /opt/homebrew reference inside DMG!"
+            hdiutil detach "$MOUNT_DIR" -force
+            exit 1
+          fi
+          file "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker" | grep -q "arm64"
+          hdiutil detach "$MOUNT_DIR"
+          echo "DMG Mount & Self-Contained Apple Silicon Verification PASSED!"
 
       - name: Upload macOS Apple Silicon DMG artifact
         uses: actions/upload-artifact@v4

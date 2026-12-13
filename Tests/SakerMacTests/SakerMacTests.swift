@@ -2,6 +2,16 @@ import XCTest
 import AppKit
 @testable import SakerMac
 
+private final class LiveEngineObserver: MPVEngineDelegate {
+    var onLoaded: ((PlaybackState) -> Void)?
+    func mpvEngineDidLoadFile(_ engine: MPVEngine, state: PlaybackState) {
+        onLoaded?(state)
+    }
+    func mpvEngineDidUpdateState(_ engine: MPVEngine, state: PlaybackState) {}
+    func mpvEngineDidEndFile(_ engine: MPVEngine, eofReached: Bool) {}
+    func mpvEngineDidFail(_ engine: MPVEngine, message: String) {}
+}
+
 final class SakerMacTests: XCTestCase {
     private static func collectButtons(in view: NSView) -> [NSButton] {
         var result: [NSButton] = []
@@ -102,7 +112,6 @@ final class SakerMacTests: XCTestCase {
         inspector.onOpenPlaylistItem = { _ in callbackCount += 1 }
         inspector.onSeekChapter = { _ in callbackCount += 1 }
         inspector.onClose = { callbackCount += 1 }
-        // Keep modal dialog callback safe (non-blocking in unit test)
         inspector.onLoadExternalSub = { callbackCount += 1 }
 
         for tab in 0...2 {
@@ -120,12 +129,15 @@ final class SakerMacTests: XCTestCase {
     }
 
     @MainActor
-    func testWelcomeAndScrubBarNativeProperties() {
+    func testWelcomeAndPlayerWindowLifecycleControls() {
         _ = NSApplication.shared
         let wc = WelcomeWindowController()
-        XCTAssertNotNil(wc.window)
-        let buttons = Self.collectButtons(in: wc.window!.contentView!)
-        XCTAssertGreaterThanOrEqual(buttons.count, 2)
+        guard let wContent = wc.window?.contentView else {
+            XCTFail("WelcomeWindowController missing contentView")
+            return
+        }
+        let wButtons = Self.collectButtons(in: wContent)
+        XCTAssertGreaterThanOrEqual(wButtons.count, 2)
 
         let scrub = SakerScrubBar(frame: NSRect(x: 0, y: 0, width: 400, height: 18))
         XCTAssertFalse(scrub.mouseDownCanMoveWindow)
@@ -133,5 +145,71 @@ final class SakerMacTests: XCTestCase {
         scrub.maxValue = 100
         scrub.doubleVal = 42
         XCTAssertEqual(scrub.doubleVal, 42)
+
+        let pc = PlayerWindowController()
+        XCTAssertEqual(pc.window?.acceptsMouseMovedEvents, true, "Window MUST accept mouseMoved events to wake auto-hidden HUD")
+        var returnedToWelcome = false
+        pc.onReturnToWelcome = { returnedToWelcome = true }
+        pc.toggleStatsOverlay()
+        pc.toggleStatsOverlay()
+        pc.toggleInspector(tab: 0)
+        pc.toggleInspector(tab: 1)
+        pc.toggleInspector(tab: 2)
+        pc.toggleInspector(tab: 2)
+        pc.togglePiP()
+        pc.togglePiP()
+        pc.handleBackToWelcome()
+        XCTAssertTrue(returnedToWelcome, "Back button must return cleanly to Welcome window")
+        pc.teardownEngine()
+    }
+
+    func testLiveMpvEndToEndVideoDecodeSeekSubtitlesAndTeardown() throws {
+        let testVideo = "/tmp/saker_e2e_test.mp4"
+        let testSub = "/tmp/saker_e2e_test.srt"
+        guard FileManager.default.fileExists(atPath: testVideo) else {
+            throw XCTSkip("Live E2E media fixture not present at \(testVideo)")
+        }
+
+        let engine = try MPVEngine()
+        defer { engine.destroyHandle() }
+
+        let loadedExp = expectation(description: "libmpv loaded real 1080p MP4")
+        let observer = LiveEngineObserver()
+        var loadedSnap: PlaybackState?
+        observer.onLoaded = { snap in
+            loadedSnap = snap
+            loadedExp.fulfill()
+        }
+        engine.delegate = observer
+        engine.loadFile(testVideo, startSeconds: nil)
+
+        wait(for: [loadedExp], timeout: 8.0)
+
+        guard let snap = loadedSnap else {
+            XCTFail("Expected PlaybackState snapshot on file load")
+            return
+        }
+        XCTAssertEqual(snap.videoWidth, 1920, "Real 1080p video width should decode to 1920")
+        XCTAssertEqual(snap.videoHeight, 1080, "Real 1080p video height should decode to 1080")
+        XCTAssertGreaterThan(snap.duration, 1.0, "Real test video duration should be > 1.0s")
+
+        // Exercise live async controls rapidly (must never deadlock or crash)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        engine.togglePause()
+        engine.togglePause()
+        engine.seek(to: 0.8, exact: true)
+        engine.seekRelative(0.2)
+        engine.setVolume(80)
+        engine.toggleMute()
+        engine.toggleMute()
+        engine.setSpeed(1.25)
+        engine.setSpeed(1.0)
+        if FileManager.default.fileExists(atPath: testSub) {
+            engine.addSubtitleFile(testSub, winW: 1920, winH: 1080)
+        }
+        let fit = engine.applyAutoSubtitleFit(winW: 1920, winH: 1080)
+        XCTAssertEqual(fit.marginY, 8)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        XCTAssertLessThan(elapsedMs, 250.0, "Live async control burst should stay low-latency, got \(elapsedMs)ms")
     }
 }

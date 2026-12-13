@@ -178,6 +178,9 @@ public final class MPVVideoLayer: CAOpenGLLayer {
 
         _ = saker_mpv_render_context_render_gl(rctx, fbo, pixelW, pixelH, true)
         glFlush()
+        // CRITICAL: On double-buffered `CAOpenGLLayer` (`kCGLPFADoubleBuffer`), `CGLFlushDrawable`
+        // (or `super.draw`) MUST be called to present the rendered back buffer to CoreAnimation!
+        CGLFlushDrawable(ctx)
         saker_mpv_render_context_report_swap(rctx)
     }
 }

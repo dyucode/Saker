@@ -22,7 +22,12 @@ public final class InspectorPanelView: NSVisualEffectView {
     private var latestState = PlaybackState()
     private var playlistPaths: [String] = []
 
-    private let segControl = NSSegmentedControl(labels: ["Subtitles", "Audio & Video", "Playlist"], trackingMode: .selectOne, target: nil, action: nil)
+    private let segControl = NSSegmentedControl(
+        labels: [L10n.tr("字幕", "Subtitles"), L10n.tr("音视频", "Audio & Video"), L10n.tr("列表", "Playlist")],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
     private let contentStack = NSStackView()
 
     public override init(frame frameRect: NSRect) {
@@ -98,9 +103,15 @@ public final class InspectorPanelView: NSVisualEffectView {
     }
 
     public func update(state: PlaybackState, playlist: [String]) {
+        let changed = state.filePath != latestState.filePath
+            || state.tracks != latestState.tracks
+            || state.chapters != latestState.chapters
+            || abs(state.speed - latestState.speed) > 0.001
+            || abs(state.subDelay - latestState.subDelay) > 0.001
+            || playlist != playlistPaths
         self.latestState = state
         self.playlistPaths = playlist
-        if !isHidden {
+        if changed && !isHidden {
             rebuildContent()
         }
     }
@@ -128,17 +139,21 @@ public final class InspectorPanelView: NSVisualEffectView {
         let prefs = SakerPreferences.shared
 
         // Auto-fit toggle
-        let autoBtn = NSButton(checkboxWithTitle: "Auto-Fit Black Bar (SRT / ASS / Blu-ray PGS)", target: self, action: #selector(handleAutoFitToggle(_:)))
+        let autoBtn = NSButton(
+            checkboxWithTitle: L10n.tr("黑边自动适配 (SRT / ASS / 蓝光 PGS)", "Auto-Fit Black Bar (SRT / ASS / Blu-ray PGS)"),
+            target: self,
+            action: #selector(handleAutoFitToggle(_:))
+        )
         autoBtn.state = prefs.subAutoFit ? .on : .off
         contentStack.addArrangedSubview(autoBtn)
 
         // Size controls
-        contentStack.addArrangedSubview(sectionHeader(String(format: "Subtitle Size (%.2f×)", prefs.subScale)))
+        contentStack.addArrangedSubview(sectionHeader(String(format: L10n.tr("字幕大小 (%.2f×)", "Subtitle Size (%.2f×)"), prefs.subScale)))
         let sizeRow = NSStackView(views: [
             makeMiniBtn("-", tag: -1, action: #selector(handleSubScaleStep(_:))),
-            makeMiniBtn("S", tag: 66, action: #selector(handleSubScalePreset(_:))),
-            makeMiniBtn("M", tag: 86, action: #selector(handleSubScalePreset(_:))),
-            makeMiniBtn("L", tag: 115, action: #selector(handleSubScalePreset(_:))),
+            makeMiniBtn(L10n.tr("小", "S"), tag: 66, action: #selector(handleSubScalePreset(_:))),
+            makeMiniBtn(L10n.tr("中", "M"), tag: 86, action: #selector(handleSubScalePreset(_:))),
+            makeMiniBtn(L10n.tr("大", "L"), tag: 115, action: #selector(handleSubScalePreset(_:))),
             makeMiniBtn("+", tag: 1, action: #selector(handleSubScaleStep(_:)))
         ])
         sizeRow.orientation = .horizontal
@@ -146,19 +161,19 @@ public final class InspectorPanelView: NSVisualEffectView {
         contentStack.addArrangedSubview(sizeRow)
 
         // Position controls
-        contentStack.addArrangedSubview(sectionHeader("Subtitle Position (\(prefs.subPos)%)"))
+        contentStack.addArrangedSubview(sectionHeader("\(L10n.tr("字幕位置", "Subtitle Position")) (\(prefs.subPos)%)"))
         let posRow = NSStackView(views: [
             makeMiniBtn("↑", tag: -2, action: #selector(handleSubPosStep(_:))),
             makeMiniBtn("100%", tag: 100, action: #selector(handleSubPosPreset(_:))),
             makeMiniBtn("↓", tag: 2, action: #selector(handleSubPosStep(_:))),
-            makeMiniBtn("Black Bar", tag: 0, action: #selector(handleBlackBarSnap))
+            makeMiniBtn(L10n.tr("黑边", "Black Bar"), tag: 0, action: #selector(handleBlackBarSnap))
         ])
         posRow.orientation = .horizontal
         posRow.spacing = 6
         contentStack.addArrangedSubview(posRow)
 
         // Delay controls
-        contentStack.addArrangedSubview(sectionHeader(String(format: "Subtitle Delay (%+.1fs)", latestState.subDelay)))
+        contentStack.addArrangedSubview(sectionHeader(String(format: L10n.tr("字幕延迟 (%+.1fs)", "Subtitle Delay (%+.1fs)"), latestState.subDelay)))
         let delayRow = NSStackView(views: [
             makeMiniBtn("-0.1s", tag: -1, action: #selector(handleSubDelay(_:))),
             makeMiniBtn("0.0s", tag: 0, action: #selector(handleSubDelay(_:))),
@@ -168,14 +183,14 @@ public final class InspectorPanelView: NSVisualEffectView {
         delayRow.spacing = 6
         contentStack.addArrangedSubview(delayRow)
 
-        let loadBtn = SakerTheme.pillButton(title: "Load External Subtitle…", accent: false, target: self, action: #selector(handleLoadExtSub))
+        let loadBtn = SakerTheme.pillButton(title: L10n.tr("加载外挂字幕…", "Load External Subtitle…"), accent: false, target: self, action: #selector(handleLoadExtSub))
         loadBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
         contentStack.addArrangedSubview(loadBtn)
 
         // Tracks
-        contentStack.addArrangedSubview(sectionHeader("Subtitle Tracks"))
+        contentStack.addArrangedSubview(sectionHeader(L10n.tr("字幕轨道", "Subtitle Tracks")))
         let subTracks = latestState.tracks.filter { $0.kind == "sub" }
-        let offBtn = makeTrackButton(title: "Off", selected: subTracks.allSatisfy { !$0.selected }, tag: 0, action: #selector(handleSelectSub(_:)))
+        let offBtn = makeTrackButton(title: L10n.tr("关闭字幕", "Off"), selected: subTracks.allSatisfy { !$0.selected }, tag: 0, action: #selector(handleSelectSub(_:)))
         contentStack.addArrangedSubview(offBtn)
         for t in subTracks {
             let b = makeTrackButton(title: t.displayLabel, selected: t.selected, tag: Int(t.id), action: #selector(handleSelectSub(_:)))
@@ -186,26 +201,26 @@ public final class InspectorPanelView: NSVisualEffectView {
     private func buildAVTab() {
         let prefs = SakerPreferences.shared
 
-        contentStack.addArrangedSubview(sectionHeader(String(format: "Playback Speed (%.2f×)", latestState.speed)))
+        contentStack.addArrangedSubview(sectionHeader(String(format: L10n.tr("播放倍速 (%.2f×)", "Playback Speed (%.2f×)"), latestState.speed)))
         let speeds: [(String, Int)] = [("0.5×", 50), ("0.75×", 75), ("1.0×", 100), ("1.25×", 125), ("1.5×", 150), ("2.0×", 200)]
         let speedRow = NSStackView(views: speeds.map { makeMiniBtn($0.0, tag: $0.1, action: #selector(handleSpeed(_:))) })
         speedRow.orientation = .horizontal
         speedRow.spacing = 4
         contentStack.addArrangedSubview(speedRow)
 
-        contentStack.addArrangedSubview(sectionHeader("Video Engine"))
-        let hwBtn = NSButton(checkboxWithTitle: "Hardware Decode (Apple VideoToolbox)", target: self, action: #selector(handleHwdec(_:)))
+        contentStack.addArrangedSubview(sectionHeader(L10n.tr("视频解码引擎", "Video Engine")))
+        let hwBtn = NSButton(checkboxWithTitle: L10n.tr("硬件解码 (Apple VideoToolbox)", "Hardware Decode (Apple VideoToolbox)"), target: self, action: #selector(handleHwdec(_:)))
         hwBtn.state = prefs.hwdecEnabled ? .on : .off
         contentStack.addArrangedSubview(hwBtn)
 
-        let debBtn = NSButton(checkboxWithTitle: "Debanding Filter", target: self, action: #selector(handleDeband(_:)))
+        let debBtn = NSButton(checkboxWithTitle: L10n.tr("去色带滤波 (Deband)", "Debanding Filter"), target: self, action: #selector(handleDeband(_:)))
         debBtn.state = prefs.debandEnabled ? .on : .off
         contentStack.addArrangedSubview(debBtn)
 
-        contentStack.addArrangedSubview(sectionHeader("Audio Tracks"))
+        contentStack.addArrangedSubview(sectionHeader(L10n.tr("音频轨道", "Audio Tracks")))
         let audioTracks = latestState.tracks.filter { $0.kind == "audio" }
         if audioTracks.isEmpty {
-            contentStack.addArrangedSubview(NSTextField(labelWithString: "No audio tracks detected"))
+            contentStack.addArrangedSubview(NSTextField(labelWithString: L10n.tr("未检测到音轨", "No audio tracks detected")))
         } else {
             for t in audioTracks {
                 let b = makeTrackButton(title: t.displayLabel, selected: t.selected, tag: Int(t.id), action: #selector(handleSelectAudio(_:)))
@@ -216,7 +231,7 @@ public final class InspectorPanelView: NSVisualEffectView {
 
     private func buildPlaylistTab() {
         if !latestState.chapters.isEmpty {
-            contentStack.addArrangedSubview(sectionHeader("Chapters (\(latestState.chapters.count))"))
+            contentStack.addArrangedSubview(sectionHeader("\(L10n.tr("章节", "Chapters")) (\(latestState.chapters.count))"))
             for ch in latestState.chapters.prefix(30) {
                 let title = "\(SakerMediaRules.formatTime(ch.startSeconds))  \(ch.title)"
                 let b = makeTrackButton(title: title, selected: false, tag: ch.id, action: #selector(handleChapter(_:)))
@@ -224,7 +239,7 @@ public final class InspectorPanelView: NSVisualEffectView {
             }
         }
 
-        contentStack.addArrangedSubview(sectionHeader("Folder Playlist (\(playlistPaths.count))"))
+        contentStack.addArrangedSubview(sectionHeader("\(L10n.tr("目录播放列表", "Folder Playlist")) (\(playlistPaths.count))"))
         for (idx, p) in playlistPaths.prefix(50).enumerated() {
             let name = URL(fileURLWithPath: p).lastPathComponent
             let isCurrent = (p == latestState.filePath)

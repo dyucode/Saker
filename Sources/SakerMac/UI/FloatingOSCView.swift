@@ -41,7 +41,7 @@ public final class FloatingOSCView: NSVisualEffectView {
         translatesAutoresizingMaskIntoConstraints = false
 
         // Row 1: Volume | Transport | Utility
-        muteBtn = SakerTheme.symbolButton(symbol: "speaker.wave.2.fill", size: 14, tooltip: "Mute (M)", target: self, action: #selector(handleMute))
+        muteBtn = SakerTheme.symbolButton(symbol: "speaker.wave.2.fill", size: 14, tooltip: L10n.tr("静音 (M)", "Mute (M)"), target: self, action: #selector(handleMute))
         volumeSlider.minValue = 0
         volumeSlider.maxValue = 150
         volumeSlider.doubleVal = SakerPreferences.shared.volume
@@ -51,15 +51,15 @@ public final class FloatingOSCView: NSVisualEffectView {
             self?.onVolumeChanged?(val)
         }
 
-        let back10Btn = SakerTheme.symbolButton(symbol: "gobackward.10", size: 16, tooltip: "Back 10s (←)", target: self, action: #selector(handleBack10))
-        playPauseBtn = SakerTheme.symbolButton(symbol: "play.fill", size: 22, tint: SakerTheme.amber, tooltip: "Play / Pause (Space)", target: self, action: #selector(handlePlayPause))
-        let fwd10Btn = SakerTheme.symbolButton(symbol: "goforward.10", size: 16, tooltip: "Forward 10s (→)", target: self, action: #selector(handleFwd10))
+        let back10Btn = SakerTheme.symbolButton(symbol: "gobackward.10", size: 16, tooltip: L10n.tr("快退 10 秒 (←)", "Back 10s (←)"), target: self, action: #selector(handleBack10))
+        playPauseBtn = SakerTheme.symbolButton(symbol: "play.fill", size: 22, tint: SakerTheme.amber, tooltip: L10n.tr("播放 / 暂停 (空格)", "Play / Pause (Space)"), target: self, action: #selector(handlePlayPause))
+        let fwd10Btn = SakerTheme.symbolButton(symbol: "goforward.10", size: 16, tooltip: L10n.tr("快进 10 秒 (→)", "Forward 10s (→)"), target: self, action: #selector(handleFwd10))
 
-        let subBtn = SakerTheme.symbolButton(symbol: "captions.bubble", size: 15, tooltip: "Subtitles", target: self, action: #selector(handleSubTab))
-        let avBtn = SakerTheme.symbolButton(symbol: "slider.horizontal.3", size: 15, tooltip: "Audio & Video Settings", target: self, action: #selector(handleAVTab))
-        let listBtn = SakerTheme.symbolButton(symbol: "list.bullet", size: 15, tooltip: "Playlist & Chapters", target: self, action: #selector(handlePlaylistTab))
-        let pipBtn = SakerTheme.symbolButton(symbol: "pip.enter", size: 15, tooltip: "Picture in Picture (P)", target: self, action: #selector(handlePiP))
-        let fsBtn = SakerTheme.symbolButton(symbol: "arrow.up.left.and.arrow.down.right", size: 14, tooltip: "Fullscreen (F)", target: self, action: #selector(handleFS))
+        let subBtn = SakerTheme.symbolButton(symbol: "captions.bubble", size: 15, tooltip: L10n.tr("字幕设置", "Subtitles"), target: self, action: #selector(handleSubTab))
+        let avBtn = SakerTheme.symbolButton(symbol: "slider.horizontal.3", size: 15, tooltip: L10n.tr("音视频设置", "Audio & Video Settings"), target: self, action: #selector(handleAVTab))
+        let listBtn = SakerTheme.symbolButton(symbol: "list.bullet", size: 15, tooltip: L10n.tr("播放列表与章节", "Playlist & Chapters"), target: self, action: #selector(handlePlaylistTab))
+        let pipBtn = SakerTheme.symbolButton(symbol: "pip.enter", size: 15, tooltip: L10n.tr("画中画 (P)", "Picture in Picture (P)"), target: self, action: #selector(handlePiP))
+        let fsBtn = SakerTheme.symbolButton(symbol: "arrow.up.left.and.arrow.down.right", size: 14, tooltip: L10n.tr("全屏 (F)", "Fullscreen (F)"), target: self, action: #selector(handleFS))
 
         let leftVol = NSStackView(views: [muteBtn, volumeSlider])
         leftVol.orientation = .horizontal

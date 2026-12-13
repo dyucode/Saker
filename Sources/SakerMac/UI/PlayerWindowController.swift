@@ -23,6 +23,10 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     private let inspectorPanel = InspectorPanelView()
     private let osdPill = NSVisualEffectView()
     private let osdLabel = NSTextField(labelWithString: "")
+    private let statsOverlay = NSVisualEffectView()
+    private let statsLabel = NSTextField(wrappingLabelWithString: "")
+    private var showStats = false
+    private var pendingReturnAfterExitFS = false
 
     private var playlistPaths: [String] = []
     private var hudHideTimer: Timer?
@@ -63,12 +67,19 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     }
 
     deinit {
-        if let m = keyMonitor { NSEvent.removeMonitor(m) }
-        if let m = mouseMoveMonitor { NSEvent.removeMonitor(m) }
+        teardownEngine()
+    }
+
+    public func teardownEngine() {
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
+        if let m = mouseMoveMonitor { NSEvent.removeMonitor(m); mouseMoveMonitor = nil }
         hudHideTimer?.invalidate()
+        hudHideTimer = nil
         osdHideTimer?.invalidate()
+        osdHideTimer = nil
         videoView.videoLayer.detach()
         engine?.destroyHandle()
+        engine = nil
     }
 
     // MARK: - Setup
@@ -103,7 +114,13 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         // 1. Live Video Layer (full-bleed edge-to-edge)
         videoView.translatesAutoresizingMaskIntoConstraints = false
         videoView.onDoubleClick = { [weak self] in self?.toggleFullscreen() }
-        videoView.onSingleClick = { [weak self] in self?.wakeHUD() }
+        videoView.onSingleClick = { [weak self] in
+            guard let self else { return }
+            if !self.inspectorPanel.isHidden {
+                self.inspectorPanel.isHidden = true
+            }
+            self.wakeHUD()
+        }
         videoView.onScrollVolume = { [weak self] delta in self?.adjustVolume(delta) }
         videoView.onScrollSeek = { [weak self] delta in self?.seekRelative(delta) }
         videoView.contextMenuProvider = { [weak self] in self?.buildContextMenu() ?? NSMenu() }
@@ -242,6 +259,28 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         osdPill.addSubview(osdLabel)
         root.addSubview(osdPill)
 
+        // 7. Translucent Stats for Nerds Overlay (`I`)
+        statsOverlay.material = .hudWindow
+        statsOverlay.blendingMode = .withinWindow
+        statsOverlay.state = .active
+        statsOverlay.appearance = NSAppearance(named: .darkAqua)
+        statsOverlay.wantsLayer = true
+        statsOverlay.layer?.cornerRadius = 12
+        statsOverlay.layer?.borderWidth = 1
+        statsOverlay.layer?.borderColor = SakerTheme.hairline.cgColor
+        statsOverlay.isHidden = true
+        statsOverlay.translatesAutoresizingMaskIntoConstraints = false
+
+        statsLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        statsLabel.textColor = SakerTheme.textPrimary
+        statsLabel.isEditable = false
+        statsLabel.isSelectable = false
+        statsLabel.drawsBackground = false
+        statsLabel.isBezeled = false
+        statsLabel.translatesAutoresizingMaskIntoConstraints = false
+        statsOverlay.addSubview(statsLabel)
+        root.addSubview(statsOverlay)
+
         win.contentView = root
 
         NSLayoutConstraint.activate([
@@ -288,7 +327,15 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             osdLabel.leadingAnchor.constraint(equalTo: osdPill.leadingAnchor, constant: 12),
             osdLabel.trailingAnchor.constraint(equalTo: osdPill.trailingAnchor, constant: -12),
             osdLabel.topAnchor.constraint(equalTo: osdPill.topAnchor, constant: 6),
-            osdLabel.bottomAnchor.constraint(equalTo: osdPill.bottomAnchor, constant: -6)
+            osdLabel.bottomAnchor.constraint(equalTo: osdPill.bottomAnchor, constant: -6),
+
+            statsOverlay.topAnchor.constraint(equalTo: topBarView.bottomAnchor, constant: 16),
+            statsOverlay.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            statsOverlay.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+            statsLabel.leadingAnchor.constraint(equalTo: statsOverlay.leadingAnchor, constant: 14),
+            statsLabel.trailingAnchor.constraint(equalTo: statsOverlay.trailingAnchor, constant: -14),
+            statsLabel.topAnchor.constraint(equalTo: statsOverlay.topAnchor, constant: 10),
+            statsLabel.bottomAnchor.constraint(equalTo: statsOverlay.bottomAnchor, constant: -10)
         ])
 
         let backLead = backBtn.leadingAnchor.constraint(equalTo: topBarView.leadingAnchor, constant: 82)
@@ -379,16 +426,17 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu(title: "Saker")
         let isPaused = engine?.state.isPaused ?? true
-        menu.addItem(withTitle: isPaused ? "Play" : "Pause", action: #selector(ctxTogglePause), keyEquivalent: "").target = self
+        menu.addItem(withTitle: isPaused ? L10n.tr("播放", "Play") : L10n.tr("暂停", "Pause"), action: #selector(ctxTogglePause), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Subtitles…", action: #selector(ctxOpenSubtitles), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Audio & Video…", action: #selector(ctxOpenAV), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Playlist & Chapters…", action: #selector(ctxOpenPlaylist), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L10n.tr("字幕设置…", "Subtitles…"), action: #selector(ctxOpenSubtitles), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L10n.tr("音视频设置…", "Audio & Video…"), action: #selector(ctxOpenAV), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L10n.tr("播放列表与章节…", "Playlist & Chapters…"), action: #selector(ctxOpenPlaylist), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L10n.tr("极客统计信息 (I)", "Stats for Nerds (I)"), action: #selector(ctxToggleStats), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: isPiP ? "Exit Picture in Picture" : "Picture in Picture", action: #selector(ctxTogglePiP), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Toggle Fullscreen", action: #selector(ctxToggleFullscreen), keyEquivalent: "").target = self
+        menu.addItem(withTitle: isPiP ? L10n.tr("退出画中画", "Exit Picture in Picture") : L10n.tr("画中画", "Picture in Picture"), action: #selector(ctxTogglePiP), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L10n.tr("切换全屏", "Toggle Fullscreen"), action: #selector(ctxToggleFullscreen), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Back to Welcome", action: #selector(handleBackToWelcome), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L10n.tr("返回欢迎页", "Back to Welcome"), action: #selector(handleBackToWelcome), keyEquivalent: "").target = self
         return menu
     }
 
@@ -396,8 +444,53 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     @objc private func ctxOpenSubtitles() { toggleInspector(tab: 0) }
     @objc private func ctxOpenAV() { toggleInspector(tab: 1) }
     @objc private func ctxOpenPlaylist() { toggleInspector(tab: 2) }
+    @objc private func ctxToggleStats() { toggleStatsOverlay() }
     @objc private func ctxTogglePiP() { togglePiP() }
     @objc private func ctxToggleFullscreen() { toggleFullscreen() }
+
+    public func toggleStatsOverlay() {
+        showStats.toggle()
+        statsOverlay.isHidden = !showStats
+        if showStats, let st = engine?.state {
+            refreshStatsText(st)
+        }
+    }
+
+    private func refreshStatsText(_ st: PlaybackState) {
+        let res = st.videoWidth > 0 ? "\(st.videoWidth)×\(st.videoHeight)" : "Audio Only"
+        let fpsText = st.fps > 0.1 ? String(format: "%.2f fps", st.fps) : "—"
+        let color = st.colorPrimaries.isEmpty ? "SDR" : "\(st.colorPrimaries) / \(st.colorGamma)"
+        let hw = st.hwdecCurrent.isEmpty ? "SW" : st.hwdecCurrent
+        statsLabel.stringValue = """
+        Media:  \(st.title)
+        Video:  \(res) @ \(fpsText) · \(st.videoCodec.isEmpty ? "—" : st.videoCodec) (\(hw))
+        Color:  \(color)
+        Audio:  \(st.audioCodec.isEmpty ? "—" : st.audioCodec.uppercased()) · Vol \(Int(st.volume))%
+        Time:   \(SakerMediaRules.formatTime(st.position)) / \(SakerMediaRules.formatTime(st.duration)) (\(String(format: "%.2f×", st.speed)))
+        """
+    }
+
+    private func fitWindowToVideoAspect(width: Int, height: Int) {
+        guard let win = window,
+              width > 0, height > 0,
+              !isPiP,
+              !win.styleMask.contains(.fullScreen) else { return }
+        let screenFrame = win.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxW = screenFrame.width * 0.80
+        let maxH = screenFrame.height * 0.80
+        let ar = CGFloat(width) / CGFloat(height)
+        var targetW = min(max(CGFloat(width) * 0.5, 960), maxW)
+        var targetH = targetW / ar
+        if targetH > maxH {
+            targetH = maxH
+            targetW = targetH * ar
+        }
+        targetW = max(targetW, 560)
+        targetH = max(targetH, 320)
+        let newX = screenFrame.midX - targetW / 2
+        let newY = screenFrame.midY - targetH / 2
+        win.setFrame(NSRect(x: newX, y: newY, width: targetW, height: targetH), display: true, animate: true)
+    }
 
     private func loadAlbumArtwork(for path: String) {
         audioArtworkView.image = nil
@@ -553,6 +646,13 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         mediaRemote.setPreventDisplaySleep(false)
         mediaRemote.clearNowPlaying()
         inspectorPanel.isHidden = true
+        showStats = false
+        statsOverlay.isHidden = true
+        if window?.styleMask.contains(.fullScreen) == true {
+            pendingReturnAfterExitFS = true
+            window?.toggleFullScreen(nil)
+            return
+        }
         window?.orderOut(nil)
         onReturnToWelcome?()
     }
@@ -691,6 +791,7 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
                 case "f": self.toggleFullscreen(); return nil
                 case "p": self.togglePiP(); return nil
                 case "m": self.toggleMute(); return nil
+                case "i": self.toggleStatsOverlay(); return nil
                 default: break
                 }
             }
@@ -712,6 +813,21 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         backBtnLeading?.constant = 82
     }
 
+    public func windowDidExitFullScreen(_ notification: Notification) {
+        if pendingReturnAfterExitFS {
+            pendingReturnAfterExitFS = false
+            window?.orderOut(nil)
+            onReturnToWelcome?()
+        }
+    }
+
+    public func windowDidEndLiveResize(_ notification: Notification) {
+        if SakerPreferences.shared.subAutoFit, let eng = engine, !eng.state.isAudioOnly {
+            let b = window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
+            _ = eng.applyAutoSubtitleFit(winW: Double(b.width), winH: Double(b.height))
+        }
+    }
+
     public func windowWillClose(_ notification: Notification) {
         saveProgress()
         engine?.stop()
@@ -729,12 +845,16 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             audioTitleLabel.stringValue = state.title
             audioSubtitleLabel.stringValue = state.audioCodec.uppercased()
             loadAlbumArtwork(for: state.filePath)
-        } else if SakerPreferences.shared.subAutoFit {
-            let b = window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
-            _ = engine.applyAutoSubtitleFit(winW: Double(b.width), winH: Double(b.height))
+        } else {
+            fitWindowToVideoAspect(width: state.videoWidth, height: state.videoHeight)
+            if SakerPreferences.shared.subAutoFit {
+                let b = window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
+                _ = engine.applyAutoSubtitleFit(winW: Double(b.width), winH: Double(b.height))
+            }
         }
         videoView.videoLayer.setNeedsDisplay()
         refreshBadges(state.formatBadges)
+        if showStats { refreshStatsText(state) }
         floatingOSC.update(state: state)
         inspectorPanel.update(state: state, playlist: playlistPaths)
         mediaRemote.setPreventDisplaySleep(!state.isAudioOnly && !state.isPaused)
@@ -744,6 +864,10 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
 
     public func mpvEngineDidUpdateState(_ engine: MPVEngine, state: PlaybackState) {
         floatingOSC.update(state: state)
+        if showStats { refreshStatsText(state) }
+        if !inspectorPanel.isHidden {
+            inspectorPanel.update(state: state, playlist: playlistPaths)
+        }
         mediaRemote.setPreventDisplaySleep(!state.isAudioOnly && !state.isPaused)
         mediaRemote.updateNowPlaying(title: state.title, position: state.position, duration: state.duration, isPlaying: !state.isPaused)
     }
