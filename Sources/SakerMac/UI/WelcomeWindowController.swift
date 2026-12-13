@@ -122,10 +122,14 @@ public final class WelcomeWindowController: NSWindowController {
         emptyLabel.font = .systemFont(ofSize: 13)
         emptyLabel.textColor = SakerTheme.textSecondary
 
+        let flipDoc = FlippedView()
+        flipDoc.translatesAutoresizingMaskIntoConstraints = false
+        flipDoc.addSubview(recentStack)
+
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
-        scroll.documentView = recentStack
+        scroll.documentView = flipDoc
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
         root.addArrangedSubview(header)
@@ -159,7 +163,11 @@ public final class WelcomeWindowController: NSWindowController {
             header.widthAnchor.constraint(equalTo: root.widthAnchor),
             divider.widthAnchor.constraint(equalTo: root.widthAnchor),
             scroll.widthAnchor.constraint(equalTo: root.widthAnchor),
-            recentStack.widthAnchor.constraint(equalTo: scroll.widthAnchor)
+            flipDoc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            recentStack.topAnchor.constraint(equalTo: flipDoc.topAnchor),
+            recentStack.leadingAnchor.constraint(equalTo: flipDoc.leadingAnchor),
+            recentStack.trailingAnchor.constraint(equalTo: flipDoc.trailingAnchor),
+            recentStack.bottomAnchor.constraint(equalTo: flipDoc.bottomAnchor)
         ])
     }
 
@@ -210,8 +218,28 @@ private final class DropContainerView: NSView {
 }
 
 private final class RecentRowButton: NSView {
+    override var mouseDownCanMoveWindow: Bool { false }
     private let path: String
     private let onClick: (String) -> Void
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+        NSCursor.pointingHand.push()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.05).cgColor
+        NSCursor.pop()
+    }
 
     init(item: HistoryItem, onClick: @escaping (String) -> Void) {
         self.path = item.path

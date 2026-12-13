@@ -10,10 +10,11 @@ private func mpvLayerUpdateCallback(_ ctx: UnsafeMutableRawPointer?) {
 }
 
 /// Native macOS CoreAnimation OpenGL Layer driven by `libmpv` `mpv_render_context`
-/// (the exact battle-tested zero-glitch compositing architecture used by IINA).
+/// (IINA architecture with proper `CGLLockContext` + Retina `contentsScale` + safe context-bound teardown).
 public final class MPVVideoLayer: CAOpenGLLayer {
     private var mpvHandle: OpaquePointer?
     private var renderContext: OpaquePointer?
+    private var activeCGLContext: CGLContextObj?
     private let renderLock = NSLock()
     private var isTornDown = false
 
@@ -54,20 +55,36 @@ public final class MPVVideoLayer: CAOpenGLLayer {
         renderLock.lock()
         isTornDown = true
         let ctx = renderContext
+        let glCtx = activeCGLContext
         renderContext = nil
+        activeCGLContext = nil
         mpvHandle = nil
         renderLock.unlock()
 
         if let ctx {
             saker_mpv_render_context_set_update_callback(ctx, nil, nil)
-            saker_mpv_render_context_free(ctx)
+            // CRITICAL: `mpv_render_context_free` MUST execute with the OpenGL context current!
+            if let glCtx {
+                CGLLockContext(glCtx)
+                CGLSetCurrentContext(glCtx)
+                saker_mpv_render_context_free(ctx)
+                CGLSetCurrentContext(nil)
+                CGLUnlockContext(glCtx)
+            } else {
+                saker_mpv_render_context_free(ctx)
+            }
         }
     }
 
     fileprivate func scheduleRedraw() {
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isTornDown else { return }
-            self.setNeedsDisplay()
+            guard let self else { return }
+            self.renderLock.lock()
+            let dead = self.isTornDown
+            self.renderLock.unlock()
+            if !dead {
+                self.setNeedsDisplay()
+            }
         }
     }
 
@@ -98,6 +115,9 @@ public final class MPVVideoLayer: CAOpenGLLayer {
         let ctx = super.copyCGLContext(forPixelFormat: pf)
         var swapInterval: GLint = 1
         CGLSetParameter(ctx, kCGLCPSwapInterval, &swapInterval)
+        renderLock.lock()
+        activeCGLContext = ctx
+        renderLock.unlock()
         return ctx
     }
 
@@ -119,6 +139,8 @@ public final class MPVVideoLayer: CAOpenGLLayer {
         forLayerTime t: CFTimeInterval,
         displayTime ts: UnsafePointer<CVTimeStamp>?
     ) {
+        CGLLockContext(ctx)
+        defer { CGLUnlockContext(ctx) }
         CGLSetCurrentContext(ctx)
 
         renderLock.lock()
@@ -126,6 +148,7 @@ public final class MPVVideoLayer: CAOpenGLLayer {
             renderLock.unlock()
             return
         }
+        activeCGLContext = ctx
         if renderContext == nil, let h = mpvHandle {
             var newCtx: OpaquePointer?
             if saker_mpv_render_context_create_gl(&newCtx, h) >= 0, let created = newCtx {
@@ -159,34 +182,47 @@ public final class MPVVideoLayer: CAOpenGLLayer {
     }
 }
 
-/// Native AppKit `NSView` hosting `MPVVideoLayer` directly inside CoreAnimation's visual tree,
-/// so floating `NSVisualEffectView` HUD controls, sidebars, and Traffic Lights composite cleanly on top.
+/// Native AppKit `NSView` hosting `MPVVideoLayer` with native Retina scaling, trackpad scroll
+/// gestures (vertical = volume, horizontal = seek), drag-and-drop, and right-click context menu.
 public final class MPVVideoView: NSView {
     public let videoLayer = MPVVideoLayer()
     public var onFilesDropped: (([URL]) -> Void)?
     public var onDoubleClick: (() -> Void)?
     public var onSingleClick: (() -> Void)?
+    public var onScrollVolume: ((Double) -> Void)?
+    public var onScrollSeek: ((Double) -> Void)?
+    public var contextMenuProvider: (() -> NSMenu)?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer = videoLayer
-        registerForDraggedTypes([.fileURL])
+        setup()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
         wantsLayer = true
         layer = videoLayer
         registerForDraggedTypes([.fileURL])
     }
 
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncBackingScale()
+    }
+
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        if let scale = window?.backingScaleFactor {
-            videoLayer.contentsScale = scale
-            videoLayer.setNeedsDisplay()
-        }
+        syncBackingScale()
+    }
+
+    private func syncBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        videoLayer.contentsScale = scale
+        videoLayer.setNeedsDisplay()
     }
 
     public override func mouseDown(with event: NSEvent) {
@@ -195,6 +231,23 @@ public final class MPVVideoView: NSView {
         } else if event.clickCount == 1 {
             onSingleClick?()
         }
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        let dx = Double(event.scrollingDeltaX)
+        let dy = Double(event.scrollingDeltaY)
+        if abs(dx) > abs(dy) && abs(dx) > 1.5 {
+            // Horizontal two-finger trackpad swipe -> smooth seek
+            onScrollSeek?(dx > 0 ? -2.0 : 2.0)
+        } else if abs(dy) > 0.8 {
+            // Vertical scroll -> smooth volume adjustment
+            let step = event.hasPreciseScrollingDeltas ? (dy * 0.25) : (dy * 2.5)
+            onScrollVolume?(step)
+        }
+    }
+
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        return contextMenuProvider?()
     }
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {

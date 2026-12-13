@@ -23,6 +23,21 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Cont
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Saker"
 chmod +x "$APP_DIR/Contents/MacOS/Saker"
 
+# Generate genuine multi-resolution Retina Saker.icns for Finder / Dock / Applications
+if [ -f "$ROOT_DIR/assets/brand/saker-icon.png" ] && command -v iconutil >/dev/null 2>&1; then
+  ICONSET_DIR="$DIST_DIR/Saker.iconset"
+  rm -rf "$ICONSET_DIR"
+  mkdir -p "$ICONSET_DIR"
+  for sz in 16 32 128 256 512; do
+    sips -z "$sz" "$sz" "$ROOT_DIR/assets/brand/saker-icon.png" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$ROOT_DIR/assets/brand/saker-icon.png" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/Saker.icns"
+  rm -rf "$ICONSET_DIR"
+  echo "=== Generated native Retina Saker.icns ==="
+fi
+
 # Bundle libmpv.2.dylib + all transitive Homebrew dylibs (zero Homebrew dependency on clean Macs!)
 if [ -f "/opt/homebrew/lib/libmpv.2.dylib" ]; then
   cp -L "/opt/homebrew/lib/libmpv.2.dylib" "$APP_DIR/Contents/Frameworks/libmpv.2.dylib"
@@ -59,6 +74,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleExecutable</key>
+  <string>Saker</string>
+  <key>CFBundleIconFile</key>
   <string>Saker</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>

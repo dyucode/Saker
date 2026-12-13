@@ -2,6 +2,7 @@ import AppKit
 
 /// IINA-style Slide-Over Frosted Sidebar (`Subtitles` | `Audio & Video` | `Playlist`).
 public final class InspectorPanelView: NSVisualEffectView {
+    public override var mouseDownCanMoveWindow: Bool { false }
     public var onSelectSubTrack: ((Int64) -> Void)?
     public var onSelectAudioTrack: ((Int64) -> Void)?
     public var onToggleAutoSubFit: ((Bool) -> Void)?
@@ -56,10 +57,14 @@ public final class InspectorPanelView: NSVisualEffectView {
         contentStack.spacing = 12
         contentStack.translatesAutoresizingMaskIntoConstraints = false
 
+        let flipDoc = FlippedView()
+        flipDoc.translatesAutoresizingMaskIntoConstraints = false
+        flipDoc.addSubview(contentStack)
+
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
-        scroll.documentView = contentStack
+        scroll.documentView = flipDoc
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(segControl)
@@ -78,7 +83,11 @@ public final class InspectorPanelView: NSVisualEffectView {
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
-            contentStack.widthAnchor.constraint(equalTo: scroll.widthAnchor)
+            flipDoc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            contentStack.topAnchor.constraint(equalTo: flipDoc.topAnchor),
+            contentStack.leadingAnchor.constraint(equalTo: flipDoc.leadingAnchor),
+            contentStack.trailingAnchor.constraint(equalTo: flipDoc.trailingAnchor),
+            contentStack.bottomAnchor.constraint(equalTo: flipDoc.bottomAnchor)
         ])
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import UniformTypeIdentifiers
 
 public final class PlayerWindowController: NSWindowController, NSWindowDelegate, MPVEngineDelegate {
@@ -9,10 +10,13 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
 
     private let videoView = MPVVideoView()
     private let audioStageView = NSView()
+    private let audioArtworkView = NSImageView()
+    private let audioFallbackIcon = NSImageView()
     private let audioTitleLabel = NSTextField(labelWithString: "")
     private let audioSubtitleLabel = NSTextField(labelWithString: "")
 
     private let topBarView = NSVisualEffectView()
+    private var backBtnLeading: NSLayoutConstraint?
     private let titleLabel = NSTextField(labelWithString: "Saker")
     private let badgeStack = NSStackView()
     private let floatingOSC = FloatingOSCView()
@@ -39,6 +43,7 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
+        win.acceptsMouseMovedEvents = true
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = SakerTheme.obsidian
         win.collectionBehavior = [.fullScreenPrimary]
@@ -99,6 +104,9 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         videoView.translatesAutoresizingMaskIntoConstraints = false
         videoView.onDoubleClick = { [weak self] in self?.toggleFullscreen() }
         videoView.onSingleClick = { [weak self] in self?.wakeHUD() }
+        videoView.onScrollVolume = { [weak self] delta in self?.adjustVolume(delta) }
+        videoView.onScrollSeek = { [weak self] delta in self?.seekRelative(delta) }
+        videoView.contextMenuProvider = { [weak self] in self?.buildContextMenu() ?? NSMenu() }
         videoView.onFilesDropped = { [weak self] urls in
             self?.handleDroppedURLs(urls)
         }
@@ -252,8 +260,7 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             topBarView.topAnchor.constraint(equalTo: root.topAnchor),
             topBarView.heightAnchor.constraint(equalToConstant: 40),
 
-            // Cleanly inset past macOS Red/Yellow/Green Traffic Lights!
-            backBtn.leadingAnchor.constraint(equalTo: topBarView.leadingAnchor, constant: 82),
+            // Cleanly inset past macOS Red/Yellow/Green Traffic Lights (slides left in Fullscreen)!
             backBtn.centerYAnchor.constraint(equalTo: topBarView.centerYAnchor),
             backBtn.widthAnchor.constraint(equalToConstant: 26),
             backBtn.heightAnchor.constraint(equalToConstant: 26),
@@ -283,6 +290,10 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             osdLabel.topAnchor.constraint(equalTo: osdPill.topAnchor, constant: 6),
             osdLabel.bottomAnchor.constraint(equalTo: osdPill.bottomAnchor, constant: -6)
         ])
+
+        let backLead = backBtn.leadingAnchor.constraint(equalTo: topBarView.leadingAnchor, constant: 82)
+        backLead.isActive = true
+        self.backBtnLeading = backLead
     }
 
     private func buildAudioStage() {
@@ -299,12 +310,19 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         artCard.layer?.borderColor = SakerTheme.hairline.cgColor
         artCard.translatesAutoresizingMaskIntoConstraints = false
 
-        let noteImg = NSImageView()
-        noteImg.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)?
+        audioFallbackIcon.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 56, weight: .light))
-        noteImg.contentTintColor = SakerTheme.amber
-        noteImg.translatesAutoresizingMaskIntoConstraints = false
-        artCard.addSubview(noteImg)
+        audioFallbackIcon.contentTintColor = SakerTheme.amber
+        audioFallbackIcon.translatesAutoresizingMaskIntoConstraints = false
+        artCard.addSubview(audioFallbackIcon)
+
+        audioArtworkView.imageScaling = .scaleProportionallyUpOrDown
+        audioArtworkView.wantsLayer = true
+        audioArtworkView.layer?.cornerRadius = 18
+        audioArtworkView.layer?.masksToBounds = true
+        audioArtworkView.isHidden = true
+        audioArtworkView.translatesAutoresizingMaskIntoConstraints = false
+        artCard.addSubview(audioArtworkView)
 
         audioTitleLabel.font = .systemFont(ofSize: 22, weight: .bold)
         audioTitleLabel.textColor = SakerTheme.textPrimary
@@ -324,10 +342,14 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         NSLayoutConstraint.activate([
             artCard.centerXAnchor.constraint(equalTo: audioStageView.centerXAnchor),
             artCard.centerYAnchor.constraint(equalTo: audioStageView.centerYAnchor, constant: -60),
-            artCard.widthAnchor.constraint(equalToConstant: 200),
-            artCard.heightAnchor.constraint(equalToConstant: 200),
-            noteImg.centerXAnchor.constraint(equalTo: artCard.centerXAnchor),
-            noteImg.centerYAnchor.constraint(equalTo: artCard.centerYAnchor),
+            artCard.widthAnchor.constraint(equalToConstant: 220),
+            artCard.heightAnchor.constraint(equalToConstant: 220),
+            audioFallbackIcon.centerXAnchor.constraint(equalTo: artCard.centerXAnchor),
+            audioFallbackIcon.centerYAnchor.constraint(equalTo: artCard.centerYAnchor),
+            audioArtworkView.leadingAnchor.constraint(equalTo: artCard.leadingAnchor),
+            audioArtworkView.trailingAnchor.constraint(equalTo: artCard.trailingAnchor),
+            audioArtworkView.topAnchor.constraint(equalTo: artCard.topAnchor),
+            audioArtworkView.bottomAnchor.constraint(equalTo: artCard.bottomAnchor),
 
             audioTitleLabel.topAnchor.constraint(equalTo: artCard.bottomAnchor, constant: 22),
             audioTitleLabel.centerXAnchor.constraint(equalTo: audioStageView.centerXAnchor),
@@ -350,7 +372,51 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        videoView.videoLayer.setNeedsDisplay()
         wakeHUD()
+    }
+
+    private func buildContextMenu() -> NSMenu {
+        let menu = NSMenu(title: "Saker")
+        let isPaused = engine?.state.isPaused ?? true
+        menu.addItem(withTitle: isPaused ? "Play" : "Pause", action: #selector(ctxTogglePause), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Subtitles…", action: #selector(ctxOpenSubtitles), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Audio & Video…", action: #selector(ctxOpenAV), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Playlist & Chapters…", action: #selector(ctxOpenPlaylist), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: isPiP ? "Exit Picture in Picture" : "Picture in Picture", action: #selector(ctxTogglePiP), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Toggle Fullscreen", action: #selector(ctxToggleFullscreen), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Back to Welcome", action: #selector(handleBackToWelcome), keyEquivalent: "").target = self
+        return menu
+    }
+
+    @objc private func ctxTogglePause() { togglePause() }
+    @objc private func ctxOpenSubtitles() { toggleInspector(tab: 0) }
+    @objc private func ctxOpenAV() { toggleInspector(tab: 1) }
+    @objc private func ctxOpenPlaylist() { toggleInspector(tab: 2) }
+    @objc private func ctxTogglePiP() { togglePiP() }
+    @objc private func ctxToggleFullscreen() { toggleFullscreen() }
+
+    private func loadAlbumArtwork(for path: String) {
+        audioArtworkView.image = nil
+        audioArtworkView.isHidden = true
+        audioFallbackIcon.isHidden = false
+        guard !path.contains("://") else { return }
+        let url = URL(fileURLWithPath: path)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let asset = AVURLAsset(url: url)
+            let items = asset.commonMetadata.filter { $0.commonKey == .commonKeyArtwork }
+            if let data = items.first?.dataValue, let img = NSImage(data: data) {
+                DispatchQueue.main.async {
+                    guard let self, self.engine?.state.filePath == path else { return }
+                    self.audioArtworkView.image = img
+                    self.audioArtworkView.isHidden = false
+                    self.audioFallbackIcon.isHidden = true
+                }
+            }
+        }
     }
 
     public func saveProgress() {
@@ -496,6 +562,9 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             topBarView.animator().alphaValue = 1.0
             floatingOSC.animator().alphaValue = 1.0
         }
+        if !(engine?.state.isAudioOnly ?? false) {
+            engine?.setSubMarginY(72)
+        }
         let isAudio = engine?.state.isAudioOnly ?? false
         let isPaused = engine?.state.isPaused ?? true
         if !isAudio && !isPaused && inspectorPanel.isHidden {
@@ -509,6 +578,7 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         guard inspectorPanel.isHidden, !(engine?.state.isPaused ?? true), !(engine?.state.isAudioOnly ?? false) else {
             return
         }
+        engine?.setSubMarginY(8)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.25
             topBarView.animator().alphaValue = 0.0
@@ -614,11 +684,25 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
 
     // MARK: - NSWindowDelegate
 
+    public func windowDidBecomeKey(_ notification: Notification) {
+        videoView.videoLayer.setNeedsDisplay()
+    }
+
+    public func windowWillEnterFullScreen(_ notification: Notification) {
+        backBtnLeading?.constant = 18
+    }
+
+    public func windowWillExitFullScreen(_ notification: Notification) {
+        backBtnLeading?.constant = 82
+    }
+
     public func windowWillClose(_ notification: Notification) {
         saveProgress()
         engine?.stop()
         mediaRemote.setPreventDisplaySleep(false)
         mediaRemote.clearNowPlaying()
+        inspectorPanel.isHidden = true
+        onReturnToWelcome?()
     }
 
     // MARK: - MPVEngineDelegate
@@ -628,7 +712,12 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         if state.isAudioOnly {
             audioTitleLabel.stringValue = state.title
             audioSubtitleLabel.stringValue = state.audioCodec.uppercased()
+            loadAlbumArtwork(for: state.filePath)
+        } else if SakerPreferences.shared.subAutoFit {
+            let b = window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
+            _ = engine.applyAutoSubtitleFit(winW: Double(b.width), winH: Double(b.height))
         }
+        videoView.videoLayer.setNeedsDisplay()
         refreshBadges(state.formatBadges)
         floatingOSC.update(state: state)
         inspectorPanel.update(state: state, playlist: playlistPaths)

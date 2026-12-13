@@ -2,6 +2,7 @@ import AppKit
 
 /// IINA-inspired Floating Frosted-Glass On-Screen Controller (`NSVisualEffectView .hudWindow`).
 public final class FloatingOSCView: NSVisualEffectView {
+    public override var mouseDownCanMoveWindow: Bool { false }
     public var onTogglePause: (() -> Void)?
     public var onSeekRelative: ((Double) -> Void)?
     public var onScrubTo: ((Double, Bool) -> Void)?

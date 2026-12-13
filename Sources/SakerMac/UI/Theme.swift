@@ -56,8 +56,14 @@ public enum SakerTheme {
     }
 }
 
+/// Flipped AppKit container (`isFlipped = true`) so `NSScrollView` lists anchor cleanly at top-left.
+public final class FlippedView: NSView {
+    public override var isFlipped: Bool { true }
+}
+
 /// Sleek Cinema Amber progress/volume bar with zero legacy blue AppKit chrome.
 public final class SakerScrubBar: NSControl {
+    public override var mouseDownCanMoveWindow: Bool { false }
     public var minValue: Double = 0.0
     public var maxValue: Double = 1.0
     public var doubleVal: Double = 0.0 {

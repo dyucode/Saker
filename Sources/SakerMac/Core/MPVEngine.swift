@@ -62,10 +62,26 @@ public protocol MPVEngineDelegate: AnyObject {
 
 public final class MPVEngine {
     public weak var delegate: MPVEngineDelegate?
-    public private(set) var state = PlaybackState()
     public private(set) var handle: OpaquePointer?
 
-    private let lock = NSLock()
+    // Dedicated lock guarding `_state` across main thread & `saker-mpv-events` thread (eliminates Swift ARC data races!)
+    private let stateLock = NSLock()
+    private var _state = PlaybackState()
+    public var state: PlaybackState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _state
+    }
+
+    private func mutateState(_ body: (inout PlaybackState) -> Void) -> PlaybackState {
+        stateLock.lock()
+        body(&_state)
+        let copy = _state
+        stateLock.unlock()
+        return copy
+    }
+
+    private let lifecycleLock = NSLock()
     private var eventThread: Thread?
     private var shuttingDown = false
     private var lastReportedTime: Double = -1.0
@@ -127,7 +143,8 @@ public final class MPVEngine {
             throw NSError(domain: "SakerMPV", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "mpv_initialize: \(err)"])
         }
 
-        // Observe key properties
+        _ = mutateState { $0.volume = SakerPreferences.shared.volume }
+
         observe("time-pos", format: MPV_FORMAT_DOUBLE, id: 1)
         observe("duration", format: MPV_FORMAT_DOUBLE, id: 2)
         observe("pause", format: MPV_FORMAT_FLAG, id: 3)
@@ -144,28 +161,34 @@ public final class MPVEngine {
     }
 
     public func shutdown() {
-        lock.lock()
+        lifecycleLock.lock()
         if shuttingDown {
-            lock.unlock()
+            lifecycleLock.unlock()
             return
         }
         shuttingDown = true
         let h = handle
-        lock.unlock()
+        lifecycleLock.unlock()
         if let h {
             saker_mpv_wakeup(h)
         }
     }
 
     public func destroyHandle() {
-        lock.lock()
+        lifecycleLock.lock()
         let h = handle
         handle = nil
         shuttingDown = true
-        lock.unlock()
+        lifecycleLock.unlock()
         if let h {
             saker_mpv_terminate_destroy(h)
         }
+    }
+
+    private func currentHandle() -> OpaquePointer? {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return shuttingDown ? nil : handle
     }
 
     private func setOption(_ name: String, _ value: String) {
@@ -185,7 +208,7 @@ public final class MPVEngine {
     }
 
     public func command(_ args: [String]) {
-        guard let h = handle else { return }
+        guard let h = currentHandle() else { return }
         let cStrings = args.map { strdup($0) }
         defer { cStrings.forEach { free($0) } }
         var ptrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
@@ -196,7 +219,7 @@ public final class MPVEngine {
     }
 
     public func setPropertyString(_ name: String, _ value: String) {
-        guard let h = handle else { return }
+        guard let h = currentHandle() else { return }
         _ = name.withCString { n in
             value.withCString { v in
                 saker_mpv_set_property_string(h, n, v)
@@ -205,42 +228,42 @@ public final class MPVEngine {
     }
 
     public func setPropertyDouble(_ name: String, _ value: Double) {
-        guard let h = handle else { return }
+        guard let h = currentHandle() else { return }
         _ = name.withCString { n in
             saker_mpv_set_property_double(h, n, value)
         }
     }
 
     public func setPropertyInt(_ name: String, _ value: Int64) {
-        guard let h = handle else { return }
+        guard let h = currentHandle() else { return }
         _ = name.withCString { n in
             saker_mpv_set_property_int64(h, n, value)
         }
     }
 
     public func setPropertyFlag(_ name: String, _ value: Bool) {
-        guard let h = handle else { return }
+        guard let h = currentHandle() else { return }
         _ = name.withCString { n in
             saker_mpv_set_property_flag(h, n, value ? 1 : 0)
         }
     }
 
     public func getPropertyString(_ name: String) -> String? {
-        guard let h = handle else { return nil }
+        guard let h = currentHandle() else { return nil }
         guard let ptr = name.withCString({ saker_mpv_get_property_string(h, $0) }) else { return nil }
         defer { saker_mpv_free(ptr) }
         return String(cString: ptr)
     }
 
     public func getPropertyDouble(_ name: String) -> Double? {
-        guard let h = handle else { return nil }
+        guard let h = currentHandle() else { return nil }
         var out: Double = 0
         let rc = name.withCString { saker_mpv_get_property_double(h, $0, &out) }
         return rc >= 0 ? out : nil
     }
 
     public func getPropertyInt(_ name: String) -> Int64? {
-        guard let h = handle else { return nil }
+        guard let h = currentHandle() else { return nil }
         var out: Int64 = 0
         let rc = name.withCString { saker_mpv_get_property_int64(h, $0, &out) }
         return rc >= 0 ? out : nil
@@ -249,10 +272,13 @@ public final class MPVEngine {
     // MARK: - Playback Controls
 
     public func loadFile(_ path: String, startSeconds: Double? = nil) {
-        state.filePath = path
-        state.title = URL(fileURLWithPath: path).lastPathComponent
-        state.isAudioOnly = SakerMediaRules.isAudioPath(path)
-        state.position = startSeconds ?? 0.0
+        _ = mutateState {
+            $0.filePath = path
+            $0.title = URL(fileURLWithPath: path).lastPathComponent
+            $0.isAudioOnly = SakerMediaRules.isAudioPath(path)
+            $0.position = startSeconds ?? 0.0
+            $0.isPaused = false
+        }
 
         if let start = startSeconds, start >= 3.0 {
             setPropertyString("hr-seek", "no")
@@ -266,26 +292,31 @@ public final class MPVEngine {
 
     public func stop() {
         command(["stop"])
-        state.isPaused = true
-        state.position = 0
-        state.duration = 0
-        state.filePath = ""
+        _ = mutateState {
+            $0.isPaused = true
+            $0.position = 0
+            $0.duration = 0
+            $0.filePath = ""
+            $0.tracks = []
+            $0.chapters = []
+        }
     }
 
     public func togglePause() {
         let next = !state.isPaused
-        state.isPaused = next
+        _ = mutateState { $0.isPaused = next }
         setPropertyFlag("pause", next)
     }
 
     public func setPaused(_ paused: Bool) {
-        state.isPaused = paused
+        _ = mutateState { $0.isPaused = paused }
         setPropertyFlag("pause", paused)
     }
 
     public func seek(to seconds: Double, exact: Bool = false) {
-        let clamped = max(0.0, min(seconds, max(state.duration, seconds)))
-        state.position = clamped
+        let dur = state.duration
+        let clamped = max(0.0, min(seconds, max(dur, seconds)))
+        _ = mutateState { $0.position = clamped }
         command(["seek", String(format: "%.3f", clamped), exact ? "absolute+exact" : "absolute+keyframes"])
     }
 
@@ -295,20 +326,20 @@ public final class MPVEngine {
 
     public func setVolume(_ vol: Double) {
         let clamped = min(max(vol, 0.0), 150.0)
-        state.volume = clamped
+        _ = mutateState { $0.volume = clamped }
         SakerPreferences.shared.volume = clamped
         setPropertyDouble("volume", clamped)
     }
 
     public func toggleMute() {
         let next = !state.isMuted
-        state.isMuted = next
+        _ = mutateState { $0.isMuted = next }
         setPropertyFlag("mute", next)
     }
 
     public func setSpeed(_ speed: Double) {
         let clamped = min(max(speed, 0.25), 4.0)
-        state.speed = clamped
+        _ = mutateState { $0.speed = clamped }
         setPropertyDouble("speed", clamped)
     }
 
@@ -339,7 +370,7 @@ public final class MPVEngine {
     }
 
     public func setSubDelay(_ delay: Double) {
-        state.subDelay = delay
+        _ = mutateState { $0.subDelay = delay }
         setPropertyDouble("sub-delay", delay)
     }
 
@@ -348,20 +379,20 @@ public final class MPVEngine {
         refreshTracksAndChapters()
     }
 
-    public func selectSubtitleTrack(_ id: Int64) {
+    public func selectSubtitleTrack(_ id: Int64, winW: Double = 1920, winH: Double = 1080) {
         setPropertyString("sid", id <= 0 ? "no" : "\(id)")
         refreshTracksAndChapters()
         if SakerPreferences.shared.subAutoFit {
-            applyAutoSubtitleFit(winW: 1920, winH: 1080)
+            applyAutoSubtitleFit(winW: winW, winH: winH)
         }
     }
 
-    public func addSubtitleFile(_ path: String) {
+    public func addSubtitleFile(_ path: String, winW: Double = 1920, winH: Double = 1080) {
         command(["sub-add", path, "select"])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.refreshTracksAndChapters()
             if SakerPreferences.shared.subAutoFit {
-                self?.applyAutoSubtitleFit(winW: 1920, winH: 1080)
+                self?.applyAutoSubtitleFit(winW: winW, winH: winH)
             }
         }
     }
@@ -378,12 +409,13 @@ public final class MPVEngine {
 
     @discardableResult
     public func applyAutoSubtitleFit(winW: Double, winH: Double) -> SubtitleAutoFitResult {
+        let snap = state
         let isBitmap = activeSubtitleIsBitmap()
         let fit = SakerMediaRules.computeAutoLetterboxSubtitle(
             winW: winW,
             winH: winH,
-            vidW: state.videoWidth,
-            vidH: state.videoHeight,
+            vidW: snap.videoWidth,
+            vidH: snap.videoHeight,
             isBitmapSub: isBitmap
         )
         setSubScale(fit.scale)
@@ -405,7 +437,6 @@ public final class MPVEngine {
             let selected = (getPropertyString("track-list/\(i)/selected") ?? "") == "yes"
             tracks.append(MediaTrack(id: id, kind: kind, title: title, lang: lang, codec: codec, selected: selected))
         }
-        state.tracks = tracks
 
         let chapCount = Int(min(max(getPropertyInt("chapter-list/count") ?? 0, 0), 128))
         var chapters: [ChapterItem] = []
@@ -414,21 +445,37 @@ public final class MPVEngine {
             let start = getPropertyDouble("chapter-list/\(i)/time") ?? 0.0
             chapters.append(ChapterItem(id: i, title: title, startSeconds: start))
         }
-        state.chapters = chapters
+
+        _ = mutateState {
+            $0.tracks = tracks
+            $0.chapters = chapters
+        }
     }
 
-    private func refreshStreamMetadata() {
-        state.videoWidth = Int(getPropertyInt("video-params/w") ?? getPropertyInt("width") ?? 0)
-        state.videoHeight = Int(getPropertyInt("video-params/h") ?? getPropertyInt("height") ?? 0)
-        state.videoCodec = getPropertyString("video-codec") ?? ""
-        state.audioCodec = getPropertyString("audio-codec-name") ?? ""
-        state.hwdecCurrent = getPropertyString("hwdec-current") ?? ""
-        state.colorPrimaries = getPropertyString("video-params/primaries") ?? ""
-        state.colorGamma = getPropertyString("video-params/gamma") ?? ""
-        state.fps = getPropertyDouble("estimated-vf-fps") ?? getPropertyDouble("container-fps") ?? 0.0
-        state.duration = getPropertyDouble("duration") ?? state.duration
-        state.isAudioOnly = (state.videoWidth == 0 && state.videoHeight == 0) || SakerMediaRules.isAudioPath(state.filePath)
+    private func refreshStreamMetadata() -> PlaybackState {
+        let vw = Int(getPropertyInt("video-params/w") ?? getPropertyInt("width") ?? 0)
+        let vh = Int(getPropertyInt("video-params/h") ?? getPropertyInt("height") ?? 0)
+        let vc = getPropertyString("video-codec") ?? ""
+        let ac = getPropertyString("audio-codec-name") ?? ""
+        let hw = getPropertyString("hwdec-current") ?? ""
+        let cp = getPropertyString("video-params/primaries") ?? ""
+        let cg = getPropertyString("video-params/gamma") ?? ""
+        let fps = getPropertyDouble("estimated-vf-fps") ?? getPropertyDouble("container-fps") ?? 0.0
+        let dur = getPropertyDouble("duration") ?? state.duration
+
         refreshTracksAndChapters()
+        return mutateState {
+            $0.videoWidth = vw
+            $0.videoHeight = vh
+            $0.videoCodec = vc
+            $0.audioCodec = ac
+            $0.hwdecCurrent = hw
+            $0.colorPrimaries = cp
+            $0.colorGamma = cg
+            $0.fps = fps
+            $0.duration = dur
+            $0.isAudioOnly = (vw == 0 && vh == 0) || SakerMediaRules.isAudioPath($0.filePath)
+        }
     }
 
     // MARK: - Event Loop
@@ -445,12 +492,7 @@ public final class MPVEngine {
 
     private func runEventLoop() {
         while true {
-            lock.lock()
-            let stop = shuttingDown
-            let h = handle
-            lock.unlock()
-            if stop || h == nil { break }
-
+            guard let h = currentHandle() else { break }
             guard let evPtr = saker_mpv_wait_event(h, 0.25) else { continue }
             let ev = evPtr.pointee
 
@@ -460,14 +502,9 @@ public final class MPVEngine {
             case MPV_EVENT_SHUTDOWN:
                 return
             case MPV_EVENT_FILE_LOADED:
-                // Clear resume start option so subsequent seeks work cleanly
                 setPropertyString("start", "none")
                 setPropertyString("hr-seek", "yes")
-                refreshStreamMetadata()
-                if SakerPreferences.shared.subAutoFit && !state.isAudioOnly {
-                    _ = applyAutoSubtitleFit(winW: 1920, winH: 1080)
-                }
-                let snap = state
+                let snap = refreshStreamMetadata()
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.delegate?.mpvEngineDidLoadFile(self, state: snap)
@@ -486,51 +523,57 @@ public final class MPVEngine {
                 guard let data = ev.data else { continue }
                 let prop = data.assumingMemoryBound(to: mpv_event_property.self).pointee
                 var shouldNotify = false
+                var snap = state
                 switch ev.reply_userdata {
-                case 1: // time-pos
+                case 1:
                     if prop.format == MPV_FORMAT_DOUBLE, let p = prop.data {
                         let val = p.assumingMemoryBound(to: Double.self).pointee
-                        state.position = val
+                        snap = mutateState { $0.position = val }
                         if abs(val - lastReportedTime) >= 0.15 {
                             lastReportedTime = val
                             shouldNotify = true
                         }
                     }
-                case 2: // duration
+                case 2:
                     if prop.format == MPV_FORMAT_DOUBLE, let p = prop.data {
-                        state.duration = p.assumingMemoryBound(to: Double.self).pointee
+                        let val = p.assumingMemoryBound(to: Double.self).pointee
+                        snap = mutateState { $0.duration = val }
                         shouldNotify = true
                     }
-                case 3: // pause
+                case 3:
                     if prop.format == MPV_FORMAT_FLAG, let p = prop.data {
-                        state.isPaused = (p.assumingMemoryBound(to: Int32.self).pointee != 0)
+                        let val = (p.assumingMemoryBound(to: Int32.self).pointee != 0)
+                        snap = mutateState { $0.isPaused = val }
                         shouldNotify = true
                     }
-                case 4: // volume
+                case 4:
                     if prop.format == MPV_FORMAT_DOUBLE, let p = prop.data {
-                        state.volume = p.assumingMemoryBound(to: Double.self).pointee
+                        let val = p.assumingMemoryBound(to: Double.self).pointee
+                        snap = mutateState { $0.volume = val }
                         shouldNotify = true
                     }
-                case 5: // mute
+                case 5:
                     if prop.format == MPV_FORMAT_FLAG, let p = prop.data {
-                        state.isMuted = (p.assumingMemoryBound(to: Int32.self).pointee != 0)
+                        let val = (p.assumingMemoryBound(to: Int32.self).pointee != 0)
+                        snap = mutateState { $0.isMuted = val }
                         shouldNotify = true
                     }
-                case 6: // speed
+                case 6:
                     if prop.format == MPV_FORMAT_DOUBLE, let p = prop.data {
-                        state.speed = p.assumingMemoryBound(to: Double.self).pointee
+                        let val = p.assumingMemoryBound(to: Double.self).pointee
+                        snap = mutateState { $0.speed = val }
                         shouldNotify = true
                     }
-                case 7: // sub-delay
+                case 7:
                     if prop.format == MPV_FORMAT_DOUBLE, let p = prop.data {
-                        state.subDelay = p.assumingMemoryBound(to: Double.self).pointee
+                        let val = p.assumingMemoryBound(to: Double.self).pointee
+                        snap = mutateState { $0.subDelay = val }
                         shouldNotify = true
                     }
                 default:
                     break
                 }
                 if shouldNotify {
-                    let snap = state
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
                         self.delegate?.mpvEngineDidUpdateState(self, state: snap)
