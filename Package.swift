@@ -43,7 +43,11 @@ let package = Package(
         .testTarget(
             name: "SakerMacTests",
             dependencies: ["SakerMac"],
-            path: "Tests/SakerMacTests"
+            path: "Tests/SakerMacTests",
+            linkerSettings: [
+                .unsafeFlags(["-L\(rustCoreLibDir)", "-lsaker_core"]),
+                .linkedFramework("AudioToolbox")
+            ]
         )
     ]
 )

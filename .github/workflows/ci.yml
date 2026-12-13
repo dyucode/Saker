@@ -34,10 +34,39 @@ jobs:
       - name: Pure-Rust Kernel Gate (fmt + clippy -D warnings + NEON/DSD/HDR/LRC unit tests)
         working-directory: rust-core
         run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test -- --test-threads=1
-          cargo build --release --target aarch64-apple-darwin
+          set +e
+          set -o pipefail
+          cargo fmt --check 2>&1 | tee /tmp/rust_fmt.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::cargo fmt --check failed"
+            head -n 20 /tmp/rust_fmt.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit "$rc"
+          fi
+          cargo clippy --all-targets --message-format=short -- -D warnings 2>&1 | tee /tmp/rust_clippy.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            grep -E '^src/|^error(\[|:)' /tmp/rust_clippy.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$rc"
+          fi
+          cargo test -- --test-threads=1 2>&1 | tee /tmp/rust_test.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            grep -E '(FAILED|error:|panicked|test .* FAILED)' /tmp/rust_test.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$rc"
+          fi
+          cargo build --release --target aarch64-apple-darwin 2>&1 | tee /tmp/rust_build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            grep -E '^error|src/' /tmp/rust_build.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$rc"
+          fi
           mkdir -p lib
           cp target/aarch64-apple-darwin/release/libsaker_core.a lib/libsaker_core.a
           ls -lh lib/libsaker_core.a

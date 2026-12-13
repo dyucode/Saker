@@ -608,11 +608,9 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
         }
 
         #[cfg(target_os = "macos")]
-        let want_frames = if let Some(ref s) = sink {
-            s.available_write_frames().min(512)
-        } else {
-            256
-        };
+        let want_frames = sink
+            .as_ref()
+            .map_or(256, |s| s.available_write_frames().min(512));
         #[cfg(not(target_os = "macos"))]
         let want_frames = 256_usize;
 
@@ -658,7 +656,7 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
 
         if !out_batch.is_empty() {
             #[cfg(target_os = "macos")]
-            if let Some(ref s) = sink {
+            if let Some(s) = sink.as_ref() {
                 let _ = s.push_stereo_frames(&out_batch);
             } else {
                 // Headless CI fallback pacing (~5ms per 256 frames @ 48kHz)
