@@ -1,0 +1,4 @@
+module CMPV {
+    header "mpv_bridge.h"
+    export *
+}

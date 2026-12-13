@@ -1,4 +1,4 @@
-name: CI (macOS Apple Silicon Native)
+name: CI (macOS Apple Silicon Native Swift/AppKit)
 
 on:
   push:
@@ -7,65 +7,30 @@ on:
     branches: ["macos-native"]
 
 jobs:
-  test-macos-apple-silicon:
-    name: macOS Apple Silicon M-Series (aarch64-apple-darwin · Metal & NEON)
+  build-macos-native:
+    name: macOS Apple Silicon (Swift + AppKit + VideoToolbox)
     runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Native Apple Silicon Hardware
+      - name: Verify Native Apple Silicon & Swift Toolchain
         run: |
           uname -m
-          sysctl -n machdep.cpu.brand_string
           sw_vers
+          swift --version
 
-      - name: Setup Rust stable (aarch64-apple-darwin)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-          components: clippy, rustfmt
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Format check
-        run: cargo fmt --check
-
-      - name: Apple Silicon strict static analysis (clippy -D warnings)
-        run: |
-          set +e
-          set -o pipefail
-          cargo clippy --all-targets --message-format=short -- -D warnings 2>&1 | tee /tmp/clippy.log
-          rc=${PIPESTATUS[0]}
-          if [ "$rc" -ne 0 ]; then
-            grep -E '^src/|^error(\[|:)' /tmp/clippy.log | head -n 15 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit "$rc"
-          fi
-
-      - name: Native Apple Silicon unit & NEON SIMD test suite
-        run: |
-          set +e
-          set -o pipefail
-          cargo test -- --test-threads=1 2>&1 | tee /tmp/test.log
-          rc=${PIPESTATUS[0]}
-          if [ "$rc" -ne 0 ]; then
-            grep -E '(FAILED|Error:|panicked|error\[)' /tmp/test.log | head -n 25 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit "$rc"
-          fi
+      - name: Run Swift Unit Tests
+        run: swift test
 
       - name: Install Homebrew mpv & dylibbundler (self-contained Frameworks)
         run: brew install mpv dylibbundler
 
-      - name: Build Apple Silicon .app & .dmg bundle
+      - name: Build Apple Silicon Saker.app & DMG
         run: |
           chmod +x scripts/build-macos.sh
           ./scripts/build-macos.sh 1.5.0
-          file dist/Saker.app/Contents/MacOS/saker
+          file dist/Saker.app/Contents/MacOS/Saker
           ls -lh dist/Saker-1.5.0-macos-arm64.dmg
 
       - name: Upload macOS Apple Silicon DMG artifact

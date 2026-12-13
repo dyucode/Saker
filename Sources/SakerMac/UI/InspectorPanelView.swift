@@ -1,0 +1,288 @@
+import AppKit
+
+/// IINA-style Slide-Over Frosted Sidebar (`Subtitles` | `Audio & Video` | `Playlist`).
+public final class InspectorPanelView: NSVisualEffectView {
+    public var onSelectSubTrack: ((Int64) -> Void)?
+    public var onSelectAudioTrack: ((Int64) -> Void)?
+    public var onToggleAutoSubFit: ((Bool) -> Void)?
+    public var onSetSubScale: ((Double) -> Void)?
+    public var onSetSubPos: ((Int) -> Void)?
+    public var onSnapSubBlackBar: (() -> Void)?
+    public var onAdjustSubDelay: ((Double) -> Void)?
+    public var onLoadExternalSub: (() -> Void)?
+    public var onSetSpeed: ((Double) -> Void)?
+    public var onToggleHwdec: ((Bool) -> Void)?
+    public var onToggleDeband: ((Bool) -> Void)?
+    public var onOpenPlaylistItem: ((String) -> Void)?
+    public var onSeekChapter: ((Double) -> Void)?
+    public var onClose: (() -> Void)?
+
+    public private(set) var activeTab: Int = 0
+    private var latestState = PlaybackState()
+    private var playlistPaths: [String] = []
+
+    private let segControl = NSSegmentedControl(labels: ["Subtitles", "Audio & Video", "Playlist"], trackingMode: .selectOne, target: nil, action: nil)
+    private let contentStack = NSStackView()
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        material = .sidebar
+        blendingMode = .withinWindow
+        state = .active
+        appearance = NSAppearance(named: .darkAqua)
+        wantsLayer = true
+        layer?.borderWidth = 1
+        layer?.borderColor = SakerTheme.hairline.cgColor
+        translatesAutoresizingMaskIntoConstraints = false
+
+        segControl.selectedSegment = 0
+        segControl.target = self
+        segControl.action = #selector(handleTabChange)
+        segControl.translatesAutoresizingMaskIntoConstraints = false
+
+        let closeBtn = SakerTheme.symbolButton(symbol: "xmark", size: 12, tint: SakerTheme.textSecondary, tooltip: "Close", target: self, action: #selector(handleClose))
+
+        contentStack.orientation = .vertical
+        contentStack.alignment = .leading
+        contentStack.spacing = 12
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.documentView = contentStack
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(segControl)
+        addSubview(closeBtn)
+        addSubview(scroll)
+
+        NSLayoutConstraint.activate([
+            segControl.topAnchor.constraint(equalTo: topAnchor, constant: 46),
+            segControl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            segControl.trailingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: -8),
+
+            closeBtn.centerYAnchor.constraint(equalTo: segControl.centerYAnchor),
+            closeBtn.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+
+            scroll.topAnchor.constraint(equalTo: segControl.bottomAnchor, constant: 14),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
+            contentStack.widthAnchor.constraint(equalTo: scroll.widthAnchor)
+        ])
+    }
+
+    public func setTab(_ index: Int) {
+        activeTab = min(max(index, 0), 2)
+        segControl.selectedSegment = activeTab
+        rebuildContent()
+    }
+
+    public func update(state: PlaybackState, playlist: [String]) {
+        self.latestState = state
+        self.playlistPaths = playlist
+        if !isHidden {
+            rebuildContent()
+        }
+    }
+
+    private func rebuildContent() {
+        for v in contentStack.arrangedSubviews {
+            contentStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        switch activeTab {
+        case 0: buildSubtitlesTab()
+        case 1: buildAVTab()
+        default: buildPlaylistTab()
+        }
+    }
+
+    private func sectionHeader(_ text: String) -> NSTextField {
+        let lbl = NSTextField(labelWithString: text)
+        lbl.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        lbl.textColor = SakerTheme.amber
+        return lbl
+    }
+
+    private func buildSubtitlesTab() {
+        let prefs = SakerPreferences.shared
+
+        // Auto-fit toggle
+        let autoBtn = NSButton(checkboxWithTitle: "Auto-Fit Black Bar (SRT / ASS / Blu-ray PGS)", target: self, action: #selector(handleAutoFitToggle(_:)))
+        autoBtn.state = prefs.subAutoFit ? .on : .off
+        contentStack.addArrangedSubview(autoBtn)
+
+        // Size controls
+        contentStack.addArrangedSubview(sectionHeader(String(format: "Subtitle Size (%.2f×)", prefs.subScale)))
+        let sizeRow = NSStackView(views: [
+            makeMiniBtn("-", tag: -1, action: #selector(handleSubScaleStep(_:))),
+            makeMiniBtn("S", tag: 66, action: #selector(handleSubScalePreset(_:))),
+            makeMiniBtn("M", tag: 86, action: #selector(handleSubScalePreset(_:))),
+            makeMiniBtn("L", tag: 115, action: #selector(handleSubScalePreset(_:))),
+            makeMiniBtn("+", tag: 1, action: #selector(handleSubScaleStep(_:)))
+        ])
+        sizeRow.orientation = .horizontal
+        sizeRow.spacing = 6
+        contentStack.addArrangedSubview(sizeRow)
+
+        // Position controls
+        contentStack.addArrangedSubview(sectionHeader("Subtitle Position (\(prefs.subPos)%)"))
+        let posRow = NSStackView(views: [
+            makeMiniBtn("↑", tag: -2, action: #selector(handleSubPosStep(_:))),
+            makeMiniBtn("100%", tag: 100, action: #selector(handleSubPosPreset(_:))),
+            makeMiniBtn("↓", tag: 2, action: #selector(handleSubPosStep(_:))),
+            makeMiniBtn("Black Bar", tag: 0, action: #selector(handleBlackBarSnap))
+        ])
+        posRow.orientation = .horizontal
+        posRow.spacing = 6
+        contentStack.addArrangedSubview(posRow)
+
+        // Delay controls
+        contentStack.addArrangedSubview(sectionHeader(String(format: "Subtitle Delay (%+.1fs)", latestState.subDelay)))
+        let delayRow = NSStackView(views: [
+            makeMiniBtn("-0.1s", tag: -1, action: #selector(handleSubDelay(_:))),
+            makeMiniBtn("0.0s", tag: 0, action: #selector(handleSubDelay(_:))),
+            makeMiniBtn("+0.1s", tag: 1, action: #selector(handleSubDelay(_:)))
+        ])
+        delayRow.orientation = .horizontal
+        delayRow.spacing = 6
+        contentStack.addArrangedSubview(delayRow)
+
+        let loadBtn = SakerTheme.pillButton(title: "Load External Subtitle…", accent: false, target: self, action: #selector(handleLoadExtSub))
+        loadBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        contentStack.addArrangedSubview(loadBtn)
+
+        // Tracks
+        contentStack.addArrangedSubview(sectionHeader("Subtitle Tracks"))
+        let subTracks = latestState.tracks.filter { $0.kind == "sub" }
+        let offBtn = makeTrackButton(title: "Off", selected: subTracks.allSatisfy { !$0.selected }, tag: 0, action: #selector(handleSelectSub(_:)))
+        contentStack.addArrangedSubview(offBtn)
+        for t in subTracks {
+            let b = makeTrackButton(title: t.displayLabel, selected: t.selected, tag: Int(t.id), action: #selector(handleSelectSub(_:)))
+            contentStack.addArrangedSubview(b)
+        }
+    }
+
+    private func buildAVTab() {
+        let prefs = SakerPreferences.shared
+
+        contentStack.addArrangedSubview(sectionHeader(String(format: "Playback Speed (%.2f×)", latestState.speed)))
+        let speeds: [(String, Int)] = [("0.5×", 50), ("0.75×", 75), ("1.0×", 100), ("1.25×", 125), ("1.5×", 150), ("2.0×", 200)]
+        let speedRow = NSStackView(views: speeds.map { makeMiniBtn($0.0, tag: $0.1, action: #selector(handleSpeed(_:))) })
+        speedRow.orientation = .horizontal
+        speedRow.spacing = 4
+        contentStack.addArrangedSubview(speedRow)
+
+        contentStack.addArrangedSubview(sectionHeader("Video Engine"))
+        let hwBtn = NSButton(checkboxWithTitle: "Hardware Decode (Apple VideoToolbox)", target: self, action: #selector(handleHwdec(_:)))
+        hwBtn.state = prefs.hwdecEnabled ? .on : .off
+        contentStack.addArrangedSubview(hwBtn)
+
+        let debBtn = NSButton(checkboxWithTitle: "Debanding Filter", target: self, action: #selector(handleDeband(_:)))
+        debBtn.state = prefs.debandEnabled ? .on : .off
+        contentStack.addArrangedSubview(debBtn)
+
+        contentStack.addArrangedSubview(sectionHeader("Audio Tracks"))
+        let audioTracks = latestState.tracks.filter { $0.kind == "audio" }
+        if audioTracks.isEmpty {
+            contentStack.addArrangedSubview(NSTextField(labelWithString: "No audio tracks detected"))
+        } else {
+            for t in audioTracks {
+                let b = makeTrackButton(title: t.displayLabel, selected: t.selected, tag: Int(t.id), action: #selector(handleSelectAudio(_:)))
+                contentStack.addArrangedSubview(b)
+            }
+        }
+    }
+
+    private func buildPlaylistTab() {
+        if !latestState.chapters.isEmpty {
+            contentStack.addArrangedSubview(sectionHeader("Chapters (\(latestState.chapters.count))"))
+            for ch in latestState.chapters.prefix(30) {
+                let title = "\(SakerMediaRules.formatTime(ch.startSeconds))  \(ch.title)"
+                let b = makeTrackButton(title: title, selected: false, tag: ch.id, action: #selector(handleChapter(_:)))
+                contentStack.addArrangedSubview(b)
+            }
+        }
+
+        contentStack.addArrangedSubview(sectionHeader("Folder Playlist (\(playlistPaths.count))"))
+        for (idx, p) in playlistPaths.prefix(50).enumerated() {
+            let name = URL(fileURLWithPath: p).lastPathComponent
+            let isCurrent = (p == latestState.filePath)
+            let b = makeTrackButton(title: name, selected: isCurrent, tag: idx, action: #selector(handlePlaylist(_:)))
+            contentStack.addArrangedSubview(b)
+        }
+    }
+
+    private func makeMiniBtn(_ title: String, tag: Int, action: Selector) -> NSButton {
+        let btn = SakerTheme.pillButton(title: title, accent: false, target: self, action: action)
+        btn.tag = tag
+        btn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+        return btn
+    }
+
+    private func makeTrackButton(title: String, selected: Bool, tag: Int, action: Selector) -> NSButton {
+        let btn = NSButton(title: (selected ? "✓ " : "   ") + title, target: self, action: action)
+        btn.tag = tag
+        btn.isBordered = false
+        btn.alignment = .left
+        btn.lineBreakMode = .byTruncatingMiddle
+        btn.font = .systemFont(ofSize: 12, weight: selected ? .semibold : .regular)
+        btn.contentTintColor = selected ? SakerTheme.amber : SakerTheme.textPrimary
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        return btn
+    }
+
+    @objc private func handleTabChange() { setTab(segControl.selectedSegment) }
+    @objc private func handleClose() { onClose?() }
+    @objc private func handleAutoFitToggle(_ sender: NSButton) { onToggleAutoSubFit?(sender.state == .on); rebuildContent() }
+    @objc private func handleSubScaleStep(_ sender: NSButton) {
+        let next = SakerPreferences.shared.subScale + (sender.tag > 0 ? 0.06 : -0.06)
+        onSetSubScale?(next)
+        rebuildContent()
+    }
+    @objc private func handleSubScalePreset(_ sender: NSButton) {
+        onSetSubScale?(Double(sender.tag) / 100.0)
+        rebuildContent()
+    }
+    @objc private func handleSubPosStep(_ sender: NSButton) {
+        onSetSubPos?(SakerPreferences.shared.subPos + sender.tag)
+        rebuildContent()
+    }
+    @objc private func handleSubPosPreset(_ sender: NSButton) {
+        onSetSubPos?(sender.tag)
+        rebuildContent()
+    }
+    @objc private func handleBlackBarSnap() { onSnapSubBlackBar?(); rebuildContent() }
+    @objc private func handleSubDelay(_ sender: NSButton) {
+        onAdjustSubDelay?(sender.tag == 0 ? 0.0 : (latestState.subDelay + Double(sender.tag) * 0.1))
+        rebuildContent()
+    }
+    @objc private func handleLoadExtSub() { onLoadExternalSub?() }
+    @objc private func handleSelectSub(_ sender: NSButton) { onSelectSubTrack?(Int64(sender.tag)) }
+    @objc private func handleSelectAudio(_ sender: NSButton) { onSelectAudioTrack?(Int64(sender.tag)) }
+    @objc private func handleSpeed(_ sender: NSButton) { onSetSpeed?(Double(sender.tag) / 100.0); rebuildContent() }
+    @objc private func handleHwdec(_ sender: NSButton) { onToggleHwdec?(sender.state == .on) }
+    @objc private func handleDeband(_ sender: NSButton) { onToggleDeband?(sender.state == .on) }
+    @objc private func handleChapter(_ sender: NSButton) {
+        if let ch = latestState.chapters.first(where: { $0.id == sender.tag }) {
+            onSeekChapter?(ch.startSeconds)
+        }
+    }
+    @objc private func handlePlaylist(_ sender: NSButton) {
+        if playlistPaths.indices.contains(sender.tag) {
+            onOpenPlaylistItem?(playlistPaths[sender.tag])
+        }
+    }
+}
