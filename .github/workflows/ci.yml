@@ -1,4 +1,4 @@
-name: CI (macOS Apple Silicon Hybrid: Swift/AppKit + Pure-Rust NEON Core)
+name: "CI (macOS Apple Silicon — Swift/AppKit + Pure-Rust NEON Core)"
 
 on:
   push:
