@@ -92,13 +92,18 @@ impl DsdByteFirLut {
         Self { lut }
     }
 
+    /// Evaluates the 64-tap FIR filter directly from an 8-byte `u64` shift register
+    /// (zero array shifting, balanced 2-level FPU reduction tree for maximum ILP!).
     #[inline]
-    fn eval(&self, hist: [u8; DSD_FIR_BYTES]) -> f32 {
-        let mut acc = 0.0_f32;
-        for i in 0..DSD_FIR_BYTES {
-            acc += self.lut[i][usize::from(hist[i])];
-        }
-        acc
+    fn eval_u64(&self, hist: u64) -> f32 {
+        let s0 = self.lut[0][(hist & 0xFF) as usize] + self.lut[1][((hist >> 8) & 0xFF) as usize];
+        let s1 = self.lut[2][((hist >> 16) & 0xFF) as usize]
+            + self.lut[3][((hist >> 24) & 0xFF) as usize];
+        let s2 = self.lut[4][((hist >> 32) & 0xFF) as usize]
+            + self.lut[5][((hist >> 40) & 0xFF) as usize];
+        let s3 = self.lut[6][((hist >> 48) & 0xFF) as usize]
+            + self.lut[7][((hist >> 56) & 0xFF) as usize];
+        (s0 + s1) + (s2 + s3)
     }
 }
 
@@ -123,8 +128,10 @@ pub struct DsdStreamDecoder {
     file: File,
     pub header: DsdHeader,
     lut: DsdByteFirLut,
-    hist_l: [u8; DSD_FIR_BYTES],
-    hist_r: [u8; DSD_FIR_BYTES],
+    /// 8-byte (64-tap) DSD history packed into a single 64-bit register (0x55 = silence).
+    /// Shifting by 1 DSD byte takes 1 CPU instruction instead of `copy_within`!
+    hist_l: u64,
+    hist_r: u64,
     byte_pos: u64,
     block_buf: Vec<u8>,
     block_cursor: usize,
@@ -166,8 +173,8 @@ impl DsdStreamDecoder {
             file,
             header,
             lut: DsdByteFirLut::new(lsb_first),
-            hist_l: [0x55; DSD_FIR_BYTES],
-            hist_r: [0x55; DSD_FIR_BYTES],
+            hist_l: 0x5555_5555_5555_5555,
+            hist_r: 0x5555_5555_5555_5555,
             byte_pos: 0,
             block_buf: vec![0_u8; buf_cap.max(4096)],
             block_cursor: 0,
@@ -206,8 +213,8 @@ impl DsdStreamDecoder {
             self.byte_pos = aligned_total_byte;
             self.block_cursor = 0;
             self.block_valid = 0;
-            self.hist_l = [0x55; DSD_FIR_BYTES];
-            self.hist_r = [0x55; DSD_FIR_BYTES];
+            self.hist_l = 0x5555_5555_5555_5555;
+            self.hist_r = 0x5555_5555_5555_5555;
             let landed_secs = (aligned_total_byte as f64 / ch as f64) / bytes_per_sec_per_ch;
             self.pcm_frames_emitted =
                 (landed_secs * f64::from(self.header.pcm_sample_rate)).round() as u64;
@@ -258,14 +265,14 @@ impl DsdStreamDecoder {
                         self.block_cursor
                     };
                     for k in 0..decim {
-                        self.hist_l.copy_within(1..DSD_FIR_BYTES, 0);
-                        self.hist_l[DSD_FIR_BYTES - 1] = self.block_buf[l_base + k];
-                        self.hist_r.copy_within(1..DSD_FIR_BYTES, 0);
-                        self.hist_r[DSD_FIR_BYTES - 1] = self.block_buf[r_base + k];
+                        self.hist_l =
+                            (self.hist_l >> 8) | (u64::from(self.block_buf[l_base + k]) << 56);
+                        self.hist_r =
+                            (self.hist_r >> 8) | (u64::from(self.block_buf[r_base + k]) << 56);
                     }
                     self.block_cursor += decim;
-                    let l = self.lut.eval(self.hist_l);
-                    let r = self.lut.eval(self.hist_r);
+                    let l = self.lut.eval_u64(self.hist_l);
+                    let r = self.lut.eval_u64(self.hist_r);
                     out.push([l, r]);
                 }
                 DsdFormat::Dff => {
@@ -295,14 +302,13 @@ impl DsdStreamDecoder {
                     let base = self.block_cursor;
                     for k in 0..decim {
                         let off = base + k * ch;
-                        self.hist_l.copy_within(1..DSD_FIR_BYTES, 0);
-                        self.hist_l[DSD_FIR_BYTES - 1] = self.block_buf[off];
-                        self.hist_r.copy_within(1..DSD_FIR_BYTES, 0);
-                        self.hist_r[DSD_FIR_BYTES - 1] = self.block_buf[off + usize::from(ch >= 2)];
+                        self.hist_l = (self.hist_l >> 8) | (u64::from(self.block_buf[off]) << 56);
+                        self.hist_r = (self.hist_r >> 8)
+                            | (u64::from(self.block_buf[off + usize::from(ch >= 2)]) << 56);
                     }
                     self.block_cursor += frame_bytes;
-                    let l = self.lut.eval(self.hist_l);
-                    let r = self.lut.eval(self.hist_r);
+                    let l = self.lut.eval_u64(self.hist_l);
+                    let r = self.lut.eval_u64(self.hist_r);
                     out.push([l, r]);
                 }
             }

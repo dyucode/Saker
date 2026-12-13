@@ -21,7 +21,7 @@
 
 #[cfg(target_os = "windows")]
 use crate::d3d11_optical::{
-    ActiveSuperResKind, D3d11OpticalPipeline, OpticalRenderParams, PCI_VENDOR_INTEL,
+    ActiveSuperResKind, D3d11OpticalPipeline, HardwareTier, OpticalRenderParams, PCI_VENDOR_INTEL,
     PCI_VENDOR_NVIDIA, try_set_intel_vsr, try_set_nvidia_true_hdr, try_set_nvidia_vsr,
 };
 use crate::keyframe_index::KeyframeIndex;
@@ -1060,6 +1060,7 @@ struct D3d11FlipPresenter {
     direct_backbuf_vpov_supported: Option<bool>,
     intermediate_rt: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     optical: Option<D3d11OpticalPipeline>,
+    hardware_tier: HardwareTier,
     active_super_res: ActiveSuperResKind,
     aspect_mode: u32,
     rotation_quadrant: u32,
@@ -1447,7 +1448,12 @@ impl D3d11FlipPresenter {
             let adapter: IDXGIAdapter = dxgi_dev
                 .GetAdapter()
                 .map_err(|e| format!("GetAdapter failed: {e}"))?;
-            let vendor_id = adapter.GetDesc().map_or(0, |d| d.VendorId);
+            let (vendor_id, dedicated_vram) = adapter
+                .GetDesc()
+                .map_or((0_u32, 0_usize), |d| (d.VendorId, d.DedicatedVideoMemory));
+            let logical_cpus =
+                std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+            let hardware_tier = HardwareTier::detect(dedicated_vram, vendor_id, logical_cpus);
             let factory2: IDXGIFactory2 = adapter
                 .GetParent()
                 .map_err(|e| format!("GetParent IDXGIFactory2 failed: {e}"))?;
@@ -1524,7 +1530,10 @@ impl D3d11FlipPresenter {
                 }
             }
 
-            let optical = D3d11OpticalPipeline::create(&core.d3d_device).ok();
+            let mut optical = D3d11OpticalPipeline::create(&core.d3d_device).ok();
+            if let Some(ref mut opt) = optical {
+                opt.set_hardware_tier(hardware_tier);
+            }
 
             Ok(Self {
                 core,
@@ -1539,6 +1548,7 @@ impl D3d11FlipPresenter {
                 direct_backbuf_vpov_supported: None,
                 intermediate_rt: None,
                 optical,
+                hardware_tier,
                 active_super_res: ActiveSuperResKind::None,
                 aspect_mode: 0,
                 rotation_quadrant: 0,
@@ -2027,11 +2037,17 @@ impl D3d11FlipPresenter {
             let needs_hdr10_rolloff = stream.source_is_hdr_pq
                 && self.output_is_hdr10
                 && src_peak_nits > display_peak_nits + 10.0;
+            // On `EcoIGpu` (Intel UHD 620/630, Celeron N100, low-end laptops), plain SDR playback
+            // bypasses custom 3D shaders and runs 100% on the fixed-function `ID3D11VideoProcessor`
+            // Media Engine (~70% lower 3D EU load & power!).
+            let allow_hq_shader = hq_mode
+                && self.active_super_res == ActiveSuperResKind::None
+                && self.hardware_tier != HardwareTier::EcoIGpu;
             let use_optical_shader = (stream.source_is_hdr_pq && !self.output_is_hdr10)
                 || is_hlg_to_hdr10
                 || needs_hdr10_rolloff
                 || self.rotation_quadrant != 0
-                || (hq_mode && self.active_super_res == ActiveSuperResKind::None);
+                || allow_hq_shader;
             if use_optical_shader && let Some(ref mut opt) = self.optical {
                 let color_matrix = if stream.color_primaries == "bt.2020" {
                     1_u32

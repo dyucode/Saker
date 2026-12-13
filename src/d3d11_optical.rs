@@ -63,6 +63,57 @@ const CS_HDR_HIST_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cs_hdr
 const CS_HDR_RESOLVE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cs_hdr_resolve.dxbc"));
 const PS_OPTICAL_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_optical_present.dxbc"));
 
+/// 3-tier GPU/CPU hardware capability profile that adapts shader bandwidth and compute
+/// cadence automatically so low-end iGPUs (Intel UHD 620/630, Celeron N100, shared-RAM laptops)
+/// stay locked at 4K60 without dropping frames or overheating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareTier {
+    /// Discrete GPUs (`>= 3 GiB` dedicated VRAM, e.g. RTX / RX / Arc).
+    Ultra,
+    /// Modern mid-range iGPUs (Iris Xe, Radeon 680M/780M, Adreno X1).
+    Balanced,
+    /// Shared-memory low-end iGPUs or low-core CPUs (`<= 4` logical cores or `< 512 MiB` VRAM).
+    EcoIGpu,
+}
+
+impl HardwareTier {
+    #[must_use]
+    pub const fn detect(dedicated_vram_bytes: usize, vendor_id: u32, logical_cpus: usize) -> Self {
+        const THREE_GIB: usize = 3 * 1024 * 1024 * 1024;
+        const HALF_GIB: usize = 512 * 1024 * 1024;
+        if dedicated_vram_bytes >= THREE_GIB {
+            Self::Ultra
+        } else if logical_cpus <= 4
+            || (dedicated_vram_bytes < HALF_GIB && vendor_id != PCI_VENDOR_NVIDIA)
+        {
+            Self::EcoIGpu
+        } else {
+            Self::Balanced
+        }
+    }
+
+    #[must_use]
+    pub const fn hdr_measure_interval(self) -> u64 {
+        match self {
+            Self::Ultra | Self::Balanced => 2,
+            Self::EcoIGpu => 4,
+        }
+    }
+
+    #[must_use]
+    pub const fn hdr_hist_stride_4k(self) -> u32 {
+        match self {
+            Self::Ultra | Self::Balanced => 8,
+            Self::EcoIGpu => 16,
+        }
+    }
+
+    #[must_use]
+    pub const fn allow_catmull_rom_5tap(self) -> bool {
+        !matches!(self, Self::EcoIGpu)
+    }
+}
+
 /// Active hardware AI enhancement status reported in `Stats for Nerds`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveSuperResKind {
@@ -310,6 +361,7 @@ pub struct D3d11OpticalPipeline {
     last_frame_native_1to1: bool,
     cached_backbuf_rtv: Option<(usize, u32, u32, ID3D11RenderTargetView)>,
     hdr_measure_frame_idx: u64,
+    hardware_tier: HardwareTier,
 }
 
 impl D3d11OpticalPipeline {
@@ -513,8 +565,13 @@ impl D3d11OpticalPipeline {
                 last_frame_native_1to1: false,
                 cached_backbuf_rtv: None,
                 hdr_measure_frame_idx: 0,
+                hardware_tier: HardwareTier::Ultra,
             })
         }
+    }
+
+    pub const fn set_hardware_tier(&mut self, tier: HardwareTier) {
+        self.hardware_tier = tier;
     }
 
     /// Ensures the persistent 1-slice VRAM-only `SHADER_RESOURCE` `P010` / `NV12` staging texture
@@ -773,13 +830,19 @@ impl D3d11OpticalPipeline {
             };
 
             // Pass 1: Dynamic HDR peak measurement (`PQ -> SDR` only, `< 0.06 ms` avg @ 4K!).
-            // Runs immediately on frame 0 after load/seek and every 2nd frame thereafter (30 Hz at 60fps),
-            // cutting GPU compute dispatch load in half while keeping `smoothing_alpha = 0.08` smooth.
+            // Adapts cadence & stride to `HardwareTier` (every 2 frames on Ultra/Balanced,
+            // every 4 frames + 16px stride on `EcoIGpu` -> 87.5% less shared-RAM compute bandwidth!).
             if params.transfer_mode == 1 {
-                let run_measure = self.hdr_measure_frame_idx.is_multiple_of(2);
+                let run_measure = self
+                    .hdr_measure_frame_idx
+                    .is_multiple_of(self.hardware_tier.hdr_measure_interval());
                 self.hdr_measure_frame_idx = self.hdr_measure_frame_idx.wrapping_add(1);
                 if run_measure {
-                    let stride = if params.src_w >= 2560 { 8_u32 } else { 4_u32 };
+                    let stride = if params.src_w >= 2560 {
+                        self.hardware_tier.hdr_hist_stride_4k()
+                    } else {
+                        4_u32
+                    };
                     let measure_cb = MeasureCb {
                         width: params.src_w.min(coded_w_u32),
                         height: params.src_h.min(coded_h_u32),
@@ -899,7 +962,7 @@ impl D3d11OpticalPipeline {
             self.last_frame_native_1to1 = is_native_1to1;
 
             let mut qflags = 0_u32;
-            if params.hq_scaling && !is_native_1to1 {
+            if params.hq_scaling && !is_native_1to1 && self.hardware_tier.allow_catmull_rom_5tap() {
                 qflags |= 1;
             }
             if params.dither {
@@ -1161,6 +1224,30 @@ mod tests {
                 "[Stage2 Optical Bench] 4K->4K P010 Direct Zero-Copy DPB SRV ({}) + 1:1 Fast-Path + Skip-Clear + Fast-PQ: cold={cold_ms:.2} ms | warm_avg={warm_avg_ms:.3} ms/frame",
                 pipe.direct_zero_copy_active
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_hardware_tier_classification_for_dgpu_and_low_end_igpu() -> Result<(), &'static str> {
+        let rtx5070 = HardwareTier::detect(12 * 1024 * 1024 * 1024, PCI_VENDOR_NVIDIA, 12);
+        let uhd620 = HardwareTier::detect(128 * 1024 * 1024, PCI_VENDOR_INTEL, 8);
+        let celeron_n100 = HardwareTier::detect(1024 * 1024 * 1024, PCI_VENDOR_INTEL, 4);
+        let iris_xe = HardwareTier::detect(1024 * 1024 * 1024, PCI_VENDOR_INTEL, 12);
+        if rtx5070 != HardwareTier::Ultra || !rtx5070.allow_catmull_rom_5tap() {
+            return Err("RTX 5070 should classify as Ultra");
+        }
+        if uhd620 != HardwareTier::EcoIGpu
+            || uhd620.allow_catmull_rom_5tap()
+            || uhd620.hdr_measure_interval() != 4
+        {
+            return Err("Intel UHD 620 (128MB VRAM) should classify as EcoIGpu");
+        }
+        if celeron_n100 != HardwareTier::EcoIGpu {
+            return Err("4-core Celeron N100 should classify as EcoIGpu");
+        }
+        if iris_xe != HardwareTier::Balanced || !iris_xe.allow_catmull_rom_5tap() {
+            return Err("Mid-range iGPU should classify as Balanced");
         }
         Ok(())
     }

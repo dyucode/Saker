@@ -307,16 +307,22 @@ fn sinc(x: f64) -> f64 {
 
 /// Precomputed 512-phase × 32-tap Kaiser-windowed sinc polyphase filter bank.
 /// Heap-allocated once per sample-rate ratio change (`64 KiB`, fits in L2 cache);
-/// real-time audio callback performs **0** heap allocations and **0** trig calls!
+/// uses O(1) planar double-buffered sliding windows (zero `memmove`!) + runtime-dispatched
+/// AVX2/FMA (`x86_64`) or NEON (ARM64) SIMD convolution.
 pub struct KaiserSincResampler {
     /// Flattened `(SINC_PHASES + 1) * SINC_TAPS` coefficients for linear phase interpolation.
     table: Box<[f32]>,
-    /// Circular/sliding window of the most recent `SINC_TAPS` stereo input frames.
-    ring: [[f32; 2]; SINC_TAPS],
+    /// Planar double-buffered sliding windows (`2 * SINC_TAPS` each) so `ring_l[write_pos..write_pos+32]`
+    /// is always a contiguous 32-float slice with O(1) push and zero `copy_within` memmoves.
+    ring_l: [f32; SINC_TAPS * 2],
+    ring_r: [f32; SINC_TAPS * 2],
+    write_pos: usize,
     primed: usize,
     paused_head: Option<[f32; 2]>,
     phase: f64,
     cached_cutoff_q: u32,
+    #[cfg(target_arch = "x86_64")]
+    use_avx2_fma: bool,
 }
 
 impl KaiserSincResampler {
@@ -325,16 +331,23 @@ impl KaiserSincResampler {
         let table = build_kaiser_table(0.94);
         Self {
             table,
-            ring: [[0.0; 2]; SINC_TAPS],
+            ring_l: [0.0; SINC_TAPS * 2],
+            ring_r: [0.0; SINC_TAPS * 2],
+            write_pos: 0,
             primed: 0,
             paused_head: None,
             phase: 0.0,
             cached_cutoff_q: 940,
+            #[cfg(target_arch = "x86_64")]
+            use_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
     pub fn reset(&mut self) {
-        self.ring = [[0.0; 2]; SINC_TAPS];
+        self.ring_l = [0.0; SINC_TAPS * 2];
+        self.ring_r = [0.0; SINC_TAPS * 2];
+        self.write_pos = 0;
         self.primed = 0;
         self.paused_head = None;
         self.phase = 0.0;
@@ -393,8 +406,12 @@ impl KaiserSincResampler {
 
     #[inline]
     fn push_sample(&mut self, s: [f32; 2]) {
-        self.ring.copy_within(1..SINC_TAPS, 0);
-        self.ring[SINC_TAPS - 1] = s;
+        let idx = self.write_pos;
+        self.ring_l[idx] = s[0];
+        self.ring_l[idx + SINC_TAPS] = s[0];
+        self.ring_r[idx] = s[1];
+        self.ring_r[idx + SINC_TAPS] = s[1];
+        self.write_pos = (idx + 1) & (SINC_TAPS - 1);
     }
 
     /// Rebuilds the polyphase table only when the anti-aliasing cutoff changes (e.g., switching
@@ -431,14 +448,14 @@ impl KaiserSincResampler {
         // so the first output sample has full symmetric window support with zero edge click!
         if self.primed == 0 {
             let first = next_in()?;
-            for slot in &mut self.ring[..SINC_HALF] {
-                *slot = first;
+            for _ in 0..SINC_HALF {
+                self.push_sample(first);
             }
             self.primed = SINC_HALF;
         }
         while self.primed < SINC_TAPS {
             if let Some(s) = next_in() {
-                self.ring[self.primed] = s;
+                self.push_sample(s);
                 self.primed += 1;
             } else {
                 break;
@@ -462,10 +479,13 @@ impl KaiserSincResampler {
 
         let t0 = &self.table[base0..base0 + SINC_TAPS];
         let t1 = &self.table[base1..base1 + SINC_TAPS];
+        let wl = &self.ring_l[self.write_pos..self.write_pos + SINC_TAPS];
+        let wr = &self.ring_r[self.write_pos..self.write_pos + SINC_TAPS];
+
         #[cfg(target_arch = "aarch64")]
         let (acc_l, acc_r) = {
             use std::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vsubq_f32};
-            // SAFETY: `t0`, `t1`, and `self.ring` all have exact length `SINC_TAPS == 32` (8×4 lanes).
+            // SAFETY: `t0`, `t1`, `wl`, and `wr` all have exact length `SINC_TAPS == 32` (8×4 lanes).
             unsafe {
                 let vfrac = vdupq_n_f32(frac);
                 let mut sum_l = vdupq_n_f32(0.0);
@@ -475,40 +495,86 @@ impl KaiserSincResampler {
                     let vt0 = vld1q_f32(t0.as_ptr().add(i));
                     let vt1 = vld1q_f32(t1.as_ptr().add(i));
                     let vw = vfmaq_f32(vt0, vsubq_f32(vt1, vt0), vfrac);
-                    let rl = [
-                        self.ring[i][0],
-                        self.ring[i + 1][0],
-                        self.ring[i + 2][0],
-                        self.ring[i + 3][0],
-                    ];
-                    let rr = [
-                        self.ring[i][1],
-                        self.ring[i + 1][1],
-                        self.ring[i + 2][1],
-                        self.ring[i + 3][1],
-                    ];
-                    sum_l = vfmaq_f32(sum_l, vld1q_f32(rl.as_ptr()), vw);
-                    sum_r = vfmaq_f32(sum_r, vld1q_f32(rr.as_ptr()), vw);
+                    sum_l = vfmaq_f32(sum_l, vld1q_f32(wl.as_ptr().add(i)), vw);
+                    sum_r = vfmaq_f32(sum_r, vld1q_f32(wr.as_ptr().add(i)), vw);
                     i += 4;
                 }
                 (vaddvq_f32(sum_l), vaddvq_f32(sum_r))
             }
         };
-        #[cfg(not(target_arch = "aarch64"))]
-        let (acc_l, acc_r) = {
-            let mut l = 0.0_f32;
-            let mut r = 0.0_f32;
-            for i in 0..SINC_TAPS {
-                let w = t0[i] + (t1[i] - t0[i]) * frac;
-                l = self.ring[i][0].mul_add(w, l);
-                r = self.ring[i][1].mul_add(w, r);
-            }
-            (l, r)
+        #[cfg(target_arch = "x86_64")]
+        let (acc_l, acc_r) = if self.use_avx2_fma {
+            // SAFETY: Guarded by runtime `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`;
+            // all four slices have exact length `SINC_TAPS == 32` (4×8 lanes).
+            unsafe { convolve_kaiser_avx2_fma(t0, t1, wl, wr, frac) }
+        } else {
+            convolve_kaiser_scalar(t0, t1, wl, wr, frac)
         };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let (acc_l, acc_r) = convolve_kaiser_scalar(t0, t1, wl, wr, frac);
 
         let step = f64::from(src_rate.max(1)) / f64::from(dst_rate.max(1));
         self.phase += step;
         Some([acc_l, acc_r])
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn convolve_kaiser_scalar(t0: &[f32], t1: &[f32], wl: &[f32], wr: &[f32], frac: f32) -> (f32, f32) {
+    let mut l = 0.0_f32;
+    let mut r = 0.0_f32;
+    for i in 0..SINC_TAPS {
+        let w = t0[i] + (t1[i] - t0[i]) * frac;
+        l = wl[i].mul_add(w, l);
+        r = wr[i].mul_add(w, r);
+    }
+    (l, r)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn convolve_kaiser_avx2_fma(
+    t0: &[f32],
+    t1: &[f32],
+    wl: &[f32],
+    wr: &[f32],
+    frac: f32,
+) -> (f32, f32) {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehl_ps, _mm_shuffle_ps,
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_set1_ps, _mm256_setzero_ps, _mm256_sub_ps,
+    };
+    #[inline]
+    unsafe fn hsum256(v: std::arch::x86_64::__m256) -> f32 {
+        // SAFETY: Caller guarantees AVX2 target feature.
+        unsafe {
+            let hi = _mm256_extractf128_ps::<1>(v);
+            let lo = _mm256_castps256_ps128(v);
+            let s4 = _mm_add_ps(lo, hi);
+            let shuf = _mm_movehl_ps(s4, s4);
+            let s2 = _mm_add_ps(s4, shuf);
+            let shuf1 = _mm_shuffle_ps::<0x55>(s2, s2);
+            _mm_cvtss_f32(_mm_add_ss(s2, shuf1))
+        }
+    }
+    // SAFETY: Caller guarantees `t0`, `t1`, `wl`, `wr` have length `SINC_TAPS == 32` (4×8 f32 lanes)
+    // and CPU supports AVX2 + FMA.
+    unsafe {
+        let vfrac = _mm256_set1_ps(frac);
+        let mut sum_l = _mm256_setzero_ps();
+        let mut sum_r = _mm256_setzero_ps();
+        let mut i = 0_usize;
+        while i < SINC_TAPS {
+            let vt0 = _mm256_loadu_ps(t0.as_ptr().add(i));
+            let vt1 = _mm256_loadu_ps(t1.as_ptr().add(i));
+            let vw = _mm256_fmadd_ps(_mm256_sub_ps(vt1, vt0), vfrac, vt0);
+            sum_l = _mm256_fmadd_ps(_mm256_loadu_ps(wl.as_ptr().add(i)), vw, sum_l);
+            sum_r = _mm256_fmadd_ps(_mm256_loadu_ps(wr.as_ptr().add(i)), vw, sum_r);
+            i += 8;
+        }
+        (hsum256(sum_l), hsum256(sum_r))
     }
 }
 
