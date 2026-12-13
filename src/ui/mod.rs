@@ -1,5 +1,4 @@
 mod cinema;
-mod library;
 mod music;
 mod overlays;
 mod popovers;
@@ -176,15 +175,7 @@ enum ActivePopover {
     Tracks,
     Settings,
     OpenUrl,
-    Library,
     ContextMenu,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LibraryTab {
-    Tracks,
-    Albums,
-    Queue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,10 +312,6 @@ pub struct PlayerView {
     active_cue: Option<crate::cue_sheet::CueSheet>,
     synced_lyrics: crate::lyrics::SyncedLyrics,
     lyrics_loaded_path: String,
-    library_tracks: Vec<crate::music_library::LibraryTrack>,
-    library_query: String,
-    library_tab: LibraryTab,
-    library_scanning: bool,
     music_queue: std::collections::VecDeque<String>,
     secondary_sub_id: i64,
     video_brightness: i32,
@@ -421,8 +408,7 @@ pub struct PlayerView {
     media_controls: Option<crate::platform::media_controls::SystemMediaController>,
     media_controls_tx: Sender<crate::platform::media_controls::MediaControlEvent>,
 
-    // P1/P2 UI states: Smart Library filter, Online Subtitles, and NAS/WebDAV/Jellyfin browser
-    library_smart_filter: crate::music_library::LibrarySmartFilter,
+    // P1/P2 UI states: Online Subtitles and NAS/WebDAV/Jellyfin browser
     online_sub_hits: Vec<crate::online_subtitles::OnlineSubtitleHit>,
     online_sub_loading: bool,
     remote_browse_items: Vec<crate::media_server::RemoteMediaItem>,
@@ -527,10 +513,6 @@ impl PlayerView {
             active_cue: None,
             synced_lyrics: crate::lyrics::SyncedLyrics::default(),
             lyrics_loaded_path: String::new(),
-            library_tracks: Vec::new(),
-            library_query: String::new(),
-            library_tab: LibraryTab::Tracks,
-            library_scanning: false,
             music_queue: std::collections::VecDeque::new(),
             secondary_sub_id: 0,
             video_brightness: 0,
@@ -613,7 +595,6 @@ impl PlayerView {
             context_menu_pos: (0.0, 0.0),
             media_controls: None,
             media_controls_tx,
-            library_smart_filter: crate::music_library::LibrarySmartFilter::All,
             online_sub_hits: Vec::new(),
             online_sub_loading: false,
             remote_browse_items: Vec::new(),
@@ -705,22 +686,13 @@ impl PlayerView {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
-            let (ep, cached_lib) = cx
+            let ep = cx
                 .background_executor()
-                .spawn(async {
-                    (
-                        crate::video_host::query_default_audio_render_endpoint_id(),
-                        crate::music_library::load_library_cache(),
-                    )
-                })
+                .spawn(async { crate::video_host::query_default_audio_render_endpoint_id() })
                 .await;
-            let _ = update_view_safe(ep_win, &this, cx, |view, cx| {
+            let _ = update_view_safe(ep_win, &this, cx, |view, _cx| {
                 if view.last_default_audio_endpoint.is_none() {
                     view.last_default_audio_endpoint = ep;
-                }
-                if view.library_tracks.is_empty() && !cached_lib.is_empty() {
-                    view.library_tracks = cached_lib;
-                    cx.notify();
                 }
             })
             .await;
@@ -1973,116 +1945,6 @@ impl PlayerView {
         self.gapless_queued_idx = next_idx;
         let next_path = next_idx.and_then(|i| self.playlist.get(i).cloned());
         eng.set_gapless_next_track(next_path);
-    }
-
-    fn enqueue_play_next(&mut self, path: String, label: &str, cx: &mut Context<Self>) {
-        self.music_queue.push_back(path);
-        self.refresh_gapless_next();
-        let msg = format!(
-            "{}: {label}",
-            self.config.lang().tr("已加入下一首队列", "Queued Next")
-        );
-        self.show_osd(icons::MUSIC, msg, cx);
-        cx.notify();
-    }
-
-    fn start_library_scan(&mut self, cx: &mut Context<Self>) {
-        if self.library_scanning {
-            return;
-        }
-        if self.config.library_folders.is_empty() {
-            Self::pick_library_folder(self.win_handle, self.config.lang(), cx);
-            return;
-        }
-        self.library_scanning = true;
-        cx.notify();
-        let folders = self.config.library_folders.clone();
-        let win_handle = self.win_handle;
-        let (tx, rx) = async_channel::bounded::<Vec<crate::music_library::LibraryTrack>>(1);
-        let _ = std::thread::Builder::new()
-            .name("saker-lib-scan".into())
-            .spawn(move || {
-                crate::player::enable_current_thread_eco_qos();
-                let tracks = crate::music_library::scan_library_folders(&folders);
-                crate::music_library::save_library_cache(&tracks);
-                let _ = tx.try_send(tracks);
-            });
-        cx.spawn(async move |this, cx| {
-            if let Ok(tracks) = rx.recv().await {
-                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
-                    let count = tracks.len();
-                    view.library_tracks = tracks;
-                    view.library_scanning = false;
-                    let msg = match view.config.lang() {
-                        UiLang::ZhCn => format!("闪电曲库已索引 {count} 首音乐"),
-                        UiLang::En => format!("Indexed {count} music tracks"),
-                    };
-                    view.show_osd(icons::MUSIC, msg, cx);
-                    let _ = view.wake_tx.try_send(WakeSignal::StateChanged);
-                    cx.notify();
-                })
-                .await;
-            }
-        })
-        .detach();
-    }
-
-    fn remove_library_folder(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx < self.config.library_folders.len() {
-            self.config.library_folders.remove(idx);
-            save_config(&self.config);
-            if self.config.library_folders.is_empty() {
-                self.library_tracks.clear();
-                crate::music_library::save_library_cache(&self.library_tracks);
-                cx.notify();
-            } else {
-                self.start_library_scan(cx);
-            }
-        }
-    }
-
-    fn pick_library_folder(win_handle: AnyWindowHandle, lang: UiLang, cx: &mut Context<Self>) {
-        if FILE_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let title = lang
-            .tr("添加本地或 NAS 音乐目录", "Add Local or NAS Music Folder")
-            .to_string();
-        let (tx, rx) = async_channel::bounded::<Option<String>>(1);
-        let spawned = std::thread::Builder::new()
-            .name("saker-lib-folder".into())
-            .spawn(move || {
-                let picked = rfd::FileDialog::new()
-                    .set_title(&title)
-                    .pick_folder()
-                    .map(|p| p.to_string_lossy().into_owned());
-                FILE_DIALOG_OPEN.store(false, Ordering::SeqCst);
-                let _ = tx.try_send(picked);
-            });
-        if spawned.is_err() {
-            FILE_DIALOG_OPEN.store(false, Ordering::SeqCst);
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            if let Ok(Some(folder)) = rx.recv().await {
-                let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
-                    if !view
-                        .config
-                        .library_folders
-                        .iter()
-                        .any(|f| f.eq_ignore_ascii_case(&folder))
-                    {
-                        view.config.library_folders.push(folder);
-                        save_config(&view.config);
-                    }
-                    view.start_library_scan(cx);
-                    let _ = view.wake_tx.try_send(WakeSignal::StateChanged);
-                    cx.notify();
-                })
-                .await;
-            }
-        })
-        .detach();
     }
 
     fn refresh_synced_lyrics(&mut self, audio_path: &str, embedded: &str) {
@@ -3664,60 +3526,6 @@ impl PlayerView {
         let alt = ev.keystroke.modifiers.alt;
         let shift = ev.keystroke.modifiers.shift;
 
-        // Intercept keyboard input cleanly while the Lightning Music Library (`Ctrl+K`) is focused!
-        if self.active_popover == ActivePopover::Library {
-            match key {
-                "escape" => {
-                    self.active_popover = ActivePopover::None;
-                    cx.notify();
-                }
-                "enter" => {
-                    if let Some(first) = crate::music_library::search_tracks(
-                        &self.library_tracks,
-                        &self.library_query,
-                        1,
-                    )
-                    .first()
-                    {
-                        let p = first.path.clone();
-                        self.active_popover = ActivePopover::None;
-                        self.open_media_path(&p, false, true, cx);
-                    }
-                }
-                "backspace" => {
-                    self.library_query.pop();
-                    cx.notify();
-                }
-                "space" => {
-                    self.library_query.push(' ');
-                    cx.notify();
-                }
-                "k" if ctrl => {
-                    self.active_popover = ActivePopover::None;
-                    cx.notify();
-                }
-                "v" if ctrl => {
-                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.library_query.push_str(clip.trim());
-                        cx.notify();
-                    }
-                }
-                _ if !ctrl && !alt => {
-                    if let Some(ref ch) = ev.keystroke.key_char
-                        && !ch.chars().any(char::is_control)
-                    {
-                        self.library_query.push_str(ch);
-                        cx.notify();
-                    } else if key.chars().count() == 1 {
-                        self.library_query.push_str(key);
-                        cx.notify();
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-
         // Intercept keyboard input cleanly while the Open URL Modal is focused!
         if self.active_popover == ActivePopover::OpenUrl {
             match key {
@@ -3782,10 +3590,6 @@ impl PlayerView {
             "f4" if alt => self.exit_app(window, cx),
             "v" if ctrl => self.paste_or_open_url(cx),
             "u" if ctrl => self.open_url_dialog(cx),
-            "k" if ctrl => {
-                self.library_query.clear();
-                self.toggle_popover(ActivePopover::Library, cx);
-            }
             "," if ctrl => self.toggle_popover(ActivePopover::Settings, cx),
             "o" => Self::open_file_dialog(self.win_handle, lang, cx),
             "i" if self.snapshot.has_media => self.toggle_stats_for_nerds(cx),
@@ -4436,7 +4240,6 @@ impl PlayerView {
     fn render_caption_buttons(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_max = self.is_window_maximized(window) || window.is_fullscreen();
         let settings_open = self.active_popover == ActivePopover::Settings;
-        let library_open = self.active_popover == ActivePopover::Library;
         let is_pip = self.is_pip;
 
         div()
@@ -4444,38 +4247,7 @@ impl PlayerView {
             .flex()
             .items_center()
             .when(!is_pip, |row| {
-                row.when(self.window_mode == WindowMode::Welcome, |r| {
-                    r.child(
-                        div()
-                            .id("win-library-btn")
-                            .occlude()
-                            .cursor_pointer()
-                            .w(px(36.0))
-                            .h(px(36.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|st| st.bg(rgba(0xFFFF_FF14)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.library_query.clear();
-                                    this.toggle_popover(ActivePopover::Library, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(icon(
-                                icons::MUSIC,
-                                13.0,
-                                if library_open {
-                                    rgb(ACCENT_AMBER)
-                                } else {
-                                    rgb(TEXT_MUTED)
-                                },
-                            )),
-                    )
-                })
-                .child(
+                row.child(
                     div()
                         .id("win-settings-btn")
                         .occlude()
@@ -5513,10 +5285,6 @@ impl Render for PlayerView {
             // Open URL Modal (`打开链接…` or Ctrl+U)
             .when(self.active_popover == ActivePopover::OpenUrl, |el| {
                 el.child(self.render_open_url_modal(cx))
-            })
-            // Lightning Music Library & Play-Next Queue Modal (`Ctrl+K` or top-bar Music icon)
-            .when(self.active_popover == ActivePopover::Library, |el| {
-                el.child(self.render_library_modal(cx))
             })
             // Cinema / Audiophile Premium Format Pop-up Banner (Dolby Vision / Atmos / HLG / HDR10+ / TrueHD / DTS-HD / DSD)
             .when(

@@ -634,25 +634,6 @@ impl PlayerView {
                                             .gap(px(6.0))
                                             .child(
                                                 ib(
-                                                    "m-library-btn",
-                                                    icons::MUSIC,
-                                                    16.0,
-                                                    self.active_popover == ActivePopover::Library,
-                                                )
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.library_query.clear();
-                                                        this.toggle_popover(
-                                                            ActivePopover::Library,
-                                                            cx,
-                                                        );
-                                                        cx.stop_propagation();
-                                                    }),
-                                                ),
-                                            )
-                                            .child(
-                                                ib(
                                                     "m-dsp-btn",
                                                     icons::AUDIO_LINES,
                                                     16.5,

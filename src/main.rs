@@ -14,7 +14,6 @@ mod lyrics;
 mod media_server;
 mod mmap_io;
 mod mpv_ffi;
-mod music_library;
 mod online_subtitles;
 mod platform;
 mod player;

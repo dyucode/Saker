@@ -3072,6 +3072,10 @@ mod tests {
     use super::*;
     #[cfg(target_os = "windows")]
     use std::time::Instant;
+    /// Serializes live NAS + WASAPI Exclusive tests so concurrent test threads never fight over
+    /// the single Windows Exclusive-Mode audio endpoint.
+    #[cfg(target_os = "windows")]
+    static LIVE_MPV_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     #[test]
     fn test_lock_free_seek_mailbox_latest_wins_and_exact_flag() -> Result<(), &'static str> {
@@ -3367,6 +3371,7 @@ mod tests {
             CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
         };
 
+        let _serial = LIVE_MPV_TEST_LOCK.lock();
         let spdif = crate::video_host::default_audio_endpoint_spdif_codecs();
         // Probe must always return one of the three known static capability tiers.
         if spdif != c"" && spdif != c"ac3,dts" && spdif != c"ac3,eac3,dts,dts-hd,truehd" {
@@ -3517,6 +3522,7 @@ mod tests {
             CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
         };
 
+        let _serial = LIVE_MPV_TEST_LOCK.lock();
         let bvs = r"\\192.168.0.99\Movie\Batman.vs.Superman.Dawn.Of.Justice.2016.2160p 4K UltraHD BluRay Atmos7.1 HDR.mkv";
         if !std::path::Path::new(bvs).exists() {
             return Ok(());
@@ -3579,6 +3585,117 @@ mod tests {
         };
         if last_pos - p0 < 1.5 {
             return Err("Playback froze at saved resume timestamp instead of advancing!");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_all_settings_toggles_during_live_4k_video_never_crash() -> Result<(), &'static str> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
+        };
+
+        let _serial = LIVE_MPV_TEST_LOCK.lock();
+        let bvs = r"\\192.168.0.99\Movie\Batman.vs.Superman.Dawn.Of.Justice.2016.2160p 4K UltraHD BluRay Atmos7.1 HDR.mkv";
+        if !std::path::Path::new(bvs).exists() {
+            return Ok(());
+        }
+
+        let cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: Temporary hidden Win32 HWND for live 4K video settings torture test.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                cls.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                -3000,
+                -3000,
+                640,
+                360,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let cfg = SakerConfig::default();
+        let (tx, _rx) = async_channel::bounded(32);
+        let eng = MpvEngine::new(hwnd as usize as i64, tx, &cfg)
+            .map_err(|_| "MpvEngine::new failed in settings torture test")?;
+        eng.load_file(bvs, Some(120.0));
+
+        let mut snap = PlaybackSnapshot::default();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(200));
+            let _ = eng.sync_snapshot(&mut snap);
+            if snap.has_media && snap.position >= 100.0 && snap.audio_samplerate > 0 {
+                break;
+            }
+        }
+        if !snap.has_media {
+            eng.stop_for_exit();
+            drop(eng);
+            // SAFETY: Destroys temporary HWND.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err("Video failed to start before settings torture test");
+        }
+
+        // Toggle EVERY live engine setting during active 4K HDR10 TrueHD playback!
+        let _ = eng.toggle_hq_mode();
+        thread::sleep(Duration::from_millis(250));
+        let _ = eng.toggle_hq_mode();
+
+        eng.set_force_software_decode(true);
+        thread::sleep(Duration::from_millis(500));
+        eng.set_force_software_decode(false);
+        thread::sleep(Duration::from_millis(500));
+
+        let _ = eng.toggle_display_resample();
+        thread::sleep(Duration::from_millis(250));
+        let _ = eng.toggle_display_resample();
+
+        let _ = eng.toggle_audio_exclusive();
+        thread::sleep(Duration::from_millis(350));
+        let _ = eng.toggle_audio_exclusive();
+
+        eng.set_hdmi_passthrough(true);
+        thread::sleep(Duration::from_millis(350));
+        eng.set_hdmi_passthrough(false);
+
+        eng.set_video_eq(10, 5, -5, 5);
+        thread::sleep(Duration::from_millis(200));
+        eng.set_video_eq(0, 0, 0, 0);
+
+        // Verify engine is STILL alive and advancing playback cleanly after all toggles!
+        // Allow up to 4s for WASAPI `ao-reload` + D3D11VA re-lock (e.g. Bluetooth A2DP endpoints).
+        let _ = eng.sync_snapshot(&mut snap);
+        let pos_after = snap.position;
+        let mut pos_later = pos_after;
+        let t_settle = std::time::Instant::now();
+        while t_settle.elapsed() < Duration::from_secs(4) {
+            thread::sleep(Duration::from_millis(250));
+            let _ = eng.sync_snapshot(&mut snap);
+            pos_later = snap.position;
+            if snap.has_media && pos_later > pos_after + 0.3 {
+                break;
+            }
+        }
+
+        eng.stop_for_exit();
+        drop(eng);
+        thread::sleep(Duration::from_millis(100));
+        // SAFETY: Destroys temporary HWND.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        if !snap.has_media || pos_later <= pos_after + 0.3 {
+            return Err("Live 4K playback stalled or died after toggling settings!");
         }
         Ok(())
     }
