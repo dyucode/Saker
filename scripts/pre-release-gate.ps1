@@ -61,10 +61,27 @@ try {
         Fail "Portability gate failed: external .hlsl paths found in saker.exe"
     }
 
-    $installExe = "$env:LOCALAPPDATA\Programs\Saker\saker.exe"
+    $installDir = "$env:LOCALAPPDATA\Programs\Saker"
+    $installExe = Join-Path $installDir "saker.exe"
+    $installDll = Join-Path $installDir "libmpv-2.dll"
+    $srcDll = Join-Path $repoRoot "target\release\libmpv-2.dll"
+    if (-not (Test-Path $srcDll)) {
+        $srcDll = Join-Path $repoRoot "native\win-x64\libmpv-2.dll"
+    }
     Stop-Process -Name saker -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
+    New-Item -ItemType Directory -Force -Path $installDir | Out-Null
     Copy-Item -Force $releaseExe $installExe
+    if (Test-Path $srcDll) {
+        if (-not (Test-Path $installDll) -or ((Get-Item $installDll).Length -ne (Get-Item $srcDll).Length)) {
+            Copy-Item -Force $srcDll $installDll
+        }
+    }
+    if ((Test-Path $installDll) -and ((Get-Item $installDll).Length -gt 10MB)) {
+        Pass "Bundled libmpv-2.dll present next to installed saker.exe"
+    } else {
+        Fail "Missing or corrupted libmpv-2.dll in $installDir"
+    }
     $env:SAKER_NO_SINGLE_INSTANCE = "1"
 
     # 3A. Idle Welcome Smoke + RAM/CPU Redline
