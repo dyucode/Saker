@@ -103,20 +103,18 @@ impl PlayerView {
                                 row.when(!premium.is_empty(), |r| {
                                     r.child(div().flex().items_center().gap(px(5.0)).children(
                                         premium.into_iter().map(|b| {
-                                            let (bg_c, border_c, text_c) =
-                                                Self::badge_palette(b.kind);
                                             div()
                                                 .px(px(6.0))
                                                 .h(px(18.0))
                                                 .rounded(px(4.0))
-                                                .bg(rgba(bg_c))
+                                                .bg(rgba(0xFFFF_FF14))
                                                 .border_1()
-                                                .border_color(rgba(border_c))
+                                                .border_color(rgba(0xFFFF_FF38))
                                                 .flex()
                                                 .items_center()
                                                 .text_size(px(9.5))
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(text_c))
+                                                .text_color(rgba(0xFFFF_FFE6))
                                                 .child(b.label)
                                         }),
                                     ))

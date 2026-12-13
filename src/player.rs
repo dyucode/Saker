@@ -212,6 +212,10 @@ pub struct PlaybackSnapshot {
     pub hq_mode: bool,
     pub audio_exclusive: bool,
     pub display_resample: bool,
+    pub hdr_output_active: bool,
+    pub audio_passthrough_active: bool,
+    pub audio_hw_channels: u32,
+    pub audio_hw_samplerate: u32,
 }
 
 impl Default for PlaybackSnapshot {
@@ -260,6 +264,10 @@ impl Default for PlaybackSnapshot {
             hq_mode: false,
             audio_exclusive: false,
             display_resample: false,
+            hdr_output_active: false,
+            audio_passthrough_active: false,
+            audio_hw_channels: 0,
+            audio_hw_samplerate: 0,
         }
     }
 }
@@ -325,7 +333,9 @@ impl PlaybackSnapshot {
         let track_s = active_audio_title.unwrap_or("");
 
         // 1. Video Dynamic Range / Commercial HDR Badge
-        if !self.is_audio_only {
+        // Strictly gated on `self.hdr_output_active` (Windows Advanced Color / DXGI HDR10 swapchain
+        // ACTUALLY enabled on the current monitor — never shown on SDR monitors or with HDR off!).
+        if !self.is_audio_only && self.hdr_output_active {
             let g = self.color_gamma.as_ref();
             let vc = self.video_codec.as_ref();
             let is_dovi = contains_ascii_nocase(g, b"dovi")
@@ -375,13 +385,18 @@ impl PlaybackSnapshot {
             }
         }
 
-        // 2. Cinema / Hi-Res Audio Badge
+        // 2. Cinema / Hi-Res Audio Badge (strictly gated on ACTUAL active hardware capability!)
         let ac = self.audio_codec.as_ref();
         let ch_label: &'static str = match self.audio_channels {
             8.. => "7.1",
             6..=7 => "5.1",
             _ => "",
         };
+        let passthrough_on = self.audio_passthrough_active;
+        let hw_multichannel = passthrough_on || self.audio_hw_channels >= 6;
+        let hw_hires = self.audio_exclusive || self.audio_hw_samplerate > 48_000;
+        let hw_lossless = self.audio_exclusive || self.audio_hw_samplerate >= 44_100;
+
         let has_atmos_hint = contains_ascii_nocase(ac, b"atmos")
             || contains_ascii_nocase(track_s, b"atmos")
             || contains_ascii_nocase(track_s, b"joc")
@@ -399,7 +414,7 @@ impl PlaybackSnapshot {
                 && (path_s[path_s.len() - 4..].eq_ignore_ascii_case(".dsf")
                     || path_s[path_s.len() - 4..].eq_ignore_ascii_case(".dff"));
 
-        if is_dsd {
+        if is_dsd && hw_hires {
             let dsd_label = if self.audio_samplerate >= 352_800 {
                 SharedString::new_static("DSD256")
             } else if self.audio_samplerate >= 176_400 {
@@ -410,9 +425,9 @@ impl PlaybackSnapshot {
             badges.push(FormatBadge {
                 kind: FormatBadgeKind::Dsd,
                 label: dsd_label,
-                detail: SharedString::new_static("HI-RES"),
+                detail: SharedString::new_static("DIRECT"),
             });
-        } else if (is_truehd || is_eac3) && has_atmos_hint {
+        } else if (is_truehd || is_eac3) && has_atmos_hint && passthrough_on {
             let detail = match (is_truehd, ch_label) {
                 (true, "7.1") => SharedString::new_static("TRUEHD 7.1"),
                 (true, "5.1") => SharedString::new_static("TRUEHD 5.1"),
@@ -426,7 +441,7 @@ impl PlaybackSnapshot {
                 label: SharedString::new_static("DOLBY ATMOS"),
                 detail,
             });
-        } else if is_truehd {
+        } else if is_truehd && hw_multichannel {
             badges.push(FormatBadge {
                 kind: FormatBadgeKind::DolbyTrueHd,
                 label: SharedString::new_static("DOLBY TRUEHD"),
@@ -436,7 +451,7 @@ impl PlaybackSnapshot {
                     ch_label
                 }),
             });
-        } else if is_dts {
+        } else if is_dts && hw_multichannel {
             let is_dtsx = contains_ascii_nocase(ac, b"dts:x")
                 || contains_ascii_nocase(track_s, b"dts:x")
                 || contains_ascii_nocase(track_s, b"dts-x")
@@ -451,7 +466,7 @@ impl PlaybackSnapshot {
                 || contains_ascii_nocase(path_s, b"dts-hd")
                 || contains_ascii_nocase(path_s, b"dtshd")
                 || self.audio_bitrate_kbps > 1600.0;
-            if is_dtsx {
+            if is_dtsx && passthrough_on {
                 badges.push(FormatBadge {
                     kind: FormatBadgeKind::DtsX,
                     label: SharedString::new_static("DTS:X"),
@@ -478,19 +493,19 @@ impl PlaybackSnapshot {
                     detail: SharedString::new_static(ch_label),
                 });
             }
-        } else if is_eac3 {
+        } else if is_eac3 && hw_multichannel {
             badges.push(FormatBadge {
                 kind: FormatBadgeKind::DolbyDigitalPlus,
                 label: SharedString::new_static("DOLBY DIGITAL+"),
                 detail: SharedString::new_static(ch_label),
             });
-        } else if is_ac3 && self.audio_channels >= 6 {
+        } else if is_ac3 && self.audio_channels >= 6 && hw_multichannel {
             badges.push(FormatBadge {
                 kind: FormatBadgeKind::DolbyDigital,
                 label: SharedString::new_static("DOLBY DIGITAL"),
                 detail: SharedString::new_static(ch_label),
             });
-        } else if self.is_audio_only {
+        } else if self.is_audio_only && hw_lossless {
             let is_lossless = contains_ascii_nocase(ac, b"flac")
                 || contains_ascii_nocase(ac, b"alac")
                 || contains_ascii_nocase(ac, b"pcm")
@@ -498,10 +513,10 @@ impl PlaybackSnapshot {
                 || contains_ascii_nocase(ac, b"ape")
                 || contains_ascii_nocase(ac, b"aiff");
             if is_lossless {
-                let is_hires = self.audio_samplerate > 48_000
+                let source_hires = self.audio_samplerate > 48_000
                     || contains_ascii_nocase(self.audio_format.as_ref(), b"24")
                     || contains_ascii_nocase(self.audio_format.as_ref(), b"32");
-                if is_hires {
+                if source_hires && hw_hires {
                     let khz = if self.audio_samplerate >= 176_400 {
                         SharedString::from(format!("{}kHz", self.audio_samplerate / 1000))
                     } else if self.audio_samplerate > 48_000 {
@@ -1445,6 +1460,7 @@ impl MpvEngine {
         let hq_mode = self.hot.hq_mode.load(Ordering::Relaxed);
         let audio_exclusive = self.hot.audio_exclusive.load(Ordering::Relaxed);
         let display_resample = self.hot.display_resample.load(Ordering::Relaxed);
+        let audio_passthrough_active = self.hot.spdif_active.load(Ordering::Relaxed);
         let cold_gen = self.hot.cold_gen.load(Ordering::Acquire);
 
         let mut changed = has_media != snap.has_media
@@ -1461,7 +1477,8 @@ impl MpvEngine {
             || current_chapter != snap.current_chapter
             || hq_mode != snap.hq_mode
             || audio_exclusive != snap.audio_exclusive
-            || display_resample != snap.display_resample;
+            || display_resample != snap.display_resample
+            || audio_passthrough_active != snap.audio_passthrough_active;
 
         snap.has_media = has_media;
         snap.is_audio_only = is_audio_only;
@@ -1478,6 +1495,7 @@ impl MpvEngine {
         snap.hq_mode = hq_mode;
         snap.audio_exclusive = audio_exclusive;
         snap.display_resample = display_resample;
+        snap.audio_passthrough_active = audio_passthrough_active;
 
         if cold_gen != snap.cold_gen {
             let c = self.cold.lock();
@@ -3347,52 +3365,74 @@ mod tests {
 
     #[test]
     fn test_premium_format_badge_detection() -> Result<(), &'static str> {
-        // 1. Dolby Vision + Dolby Atmos TrueHD 7.1 (e.g. UHD Blu-ray Remux)
-        let mut s = PlaybackSnapshot {
+        // 0. Hardware-inactive guard: SDR monitor + 2.0 stereo speakers must NEVER show false badges!
+        let sdr_stereo = PlaybackSnapshot {
             has_media: true,
             color_gamma: SharedString::new_static("pq"),
             video_codec: SharedString::new_static("hevc"),
             audio_codec: SharedString::new_static("truehd"),
             audio_channels: 8,
+            hdr_output_active: false,
+            audio_passthrough_active: false,
+            audio_hw_channels: 2,
+            audio_hw_samplerate: 48_000,
             file_path: SharedString::new_static(
                 r"\\nas\Movies\Dune.2160p.UHD.BluRay.DV.Atmos.7.1.mkv",
             ),
             ..PlaybackSnapshot::default()
+        };
+        if !sdr_stereo
+            .detect_premium_badges(Some("English TrueHD 7.1 Atmos"))
+            .is_empty()
+        {
+            return Err("Must not show HDR/Atmos badges when display is SDR and audio is 2.0 PCM");
+        }
+
+        // 1. Hardware-active Dolby Vision + Dolby Atmos TrueHD 7.1 (HDR active + HDMI passthrough)
+        let mut s = PlaybackSnapshot {
+            hdr_output_active: true,
+            audio_passthrough_active: true,
+            audio_hw_channels: 8,
+            ..sdr_stereo
         };
         let b1 = s.detect_premium_badges(Some("English TrueHD 7.1 Atmos"));
         if b1.len() != 2
             || b1[0].kind != FormatBadgeKind::DolbyVision
             || b1[1].kind != FormatBadgeKind::DolbyAtmos
         {
-            return Err("Expected Dolby Vision + Dolby Atmos badges");
+            return Err("Expected Dolby Vision + Dolby Atmos badges when hardware is active");
         }
 
-        // 2. HLG HDR + DTS-HD MA 5.1
+        // 2. Hardware-active HLG HDR + 5.1/7.1 Multichannel DTS-HD MA
         s.color_gamma = SharedString::new_static("hlg");
         s.audio_codec = SharedString::new_static("dts");
         s.audio_channels = 6;
+        s.audio_passthrough_active = false;
+        s.audio_hw_channels = 6;
         s.file_path = SharedString::new_static(r"D:\Videos\NHK_8K_HLG_DTS-HD.mkv");
         let b2 = s.detect_premium_badges(Some("Japanese DTS-HD MA 5.1"));
         if b2.len() != 2
             || b2[0].kind != FormatBadgeKind::Hlg
             || b2[1].kind != FormatBadgeKind::DtsHdMa
         {
-            return Err("Expected HLG HDR + DTS-HD MA badges");
+            return Err("Expected HLG HDR + DTS-HD MA badges when hardware is active");
         }
 
-        // 3. Hi-Res Lossless FLAC 24-bit / 96kHz in Music Mode
+        // 3. Hi-Res Lossless FLAC 24-bit / 96kHz in Music Mode: only HI-RES when hardware > 48kHz or exclusive
         let m = PlaybackSnapshot {
             has_media: true,
             is_audio_only: true,
             audio_codec: SharedString::new_static("flac"),
             audio_format: SharedString::new_static("s24"),
             audio_samplerate: 96_000,
+            audio_hw_channels: 2,
+            audio_hw_samplerate: 96_000,
             file_path: SharedString::new_static(r"\\nas\Music\Hotel_California.flac"),
             ..PlaybackSnapshot::default()
         };
         let b3 = m.detect_premium_badges(None);
         if b3.len() != 1 || b3[0].kind != FormatBadgeKind::HiResLossless {
-            return Err("Expected Hi-Res Lossless badge for 24-bit/96kHz FLAC");
+            return Err("Expected Hi-Res Lossless badge when hardware DAC >= 96kHz");
         }
         Ok(())
     }

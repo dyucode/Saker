@@ -424,6 +424,32 @@ fn find_ccd_target_for_device(device_name: &[u16; 32]) -> Option<HdrTargetKey> {
     }
 }
 
+/// Returns `true` if Windows Advanced Color (HDR) is CURRENTLY active on the monitor hosting `hwnd`.
+/// Always returns `false` on SDR displays or when Windows HDR is switched off.
+#[must_use]
+pub fn is_hdr_active_for_hwnd(hwnd_raw: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = hwnd_raw as *mut c_void;
+        let Some(dev) = query_monitor_device_name(hwnd) else {
+            return false;
+        };
+        let Some(key) = find_ccd_target_for_device(&dev) else {
+            return false;
+        };
+        let (supported, enabled) = query_ccd_hdr_info(key);
+        supported && enabled
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn query_ccd_hdr_info(key: HdrTargetKey) -> (bool, bool) {
     use windows_sys::Win32::{

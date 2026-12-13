@@ -982,6 +982,11 @@ impl PlayerView {
                                     view.flash_top_badges();
                                 }
                             }
+                            // Refresh real display HDR & audio hardware mix capabilities (every ~2s or on new file)
+                            // so format badges ONLY appear when the current hardware actually activates them!
+                            if view.last_format_sig.is_empty() || tick_count.is_multiple_of(8) {
+                                view.refresh_hw_format_caps();
+                            }
                             if view.maybe_trigger_format_popup() {
                                 changed = true;
                             }
@@ -2852,15 +2857,33 @@ impl PlayerView {
             .detect_premium_badges(self.active_audio_track_title())
     }
 
-    /// Triggers a 4.2s cinema-grade top-right format popup (`DOLBY VISION`, `DOLBY ATMOS`,
-    /// `HLG HDR`, `HDR10+`, `HDR10`, `TRUEHD`, `DTS:X`, `DTS-HD MA`, `DSD`, `HI-RES LOSSLESS`)
-    /// whenever a new media file's premium stream signature becomes active or the user switches tracks.
+    /// Queries real Windows display HDR state (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO`) and
+    /// active audio endpoint mix format `(channels, sample_rate)` so format badges strictly reflect
+    /// modes ACTUALLY active on the user's current hardware.
+    fn refresh_hw_format_caps(&mut self) {
+        let hdr_on = self
+            .gpui_hwnd
+            .is_some_and(crate::display_ctrl::is_hdr_active_for_hwnd);
+        let (hw_ch, hw_sr) = crate::video_host::query_default_audio_mix_caps();
+        self.snapshot.hdr_output_active = hdr_on;
+        self.snapshot.audio_hw_channels = hw_ch;
+        self.snapshot.audio_hw_samplerate = hw_sr;
+    }
+
+    /// Triggers a 4.2s cinema-grade monochrome white top-right format popup whenever a new
+    /// hardware-active mode (`DOLBY VISION`, `DOLBY ATMOS`, `HLG HDR`, `HDR10+`, `HDR10`,
+    /// `TRUEHD`, `DTS:X`, `DTS-HD MA`, `DSD`, `HI-RES LOSSLESS`) engages.
     fn maybe_trigger_format_popup(&mut self) -> bool {
         if !self.snapshot.has_media || self.snapshot.file_path.is_empty() {
             return false;
         }
         let badges = self.current_premium_badges();
         if badges.is_empty() {
+            if !self.last_format_sig.is_empty() {
+                self.last_format_sig.clear();
+                self.format_popup_until = None;
+                return true;
+            }
             return false;
         }
         let mut sig = String::with_capacity(self.snapshot.file_path.len() + 48);
@@ -2892,31 +2915,6 @@ impl PlayerView {
         (rem_ms / 550.0).clamp(0.0, 1.0)
     }
 
-    fn badge_palette(kind: crate::player::FormatBadgeKind) -> (u32, u32, u32) {
-        use crate::player::FormatBadgeKind;
-        // Returns (bg_rgba, border_rgba, text_rgb)
-        match kind {
-            FormatBadgeKind::DolbyVision => (0x1B10_2BE8, 0xA855_F7C8, 0xE9D5FF),
-            FormatBadgeKind::Hdr10Plus => (0x2419_08E8, 0xFFB5_47D0, 0xFFD080),
-            FormatBadgeKind::Hlg => (0x0A1C_2AE8, 0x38BD_F8C8, 0x7DD3FC),
-            FormatBadgeKind::Hdr10 => (0x2218_09E8, 0xFFB5_47B8, ACCENT_AMBER),
-            FormatBadgeKind::DolbyAtmos => (0x0C17_30E8, 0x60A5_FAD0, 0x93C5FD),
-            FormatBadgeKind::DolbyTrueHd | FormatBadgeKind::DolbyDigitalPlus => {
-                (0x0E16_28E8, 0x818C_F8B0, 0xC7D2FE)
-            }
-            FormatBadgeKind::DtsX | FormatBadgeKind::DtsHdMa => {
-                (0x1E15_0CE8, 0xFB92_3CB8, 0xFDBA74)
-            }
-            FormatBadgeKind::DolbyDigital | FormatBadgeKind::Dts => {
-                (0x1216_22E8, 0x94A3_B899, 0xE2E8F0)
-            }
-            FormatBadgeKind::Dsd | FormatBadgeKind::HiResLossless => {
-                (0x2118_08E8, 0xF59E_0BC8, 0xFCD34D)
-            }
-            FormatBadgeKind::Lossless => (0x0D1E_19E8, 0x34D3_9999, 0x6EE7B7),
-        }
-    }
-
     fn render_format_popup_banner(&self, alpha: f32) -> impl IntoElement {
         let badges = self.current_premium_badges();
         div()
@@ -2928,38 +2926,30 @@ impl PlayerView {
             .items_center()
             .gap(px(8.0))
             .children(badges.into_iter().map(|b| {
-                let (bg_c, border_c, text_c) = Self::badge_palette(b.kind);
                 div()
-                    .h(px(30.0))
-                    .px(px(11.0))
-                    .rounded(px(8.0))
-                    .bg(rgba(bg_c))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0x0A0C_12D8))
                     .border_1()
-                    .border_color(rgba(border_c))
+                    .border_color(rgba(0xFFFF_FF38))
                     .shadow(subtle_shadow())
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .child(
                         div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded(px(999.0))
-                            .bg(rgb(text_c)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(text_c))
+                            .text_color(rgba(0xFFFF_FFF2))
                             .child(b.label),
                     )
                     .when(!b.detail.is_empty(), |el| {
                         el.child(
                             div()
                                 .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgba(0xFFFF_FFB0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgba(0xFFFF_FF99))
                                 .child(b.detail),
                         )
                     })

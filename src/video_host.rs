@@ -425,6 +425,53 @@ pub fn default_audio_endpoint_spdif_codecs() -> &'static std::ffi::CStr {
     }
 }
 
+/// Queries the active Windows Core Audio render endpoint's hardware mix format `(channels, sample_rate)`.
+/// Returns `(0, 0)` if no active render endpoint is available.
+#[must_use]
+pub fn query_default_audio_mix_caps() -> (u32, u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::{
+            Media::Audio::{
+                IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
+            },
+            System::Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            },
+        };
+
+        // SAFETY: Read-only WASAPI `GetMixFormat` query; returned `WAVEFORMATEX*` is freed via `CoTaskMemFree`.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(enumerator): windows_core::Result<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return (0, 0);
+            };
+            let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+                return (0, 0);
+            };
+            let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                return (0, 0);
+            };
+            let Ok(fmt_ptr) = client.GetMixFormat() else {
+                return (0, 0);
+            };
+            if fmt_ptr.is_null() {
+                return (0, 0);
+            }
+            let ch = u32::from((*fmt_ptr).nChannels);
+            let sr = (*fmt_ptr).nSamplesPerSec;
+            CoTaskMemFree(Some(fmt_ptr.cast()));
+            (ch, sr)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (0, 0)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum WakeSignal {
     StateChanged,
