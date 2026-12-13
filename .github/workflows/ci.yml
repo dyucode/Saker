@@ -110,8 +110,17 @@ jobs:
 
       - name: Build Apple Silicon Hybrid Saker.app & DMG
         run: |
+          set +e
+          set -o pipefail
           chmod +x scripts/build-macos.sh
-          ./scripts/build-macos.sh 1.5.0
+          ./scripts/build-macos.sh 1.5.0 2>&1 | tee /tmp/build_macos.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            tail -n 30 /tmp/build_macos.log | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$rc"
+          fi
           file dist/Saker.app/Contents/MacOS/Saker
           ls -lh dist/Saker-1.5.0-macos-arm64.dmg
 
@@ -122,13 +131,22 @@ jobs:
           test -x "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker"
           test -f "$MOUNT_DIR/Saker.app/Contents/Resources/Saker.icns"
           test -f "$MOUNT_DIR/Saker.app/Contents/Frameworks/libmpv.2.dylib"
-          nm "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker" | grep -q "saker_core_audio_create"
-          if otool -L "$MOUNT_DIR/Saker.app/Contents/Frameworks/libmpv.2.dylib" | grep -q "/opt/homebrew"; then
-            echo "::error::Unbundled /opt/homebrew reference inside DMG!"
+          RUST_SYMS="$(nm "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker" | grep "saker_core_audio_create" || true)"
+          if [ -z "$RUST_SYMS" ]; then
+            echo "::error::Pure-Rust symbol saker_core_audio_create missing from DMG binary!"
             hdiutil detach "$MOUNT_DIR" -force
             exit 1
           fi
-          file "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker" | grep -q "arm64"
+          echo "DMG Rust Symbol Verified: $RUST_SYMS"
+          BREW_REFS="$(otool -L "$MOUNT_DIR/Saker.app/Contents/Frameworks/libmpv.2.dylib" | grep "/opt/homebrew" || true)"
+          if [ -n "$BREW_REFS" ]; then
+            echo "::error::Unbundled /opt/homebrew reference inside DMG: $BREW_REFS"
+            hdiutil detach "$MOUNT_DIR" -force
+            exit 1
+          fi
+          ARCH_INFO="$(file "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker")"
+          echo "$ARCH_INFO"
+          echo "$ARCH_INFO" | grep "arm64" >/dev/null
           hdiutil detach "$MOUNT_DIR"
           echo "Hybrid Rust+Swift DMG Verification PASSED!"
 

@@ -25,11 +25,14 @@ if [ ! -f "$BIN_PATH" ]; then
 fi
 
 # Verify Pure-Rust kernel symbols are statically linked inside the native arm64 Mach-O binary!
-if ! nm "$BIN_PATH" | grep -q "saker_core_audio_create"; then
+# Note: avoid `grep -q` under `set -o pipefail` because closing the pipe early sends SIGPIPE (141) to `nm`.
+RUST_SYMS="$(nm "$BIN_PATH" | grep "saker_core_audio_create" || true)"
+if [ -z "$RUST_SYMS" ]; then
   echo "ERROR: libsaker_core.a symbols not linked into Saker binary!" >&2
   exit 1
 fi
 echo "=== Verified Pure-Rust NEON kernel linked statically inside Saker arm64 binary ==="
+echo "$RUST_SYMS"
 
 echo "=== 3/3 Assembling Saker.app & Self-Contained Apple Silicon DMG ==="
 rm -rf "$APP_DIR" "$DMG_PATH"
@@ -64,9 +67,10 @@ if [ -f "/opt/homebrew/lib/libmpv.2.dylib" ]; then
       -x "$APP_DIR/Contents/Frameworks/libmpv.2.dylib" \
       -d "$APP_DIR/Contents/Frameworks" \
       -p "@loader_path"
-    if otool -L "$APP_DIR/Contents/Frameworks/libmpv.2.dylib" | grep -q "/opt/homebrew"; then
+    BREW_REFS="$(otool -L "$APP_DIR/Contents/Frameworks/libmpv.2.dylib" | grep "/opt/homebrew" || true)"
+    if [ -n "$BREW_REFS" ]; then
       echo "ERROR: Unbundled /opt/homebrew reference remained in libmpv.2.dylib!" >&2
-      otool -L "$APP_DIR/Contents/Frameworks/libmpv.2.dylib" >&2
+      echo "$BREW_REFS" >&2
       exit 1
     fi
     echo "=== Self-contained Frameworks/ verified (0 /opt/homebrew refs) ==="
