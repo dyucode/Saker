@@ -10,8 +10,8 @@
 [![8K CPU](https://img.shields.io/badge/8K60%20200Mbps-0.85%25%20CPU-34D399?style=flat-square&labelColor=141822)](#benchmarks--competitor-comparison)
 [![License](https://img.shields.io/badge/license-GPL--3.0-22C55E?style=flat-square&labelColor=141822)](LICENSE)
 
-<h3>Featherlight 8K HDR &amp; Dolby Atmos native cinema and bit-perfect Hi-Fi player.</h3>
-<p>Crafted in pure <b>Rust</b> with <b>Zed GPUI</b> · <b>Runs smoothly even on low-spec laptops</b> · <b>100% ad-free · zero telemetry · <code>0.0%</code> idle UI CPU</b></p>
+<h3>Pure-Rust Native Kernel · Featherlight 8K HDR &amp; Dolby Atmos Cinema Player.</h3>
+<p>Engineered from the ground up on a <b>memory-safe Rust native kernel</b> &amp; <b>Zed GPUI</b> (zero GC, zero Electron/.NET bloat) · <b>Runs smoothly even on low-spec laptops</b> · <b>100% ad-free · <code>0.0%</code> idle UI CPU</b></p>
 
 <p>
   <a href="https://github.com/dyucode/Saker/releases/latest"><img src="assets/readme/cta-installer.svg" alt="Download Latest Release" height="60" /></a>&nbsp;&nbsp;<a href="https://apps.microsoft.com/search?query=Saker+Player"><img src="assets/readme/cta-portable.svg" alt="Get from Microsoft Store" height="60" /></a>
@@ -34,7 +34,7 @@
 
 ## Why Saker?
 
-Modern media players shouldn't peg your CPU, eat 4 GB of RAM, or require hours of manual shader and splitter configuration just to play a high-bitrate 4K/8K movie cleanly. **Saker** combines a native Rust engine with zero-wakeup GPU composition so even thin-and-light laptops and integrated GPUs stay cool and silent:
+Modern media players shouldn't peg your CPU, eat 4 GB of RAM, or require hours of manual shader and splitter configuration just to play a high-bitrate 4K/8K movie cleanly. **Saker** is built on a **pure-Rust native kernel** (zero garbage-collection stutter, zero Electron/WebView/.NET runtime bloat, lock-free atomic media scheduling, and hand-tuned AVX2/NEON SIMD) paired with zero-wakeup GPU composition—so even thin-and-light laptops and integrated GPUs stay cool and silent:
 
 <p align="center">
   <img src="assets/readme/why-saker-bento.svg" alt="Why Saker — Runs Smooth on Any PC, True 8K60 Master Pipeline, Full Cinema HDR & Atmos Core" width="100%" />

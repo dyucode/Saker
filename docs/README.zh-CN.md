@@ -10,8 +10,8 @@
 [![8K CPU](https://img.shields.io/badge/8K60%20200Mbps-0.85%25%20CPU-34D399?style=flat-square&labelColor=141822)](#实测性能对比)
 [![License](https://img.shields.io/badge/开源协议-GPL--3.0-22C55E?style=flat-square&labelColor=141822)](../LICENSE)
 
-<h3>不吃配置的 8K HDR 与杜比全景声原生影院播放器</h3>
-<p>纯 <b>Rust</b> 与 <b>Zed GPUI</b> 原生打造 · <b>老电脑与轻薄本也能丝滑硬解 8K</b> · <b>100% 免费无广告 · 零遥测 · 静默界面 <code>0.0%</code> CPU</b></p>
+<h3>纯 Rust 底层内核 · 不吃配置的 8K HDR 与杜比全景声原生播放器</h3>
+<p>底层全栈采用 <b>纯 Rust 原生内核</b> 与 <b>Zed GPUI</b>（零 GC 卡顿、零 Electron / .NET 运行库臃肿）· <b>老电脑与轻薄本也能丝滑硬解 8K</b> · <b>100% 免费无广告 · 静默界面 <code>0.0%</code> CPU</b></p>
 
 <p>
   <a href="https://github.com/dyucode/Saker/releases/latest"><img src="../assets/readme/cta-installer.svg" alt="下载最新版" height="60" /></a>&nbsp;&nbsp;<a href="https://apps.microsoft.com/search?query=Saker+Player"><img src="../assets/readme/cta-portable.svg" alt="从微软商店获取" height="60" /></a>
@@ -33,7 +33,7 @@
 
 ## 为什么选择 Saker？
 
-看一场 4K/8K 高码率电影，不应该让笔记本风扇起飞、吃掉 4 GB 内存，也不应该逼着用户折腾几小时的分离器和渲染器设置。**Saker** 用纯 Rust 底层引擎搭配零唤醒 GPU 合成，把极致画质和极低资源占用同时做到位：
+看一场 4K/8K 高码率电影，不应该让笔记本风扇起飞、吃掉 4 GB 内存，也不应该逼着用户折腾几小时的分离器和渲染器设置。**Saker** 底层采用 **纯 Rust 原生内核**（内存安全、无垃圾回收停顿、无 Electron/WebView/.NET 运行库开销，搭配无锁原子调度与手写 AVX2/NEON SIMD 汇编级加速）与零唤醒 GPU 合成，把极致画质和极低资源占用同时做到位：
 
 <p align="center">
   <img src="../assets/readme/why-saker-bento.svg" alt="为什么选择 Saker — 不吃配置、真 8K60 管线、全栈 HDR 与全景声" width="100%" />
