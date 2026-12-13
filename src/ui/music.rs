@@ -423,13 +423,23 @@ impl PlayerView {
                                             }
                                             box_el.child(lyr_col)
                                         })
-                                        // Proposal A: Frameless Darkroom Control Deck (zero boxy rectangle border!)
+                                        // Proposal A: Edge-to-Edge Frosted Smoked-Glass Music Control Deck
                                         .child(
                                             div()
                                                 .mt(px(ml.seek_mt))
-                                                .px(px(12.0))
-                                                .pt(px(6.0))
-                                                .pb(px(6.0))
+                                                .w_full()
+                                                .px(px(24.0))
+                                                .pt(px(14.0))
+                                                .pb(px(14.0))
+                                                .border_t_1()
+                                                .border_color(rgba(0xFFFF_FF1C))
+                                                .bg(linear_gradient(
+                                                    180.0,
+                                                    linear_color_stop(rgba(0x1318_26A8), 0.0),
+                                                    linear_color_stop(rgba(0x080A_0FDC), 1.0),
+                                                ))
+                                                .flex()
+                                                .justify_center()
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation();
                                                 })

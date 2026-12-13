@@ -77,7 +77,6 @@ const TEXT_LIST: u32 = 0xE2E8F0;
 const TEXT_MUTED: u32 = 0x8B949E;
 
 // Video OSC & Music Column Geometry (shared between layout and pixel-exact hit-testing)
-const VIDEO_OSC_MAX_W: f32 = 620.0;
 const VIDEO_OSC_PAD_X: f32 = 16.0;
 const VIDEO_TIME_COL_W: f32 = 56.0;
 const VIDEO_SEEK_GAP: f32 = 12.0;
@@ -122,8 +121,7 @@ impl MusicLayout {
             0.0
         };
 
-        let target_col = 324.0 + 148.0 * expand_t;
-        let col_w = (win_w - 48.0).clamp(236.0, target_col);
+        let col_w = (win_w - 48.0).max(236.0);
         let time_col_w = 40.0 + (6.0 * expand_t).round();
         let time_sz = 12.0 + expand_t;
 
@@ -2746,7 +2744,7 @@ impl PlayerView {
         if self.is_pip {
             (win_w - 24.0).max(200.0)
         } else {
-            (win_w - 28.0).clamp(280.0, VIDEO_OSC_MAX_W)
+            (win_w - 24.0).max(280.0)
         }
     }
 
@@ -5617,13 +5615,15 @@ mod tests {
     #[test]
     fn test_responsive_music_column_and_slider_math() -> Result<(), &'static str> {
         let std_ml = MusicLayout::compute(900.0, 560.0);
-        if (std_ml.col_w - 324.0).abs() > 0.01 || (std_ml.art_max - 232.0).abs() > 0.01 {
-            return Err("900x560 default music window should use 324px col and 232px cover");
+        if (std_ml.col_w - 852.0).abs() > 0.01 || (std_ml.art_max - 232.0).abs() > 0.01 {
+            return Err(
+                "900x560 default music window should span edge-to-edge 852px col and 232px cover",
+            );
         }
         let max_4k = MusicLayout::compute(2560.0, 1392.0);
-        if (max_4k.art_max - 400.0).abs() > 0.01 || (max_4k.col_w - 472.0).abs() > 0.01 {
+        if (max_4k.art_max - 400.0).abs() > 0.01 || (max_4k.col_w - 2512.0).abs() > 0.01 {
             return Err(
-                "2560x1392 4K maximized music window should scale cover to 400px and col to 472px",
+                "2560x1392 4K maximized music window should scale cover to 400px and edge-to-edge col to 2512px",
             );
         }
         let tiny = MusicLayout::compute(260.0, 270.0);

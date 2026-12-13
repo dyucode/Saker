@@ -293,17 +293,19 @@ impl PlayerView {
             .bottom(px(-10.0 * (1.0 - self.chrome_alpha)))
             .left_0()
             .right_0()
-            .h(px(if self.is_pip { 104.0 } else { 148.0 }))
             .opacity(self.chrome_alpha)
+            .border_t_1()
+            .border_color(rgba(0xFFFF_FF1E))
             .bg(linear_gradient(
                 180.0,
-                linear_color_stop(rgba(0x080A_0F00), 0.0),
-                linear_color_stop(rgba(0x080A_0FE0), 1.0),
+                linear_color_stop(rgba(0x1318_26B2), 0.0),
+                linear_color_stop(rgba(0x080A_0FE2), 1.0),
             ))
             .flex()
             .items_end()
             .justify_center()
-            .pb(px(if self.is_pip { 10.0 } else { 16.0 }))
+            .pt(px(if self.is_pip { 6.0 } else { 10.0 }))
+            .pb(px(if self.is_pip { 10.0 } else { 14.0 }))
             .child(
                 div()
                     .id("video-osc-capsule")
@@ -311,8 +313,8 @@ impl PlayerView {
                     .relative()
                     .w(px(dock_w))
                     .px(px(if self.is_pip { 12.0 } else { VIDEO_OSC_PAD_X }))
-                    .pt(px(8.0))
-                    .pb(px(4.0))
+                    .pt(px(2.0))
+                    .pb(px(2.0))
                     .flex()
                     .flex_col_reverse()
                     .gap(px(8.0))
