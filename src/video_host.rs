@@ -1527,3 +1527,206 @@ pub fn trim_process_working_set() {
         }
     }
 }
+
+/// Instant native Darkroom Obsidian (`#080A0F`) Win32 pre-window displayed at `t ~ 1ms`
+/// BEFORE GPUI's `Application::new()` initializes DirectWrite & D3D11, eliminating the ~450ms
+/// blank startup wait with exact centered geometry and Windows 11 rounded corners.
+pub struct InstantBootShell {
+    #[cfg(target_os = "windows")]
+    hwnd: Arc<std::sync::atomic::AtomicIsize>,
+    #[cfg(target_os = "windows")]
+    dismissed: Arc<AtomicBool>,
+}
+
+impl InstantBootShell {
+    #[must_use]
+    pub fn spawn(logical_w: f32, logical_h: f32) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, GetMessageW, MSG, PostMessageW, PostQuitMessage, SetTimer,
+                TranslateMessage, WM_CLOSE, WM_TIMER, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+            };
+
+            let hwnd_slot = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+            let dismissed = Arc::new(AtomicBool::new(false));
+            let t_hwnd = hwnd_slot.clone();
+            let t_dismissed = dismissed.clone();
+
+            let _ = std::thread::Builder::new()
+                .name("saker-boot-shell".into())
+                .spawn(move || {
+                    unsafe extern "system" fn boot_wnd_proc(
+                        hwnd: HWND,
+                        msg: u32,
+                        wp: WPARAM,
+                        lp: LPARAM,
+                    ) -> LRESULT {
+                        match msg {
+                            WM_CLOSE | WM_TIMER => {
+                                // SAFETY: Valid `hwnd` inside its own window procedure.
+                                unsafe {
+                                    DestroyWindow(hwnd);
+                                }
+                                0
+                            }
+                            WM_DESTROY => {
+                                // SAFETY: Terminates only this dedicated boot-shell thread's message loop.
+                                unsafe {
+                                    PostQuitMessage(0);
+                                }
+                                0
+                            }
+                            _ => {
+                                // SAFETY: Standard Win32 default window procedure forwarding.
+                                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+                            }
+                        }
+                    }
+
+                    if t_dismissed.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    let class_name: Vec<u16> = "SakerBootShellClass\0".encode_utf16().collect();
+                    let title: Vec<u16> = "Saker\0".encode_utf16().collect();
+                    // SAFETY: Registers a lightweight darkroom `#080A0F` Win32 popup window class
+                    // and pumps messages on its own thread until `dismiss()` or 2.5s safety timer.
+                    unsafe {
+                        type DwmSetAttrFn = unsafe extern "system" fn(
+                            HWND,
+                            u32,
+                            *const std::ffi::c_void,
+                            u32,
+                        )
+                            -> i32;
+                        let hinst = GetModuleHandleW(std::ptr::null());
+                        // COLORREF is 0x00BBGGRR -> #080A0F = 0x000F0A08
+                        let bg_brush = CreateSolidBrush(0x000F_0A08);
+                        let wc = WNDCLASSW {
+                            style: CS_HREDRAW | CS_VREDRAW,
+                            lpfnWndProc: Some(boot_wnd_proc),
+                            cbClsExtra: 0,
+                            cbWndExtra: 0,
+                            hInstance: hinst,
+                            hIcon: std::ptr::null_mut(),
+                            hCursor: std::ptr::null_mut(),
+                            hbrBackground: bg_brush,
+                            lpszMenuName: std::ptr::null(),
+                            lpszClassName: class_name.as_ptr(),
+                        };
+                        let _ = RegisterClassW(&raw const wc);
+
+                        // Query primary monitor work area so pre-window centers identically to GPUI
+                        let mut wa: RECT = std::mem::zeroed();
+                        let (wa_x, wa_y, wa_w, wa_h) =
+                            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut wa).cast(), 0)
+                                != 0
+                            {
+                                (wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top)
+                            } else {
+                                (
+                                    0,
+                                    0,
+                                    GetSystemMetrics(SM_CXSCREEN),
+                                    GetSystemMetrics(SM_CYSCREEN),
+                                )
+                            };
+
+                        // Resolve system DPI via user32!GetDpiForSystem (Windows 10 1607+)
+                        let dpi = {
+                            type GetDpiForSystemFn = unsafe extern "system" fn() -> u32;
+                            let u32_mod = LoadLibraryW(
+                                "user32.dll\0".encode_utf16().collect::<Vec<u16>>().as_ptr(),
+                            );
+                            if !u32_mod.is_null()
+                                && let Some(p) =
+                                    GetProcAddress(u32_mod, c"GetDpiForSystem".as_ptr().cast())
+                            {
+                                let f: GetDpiForSystemFn = std::mem::transmute(p);
+                                f().max(96)
+                            } else {
+                                96
+                            }
+                        };
+                        let scale = dpi as f32 / 96.0;
+                        let phys_w = (logical_w * scale).round() as i32;
+                        let phys_h = (logical_h * scale).round() as i32;
+                        let x = wa_x + (wa_w - phys_w) / 2;
+                        let y = wa_y + (wa_h - phys_h) / 2;
+
+                        let hwnd = CreateWindowExW(
+                            WS_EX_TOOLWINDOW,
+                            class_name.as_ptr(),
+                            title.as_ptr(),
+                            WS_POPUP | WS_VISIBLE,
+                            x,
+                            y,
+                            phys_w,
+                            phys_h,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            hinst,
+                            std::ptr::null(),
+                        );
+                        if hwnd.is_null() {
+                            return;
+                        }
+
+                        // Apply Windows 11 rounded corners (DWMWCP_ROUND=2) & subtle dark border
+                        let dwm = LoadLibraryW(
+                            "dwmapi.dll\0".encode_utf16().collect::<Vec<u16>>().as_ptr(),
+                        );
+                        if !dwm.is_null()
+                            && let Some(p) =
+                                GetProcAddress(dwm, c"DwmSetWindowAttribute".as_ptr().cast())
+                        {
+                            let set_attr: DwmSetAttrFn = std::mem::transmute(p);
+                            let round_pref: u32 = 2; // DWMWCP_ROUND
+                            let _ = set_attr(hwnd, 33, (&raw const round_pref).cast(), 4);
+                            let border_color: u32 = 0x0040_302A; // #2A3040
+                            let _ = set_attr(hwnd, 34, (&raw const border_color).cast(), 4);
+                        }
+
+                        t_hwnd.store(hwnd as isize, Ordering::Release);
+                        if t_dismissed.load(Ordering::Acquire) {
+                            let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                        let _ = SetTimer(hwnd, 1, 2500, None);
+
+                        let mut msg: MSG = std::mem::zeroed();
+                        while GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                            TranslateMessage(&raw const msg);
+                            DispatchMessageW(&raw const msg);
+                        }
+                    }
+                });
+
+            Self {
+                hwnd: hwnd_slot,
+                dismissed,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (logical_w, logical_h);
+            Self {}
+        }
+    }
+
+    pub fn dismiss(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+            self.dismissed.store(true, Ordering::Release);
+            let raw = self.hwnd.swap(0, Ordering::AcqRel);
+            if raw != 0 {
+                // SAFETY: `raw` is a valid HWND created by `InstantBootShell::spawn`.
+                unsafe {
+                    let _ = PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+    }
+}
