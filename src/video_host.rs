@@ -174,7 +174,17 @@ impl Default for ProcessMetricsSampler {
 
 #[must_use]
 pub fn format_local_stats_date() -> String {
-    String::new()
+    if let Ok(out) = std::process::Command::new("/bin/date")
+        .arg("+%a %b %d %Y %H:%M:%S GMT%z")
+        .output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    "—".into()
 }
 
 pub fn trim_process_working_set() {}
