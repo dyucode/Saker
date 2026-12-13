@@ -1,0 +1,563 @@
+//! Cache-line-aligned lock-free SPSC ring buffers and zero-heap-allocation stack formatters.
+//!
+//! Sprint 3 Rust Systems Primitives:
+//! - [`CachePadded<T>`]: 64-byte alignment wrapper eliminating MESI cache-line false sharing.
+//! - [`SpscRing<T, N>`]: Wait-free single-producer single-consumer ring buffer (`0` `Mutex`,
+//!   `0` heap allocations after initialization, deterministic `Drop` of in-flight items).
+//! - [`TelemetryRing<N>`]: Lock-free atomic circular float buffer for real-time `Stats for Nerds`
+//!   sparklines (`0` locks, `0` heap allocations on write or chronological stack read).
+//! - [`InlineStr<CAP>`] & [`format_timestamp_stack`]: Pure integer stack timestamp formatting
+//!   (`01:23:45` / `-04:55`) performing zero `malloc`/`free` syscalls on the 165Hz UI frame loop.
+
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+/// Aligns `T` to a CPU cache line boundary (`128` bytes on `aarch64` / Apple Silicon / Snapdragon X,
+/// `64` bytes on `x86_64`) so adjacent atomic cursors never suffer MESI false sharing.
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
+#[derive(Debug, Default)]
+pub struct CachePadded<T>(pub T);
+
+impl<T> CachePadded<T> {
+    #[inline]
+    pub const fn new(val: T) -> Self {
+        Self(val)
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Wait-free Single-Producer Single-Consumer (SPSC) bounded ring buffer.
+///
+/// `N` MUST be a power of two `>= 2`. Usable capacity is `N - 1` elements.
+/// Producer (`try_push`) and Consumer (`try_pop`) touch separate 64-byte cache lines.
+pub struct SpscRing<T, const N: usize> {
+    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
+    buffer: [UnsafeCell<MaybeUninit<T>>; N],
+}
+
+// SAFETY: `SpscRing` transfers ownership of `T: Send` across producer and consumer threads via
+// Acquire/Release atomic ordering on `head` and `tail`.
+unsafe impl<T: Send, const N: usize> Send for SpscRing<T, N> {}
+// SAFETY: Concurrent access is restricted to disjoint producer (`try_push`) and consumer (`try_pop`)
+// slots coordinated with Acquire/Release memory barriers.
+unsafe impl<T: Send, const N: usize> Sync for SpscRing<T, N> {}
+
+impl<T, const N: usize> Default for SpscRing<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, const N: usize> SpscRing<T, N> {
+    const MASK: usize = {
+        assert!(
+            N >= 2 && N.is_power_of_two(),
+            "SpscRing capacity N must be a power of two >= 2"
+        );
+        N - 1
+    };
+
+    #[must_use]
+    pub const fn new() -> Self {
+        let _ = Self::MASK;
+        Self {
+            head: CachePadded::new(AtomicUsize::new(0)),
+            tail: CachePadded::new(AtomicUsize::new(0)),
+            buffer: [const { UnsafeCell::new(MaybeUninit::uninit()) }; N],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.head
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.tail.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Enqueues `value` without locks or heap allocation. Returns `Err(value)` if the ring is full.
+    ///
+    /// Contract: Must be called by at most one producer thread concurrently.
+    #[inline]
+    pub fn try_push(&self, value: T) -> Result<(), T> {
+        let head = self.head.load(Ordering::Relaxed);
+        let next = head.wrapping_add(1);
+        let tail = self.tail.load(Ordering::Acquire);
+        if next.wrapping_sub(tail) >= N {
+            return Err(value);
+        }
+        let slot_idx = head & Self::MASK;
+        // SAFETY: `slot_idx` is exclusively owned by the producer while `next - tail < N`,
+        // and `Acquire` on `tail` guarantees any prior consumer read from this slot completed.
+        unsafe {
+            (*self.buffer[slot_idx].get()).write(value);
+        }
+        self.head.store(next, Ordering::Release);
+        Ok(())
+    }
+
+    /// Bulk-enqueues as many elements from `items` as fit in the ring using **1 single `Acquire` load**
+    /// of `tail` and **1 single `Release` store** of `head` (`0` per-element atomic barriers!).
+    ///
+    /// Contract: Must be called by at most one producer thread concurrently.
+    #[inline]
+    pub fn push_slice(&self, items: &[T]) -> usize
+    where
+        T: Copy,
+    {
+        if items.is_empty() {
+            return 0;
+        }
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let free = (N - 1).saturating_sub(used);
+        let count = items.len().min(free);
+        if count == 0 {
+            return 0;
+        }
+        for (i, &val) in items[..count].iter().enumerate() {
+            let slot_idx = head.wrapping_add(i) & Self::MASK;
+            // SAFETY: `count <= free` ensures `[head .. head + count)` does not overlap active consumer
+            // slots `[tail .. head)`, and `Acquire` on `tail` ensures prior reads completed.
+            unsafe {
+                (*self.buffer[slot_idx].get()).write(val);
+            }
+        }
+        self.head.store(head.wrapping_add(count), Ordering::Release);
+        count
+    }
+
+    /// Dequeues the oldest element without locks or heap allocation.
+    ///
+    /// Contract: Must be called by at most one consumer thread concurrently.
+    #[inline]
+    pub fn try_pop(&self) -> Option<T> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let slot_idx = tail & Self::MASK;
+        // SAFETY: `tail != head` combined with `Acquire` on `head` guarantees the producer
+        // finished writing a valid `T` into `buffer[slot_idx]`, and only the consumer reads it.
+        let val = unsafe { (*self.buffer[slot_idx].get()).assume_init_read() };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(val)
+    }
+}
+
+impl<T, const N: usize> Drop for SpscRing<T, N> {
+    fn drop(&mut self) {
+        let head = *self.head.0.get_mut();
+        let mut tail = *self.tail.0.get_mut();
+        while tail != head {
+            let slot_idx = tail & Self::MASK;
+            // SAFETY: Exclusive `&mut self` access in `Drop`; every slot in `tail..head` holds an initialized `T`.
+            unsafe {
+                self.buffer[slot_idx].get_mut().assume_init_drop();
+            }
+            tail = tail.wrapping_add(1);
+        }
+    }
+}
+
+/// Lock-free atomic circular float telemetry ring (`0` locks, `0` heap allocations).
+///
+/// Designed for real-time `Stats for Nerds` sparklines (bitrate, demuxer buffer health, A-V sync jitter).
+pub struct TelemetryRing<const N: usize> {
+    write_count: CachePadded<AtomicUsize>,
+    samples: [AtomicU32; N],
+}
+
+impl<const N: usize> Default for TelemetryRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> TelemetryRing<N> {
+    const MASK: usize = {
+        assert!(
+            N >= 2 && N.is_power_of_two(),
+            "TelemetryRing capacity N must be a power of two >= 2"
+        );
+        N - 1
+    };
+
+    #[must_use]
+    pub const fn new() -> Self {
+        let _ = Self::MASK;
+        Self {
+            write_count: CachePadded::new(AtomicUsize::new(0)),
+            samples: [const { AtomicU32::new(0) }; N],
+        }
+    }
+
+    #[inline]
+    pub fn push(&self, value: f32) {
+        let clean = if value.is_finite() { value } else { 0.0 };
+        let idx = self.write_count.load(Ordering::Relaxed);
+        self.samples[idx & Self::MASK].store(clean.to_bits(), Ordering::Relaxed);
+        self.write_count
+            .store(idx.wrapping_add(1), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn reset(&self) {
+        self.write_count.store(0, Ordering::Release);
+        for slot in &self.samples {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Copies up to `N` chronological samples (oldest -> newest) into a caller-owned stack slice.
+    /// Returns the number of valid samples copied (`0..=N`), performing **0 heap allocations**.
+    #[inline]
+    pub fn copy_chronological(&self, out: &mut [f32; N]) -> usize {
+        let total = self.write_count.load(Ordering::Acquire);
+        let count = total.min(N);
+        let start = total.saturating_sub(count);
+        for (dst_idx, seq) in (start..start + count).enumerate() {
+            out[dst_idx] = f32::from_bits(self.samples[seq & Self::MASK].load(Ordering::Relaxed));
+        }
+        count
+    }
+}
+
+/// Stack-allocated UTF-8 micro-string (`0` heap allocations, `Copy` value semantics).
+#[derive(Clone, Copy)]
+pub struct InlineStr<const CAP: usize> {
+    buf: [u8; CAP],
+    len: u8,
+}
+
+impl<const CAP: usize> Default for InlineStr<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const CAP: usize> InlineStr<CAP> {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: [0_u8; CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        let n = (self.len as usize).min(CAP);
+        // SAFETY: `InlineStr` constructors only push valid ASCII/UTF-8 bytes into `buf[..len]`.
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..n]) }
+    }
+
+    #[inline]
+    pub fn push_str(&mut self, s: &str) {
+        let mut idx = self.len as usize;
+        for ch in s.chars() {
+            let mut tmp = [0_u8; 4];
+            let enc = ch.encode_utf8(&mut tmp).as_bytes();
+            if idx + enc.len() > CAP {
+                break;
+            }
+            self.buf[idx..idx + enc.len()].copy_from_slice(enc);
+            idx += enc.len();
+        }
+        self.len = idx as u8;
+    }
+
+    #[inline]
+    fn push_ascii(&mut self, b: u8) {
+        let idx = self.len as usize;
+        if idx < CAP {
+            self.buf[idx] = b;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn push_2digits(&mut self, v: u64) {
+        let tens = ((v / 10) % 10) as u8;
+        let ones = (v % 10) as u8;
+        self.push_ascii(b'0' + tens);
+        self.push_ascii(b'0' + ones);
+    }
+
+    #[inline]
+    pub fn push_u64(&mut self, mut v: u64) {
+        if v == 0 {
+            self.push_ascii(b'0');
+            return;
+        }
+        let mut tmp = [0_u8; 20];
+        let mut n = 0_usize;
+        while v > 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+        while n > 0 {
+            n -= 1;
+            self.push_ascii(tmp[n]);
+        }
+    }
+
+    /// Formats a non-negative finite number with 1 or 2 decimal places purely via integer math.
+    #[inline]
+    pub fn push_fixed(&mut self, val: f64, decimals: u8) {
+        let clamped = if val.is_finite() && val > 0.0 {
+            val
+        } else {
+            0.0
+        };
+        match decimals {
+            0 => self.push_u64(clamped.round() as u64),
+            1 => {
+                let scaled = (clamped * 10.0).round() as u64;
+                self.push_u64(scaled / 10);
+                self.push_ascii(b'.');
+                self.push_ascii(b'0' + (scaled % 10) as u8);
+            }
+            _ => {
+                let scaled = (clamped * 100.0).round() as u64;
+                self.push_u64(scaled / 100);
+                self.push_ascii(b'.');
+                self.push_2digits(scaled % 100);
+            }
+        }
+    }
+}
+
+impl<const CAP: usize> Deref for InlineStr<CAP> {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+/// Formats playback timestamps (`0:06`, `12:34`, `1:02:09`, `-04:55`) completely on the stack
+/// using pure integer division — **0 `malloc`/`free` syscalls, 0 `std::fmt` overhead**.
+#[inline]
+#[must_use]
+pub fn format_timestamp_stack(
+    secs: f64,
+    negative_prefix: bool,
+    pad_minutes: bool,
+) -> InlineStr<16> {
+    let mut out = InlineStr::<16>::new();
+    if negative_prefix {
+        out.push_ascii(b'-');
+    }
+    let total = if secs.is_finite() && secs > 0.0 {
+        secs.floor() as u64
+    } else {
+        0
+    };
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        out.push_u64(h);
+        out.push_ascii(b':');
+        out.push_2digits(m);
+        out.push_ascii(b':');
+        out.push_2digits(s);
+    } else {
+        if pad_minutes {
+            out.push_2digits(m);
+        } else {
+            out.push_u64(m);
+        }
+        out.push_ascii(b':');
+        out.push_2digits(s);
+    }
+    out
+}
+
+/// Stack-formats an integer metric + unit suffix (e.g., `"42800 Kbps"`, `"128 KB/s"`) without `std::fmt`.
+#[inline]
+#[must_use]
+pub fn format_u64_unit_stack(val: u64, unit: &str) -> InlineStr<24> {
+    let mut out = InlineStr::<24>::new();
+    out.push_u64(val);
+    out.push_str(unit);
+    out
+}
+
+/// Stack-formats a 2-decimal-place second metric (e.g., `"12.45 s"`) without `std::fmt`.
+#[inline]
+#[must_use]
+pub fn format_secs_2dp_stack(val: f64) -> InlineStr<24> {
+    let mut out = InlineStr::<24>::new();
+    out.push_fixed(val, 2);
+    out.push_str(" s");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_cache_padded_alignment_prevents_false_sharing() -> Result<(), &'static str> {
+        if std::mem::align_of::<CachePadded<AtomicUsize>>() < 64 {
+            return Err("CachePadded must align to >= 64 bytes");
+        }
+        let ring: SpscRing<u64, 16> = SpscRing::new();
+        let head_addr = (&raw const ring.head) as usize;
+        let tail_addr = (&raw const ring.tail) as usize;
+        if head_addr.abs_diff(tail_addr) < 64 {
+            return Err("SpscRing head and tail must occupy distinct 64-byte cache lines");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_spsc_ring_wraparound_and_drop_safety() -> Result<(), &'static str> {
+        let ring = Arc::new(SpscRing::<Arc<u32>, 8>::new());
+        let item_ref = Arc::new(42_u32);
+
+        // Push up to N - 1 = 7 items; 8th push must return Err without leaking
+        for _ in 0..7 {
+            if ring.try_push(item_ref.clone()).is_err() {
+                return Err("expected push within N-1 capacity to succeed");
+            }
+        }
+        if ring.try_push(item_ref.clone()).is_ok() {
+            return Err("expected 8th push on N=8 ring to report full");
+        }
+
+        // Cross-thread wraparound stress (2000 items across N=8 slots)
+        for _ in 0..7 {
+            let _ = ring.try_pop();
+        }
+        let prod = ring.clone();
+        let handle = std::thread::spawn(move || {
+            for i in 0..2000_u32 {
+                let mut val = Arc::new(i);
+                loop {
+                    match prod.try_push(val) {
+                        Ok(()) => break,
+                        Err(returned) => {
+                            val = returned;
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            }
+        });
+
+        for expected in 0..2000_u32 {
+            let got = loop {
+                if let Some(v) = ring.try_pop() {
+                    break v;
+                }
+                std::hint::spin_loop();
+            };
+            if *got != expected {
+                return Err("SPSC FIFO order violated under wraparound");
+            }
+        }
+        let _ = handle.join();
+
+        // Verify Drop reclaims unpopped Arc items cleanly
+        {
+            let drop_ring = SpscRing::<Arc<u32>, 4>::new();
+            let _ = drop_ring.try_push(item_ref.clone());
+            let _ = drop_ring.try_push(item_ref.clone());
+            if Arc::strong_count(&item_ref) != 3 {
+                return Err("unexpected Arc strong count before SpscRing drop");
+            }
+        }
+        if Arc::strong_count(&item_ref) != 1 {
+            return Err("SpscRing::drop leaked in-flight elements");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_telemetry_ring_and_stack_timestamp_formatting() -> Result<(), &'static str> {
+        let tr = TelemetryRing::<4>::new();
+        for s in [10.0, 20.0, 30.0, 40.0, 50.0, 60.0] {
+            tr.push(s);
+        }
+        let mut out = [0.0_f32; 4];
+        let n = tr.copy_chronological(&mut out);
+        if n != 4 || (out[0] - 30.0).abs() > 0.01 || (out[3] - 60.0).abs() > 0.01 {
+            return Err("TelemetryRing chronological window mismatch");
+        }
+
+        if format_timestamp_stack(6.4, false, false).as_str() != "0:06" {
+            return Err("unpadded short timestamp mismatch");
+        }
+        if format_timestamp_stack(65.9, false, true).as_str() != "01:05" {
+            return Err("padded minute timestamp mismatch");
+        }
+        if format_timestamp_stack(3729.0, false, true).as_str() != "1:02:09" {
+            return Err("hour timestamp mismatch");
+        }
+        if format_timestamp_stack(295.0, true, true).as_str() != "-04:55" {
+            return Err("negative remaining timestamp mismatch");
+        }
+        if format_u64_unit_stack(42800, " Kbps").as_str() != "42800 Kbps"
+            || format_secs_2dp_stack(3.05).as_str() != "3.05 s"
+        {
+            return Err("stack metric formatter mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_spsc_ring_bulk_push_slice_wraparound() -> Result<(), &'static str> {
+        let ring = SpscRing::<u32, 8>::new(); // usable capacity = 7
+        let n1 = ring.push_slice(&[10, 20, 30, 40, 50]);
+        if n1 != 5 {
+            return Err("expected 5 items pushed");
+        }
+        for expected in [10, 20, 30] {
+            if ring.try_pop() != Some(expected) {
+                return Err("FIFO mismatch before wrap");
+            }
+        }
+        // 2 items remain (`40, 50`), free = 5; pushing 6 items must wrap around & enqueue 5
+        let n2 = ring.push_slice(&[60, 70, 80, 90, 100, 110]);
+        if n2 != 5 {
+            return Err("expected 5 items pushed across wraparound boundary");
+        }
+        for expected in [40, 50, 60, 70, 80, 90, 100] {
+            if ring.try_pop() != Some(expected) {
+                return Err("FIFO mismatch after wraparound push_slice");
+            }
+        }
+        if ring.try_pop().is_some() {
+            return Err("ring should be empty after draining all pushed items");
+        }
+        Ok(())
+    }
+}

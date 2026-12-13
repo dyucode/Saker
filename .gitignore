@@ -3,3 +3,8 @@
 /native
 Cargo.lock
 *.log
+
+rust-core/target/
+rust-core/lib/
+.build/
+

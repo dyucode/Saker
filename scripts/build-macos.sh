@@ -7,7 +7,14 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/Saker.app"
 DMG_PATH="$DIST_DIR/Saker-${VERSION}-macos-arm64.dmg"
 
-echo "=== Building Native Swift/AppKit Saker v${VERSION} (arm64-apple-macosx) ==="
+echo "=== 1/3 Building Pure-Rust ARM64 NEON Static Kernel (libsaker_core.a) ==="
+cd "$ROOT_DIR/rust-core"
+cargo build --release --target aarch64-apple-darwin
+mkdir -p "$ROOT_DIR/rust-core/lib"
+cp "$ROOT_DIR/rust-core/target/aarch64-apple-darwin/release/libsaker_core.a" "$ROOT_DIR/rust-core/lib/libsaker_core.a"
+ls -lh "$ROOT_DIR/rust-core/lib/libsaker_core.a"
+
+echo "=== 2/3 Building Native Swift + AppKit Saker v${VERSION} (linked with libsaker_core.a) ==="
 cd "$ROOT_DIR"
 swift build -c release --arch arm64
 
@@ -17,6 +24,14 @@ if [ ! -f "$BIN_PATH" ]; then
   exit 1
 fi
 
+# Verify Pure-Rust kernel symbols are statically linked inside the native arm64 Mach-O binary!
+if ! nm "$BIN_PATH" | grep -q "saker_core_audio_create"; then
+  echo "ERROR: libsaker_core.a symbols not linked into Saker binary!" >&2
+  exit 1
+fi
+echo "=== Verified Pure-Rust NEON kernel linked statically inside Saker arm64 binary ==="
+
+echo "=== 3/3 Assembling Saker.app & Self-Contained Apple Silicon DMG ==="
 rm -rf "$APP_DIR" "$DMG_PATH"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources"
 

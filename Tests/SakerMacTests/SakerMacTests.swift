@@ -109,6 +109,8 @@ final class SakerMacTests: XCTestCase {
         inspector.onSetSpeed = { _ in callbackCount += 1 }
         inspector.onToggleHwdec = { _ in callbackCount += 1 }
         inspector.onToggleDeband = { _ in callbackCount += 1 }
+        inspector.onSetPeqPreset = { _ in callbackCount += 1 }
+        inspector.onToggleCrossfeed = { _ in callbackCount += 1 }
         inspector.onOpenPlaylistItem = { _ in callbackCount += 1 }
         inspector.onSeekChapter = { _ in callbackCount += 1 }
         inspector.onClose = { callbackCount += 1 }
@@ -217,5 +219,56 @@ final class SakerMacTests: XCTestCase {
         XCTAssertEqual(fit.marginY, 8)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         XCTAssertLessThan(elapsedMs, 250.0, "Live async control burst should stay low-latency, got \(elapsedMs)ms")
+    }
+
+    func testPureRustNeonFlacLyricsPeqCrossfeedEndToEnd() throws {
+        XCTAssertTrue(RustCoreBridge.versionString.contains("Rust"), "Expected Pure-Rust core version string")
+        XCTAssertTrue(RustCoreBridge.supportsAudioPath("/Music/Test.flac"))
+        XCTAssertTrue(RustCoreBridge.supportsAudioPath("/Music/Audiophile.dsf"))
+        XCTAssertFalse(RustCoreBridge.supportsAudioPath("/Movies/Dune.mkv"))
+
+        let testFlac = "/tmp/saker_e2e_96k.flac"
+        guard FileManager.default.fileExists(atPath: testFlac) else {
+            throw XCTSkip("Live 96kHz FLAC fixture not present at \(testFlac)")
+        }
+
+        let rustAudio = RustAudioController()
+        defer { rustAudio.destroy() }
+
+        rustAudio.setPeqPreset(1) // Harman Reference 64-bit 10-band PEQ
+        rustAudio.setCrossfeed(true) // Bauer Crossfeed
+        rustAudio.setVolume(85.0)
+        rustAudio.load(path: testFlac, startSeconds: 0.0)
+
+        var readySnap: RustAudioSnapshot?
+        for _ in 0..<40 {
+            if let s = rustAudio.pollSnapshot(), s.active, s.sampleRate == 96_000 {
+                readySnap = s
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        guard let snap = readySnap else {
+            XCTFail("Pure-Rust NEON engine failed to decode 96kHz FLAC fixture")
+            return
+        }
+        XCTAssertEqual(snap.sampleRate, 96_000)
+        XCTAssertGreaterThan(snap.duration, 1.0)
+        XCTAssertEqual(snap.codec, "FLAC")
+
+        // Exercise live seek, PEQ presets, crossfeed, pause/resume & bilingual LRC lookup
+        rustAudio.seek(to: 0.5)
+        Thread.sleep(forTimeInterval: 0.12)
+        if let lyricSnap = rustAudio.pollSnapshot() {
+            XCTAssertFalse(lyricSnap.lyricLine.isEmpty, "Expected Rust synced LRC primary lyric line at 0.5s")
+            XCTAssertFalse(lyricSnap.lyricTranslation.isEmpty, "Expected Rust synced LRC bilingual translation at 0.5s")
+        }
+        for preset in 0...3 {
+            rustAudio.setPeqPreset(preset)
+        }
+        rustAudio.setCrossfeed(false)
+        rustAudio.setPaused(true)
+        rustAudio.stop()
     }
 }

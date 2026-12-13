@@ -1,0 +1,4 @@
+module CSakerCore {
+    header "saker_core.h"
+    export *
+}

@@ -1,4 +1,4 @@
-name: CI (macOS Apple Silicon Native Swift/AppKit)
+name: CI (macOS Apple Silicon Hybrid: Swift/AppKit + Pure-Rust NEON Core)
 
 on:
   push:
@@ -7,40 +7,66 @@ on:
     branches: ["macos-native"]
 
 jobs:
-  build-macos-native:
-    name: macOS Apple Silicon (Full Regression + DMG)
+  build-macos-hybrid:
+    name: macOS Apple Silicon (Rust NEON Core + Swift/AppKit + Full E2E + DMG)
     runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Native Apple Silicon & Swift Toolchain
+      - name: Verify Native Apple Silicon, Rust & Swift Toolchains
         run: |
           uname -m
           sw_vers
           swift --version
 
-      - name: Static Analysis Gate (C -Wall -Wextra -Werror + Swift Safety Audit)
+      - name: Setup Rust stable (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy, rustfmt
+
+      - name: Rust cache (rust-core)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-core
+
+      - name: Pure-Rust Kernel Gate (fmt + clippy -D warnings + NEON/DSD/HDR/LRC unit tests)
+        working-directory: rust-core
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --test-threads=1
+          cargo build --release --target aarch64-apple-darwin
+          mkdir -p lib
+          cp target/aarch64-apple-darwin/release/libsaker_core.a lib/libsaker_core.a
+          ls -lh lib/libsaker_core.a
+
+      - name: C & Swift Static Analysis Gate (-Wall -Wextra -Werror + Zero Crash Patterns)
         run: |
           clang -Wall -Wextra -Werror -fsyntax-only -ISources/CMPV/include Sources/CMPV/mpv_bridge.c
+          clang -Wall -Wextra -Werror -fsyntax-only -ISources/CSakerCore/include Sources/CSakerCore/shim.c
           if grep -rnE 'fatalError\(|try!|as!' Sources/SakerMac/; then
             echo "::error::Forbidden crash-prone pattern (fatalError / try! / as!) found in Sources/SakerMac/"
             exit 1
           fi
           echo "Static analysis gate PASSED (0 C warnings, 0 forbidden Swift crash patterns)."
 
-      - name: Install Homebrew mpv & dylibbundler (self-contained Frameworks + E2E test runtime)
+      - name: Install Homebrew mpv & dylibbundler
         run: brew install mpv dylibbundler
 
-      - name: Generate Real 1080p MP4 + SRT E2E Regression Fixture
+      - name: Generate Real 1080p MP4/SRT & 96kHz FLAC/LRC E2E Fixtures
         run: |
           ffmpeg -y -f lavfi -i testsrc2=size=1920x1080:rate=24:duration=2 \
             -f lavfi -i sine=frequency=440:duration=2 \
             -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest /tmp/saker_e2e_test.mp4
           printf "1\n00:00:00,100 --> 00:00:01,800\nSaker macOS E2E Test Line 1\nSecond Subtitle Line 2\n" > /tmp/saker_e2e_test.srt
-          ls -lh /tmp/saker_e2e_test.mp4 /tmp/saker_e2e_test.srt
+          ffmpeg -y -f lavfi -i sine=frequency=440:sample_rate=96000:duration=2 \
+            -c:a flac -sample_fmt s32 /tmp/saker_e2e_96k.flac
+          printf "[00:00.10]Pure-Rust NEON Audio\n[00:00.10]纯 Rust NEON 无损音频\n" > /tmp/saker_e2e_96k.lrc
+          ls -lh /tmp/saker_e2e_test.mp4 /tmp/saker_e2e_96k.flac /tmp/saker_e2e_96k.lrc
 
-      - name: Run Full Regression Suite (Unit + Button Torture + Live libmpv 1080p Decode E2E)
+      - name: Run Full Hybrid Regression Suite (Button Torture + Live libmpv 1080p + Live Rust NEON 96kHz FLAC)
         run: |
           set +e
           set -o pipefail
@@ -53,20 +79,21 @@ jobs:
             exit "$rc"
           fi
 
-      - name: Build Apple Silicon Saker.app & DMG
+      - name: Build Apple Silicon Hybrid Saker.app & DMG
         run: |
           chmod +x scripts/build-macos.sh
           ./scripts/build-macos.sh 1.5.0
           file dist/Saker.app/Contents/MacOS/Saker
           ls -lh dist/Saker-1.5.0-macos-arm64.dmg
 
-      - name: Post-Build DMG & Bundle Verification Gate
+      - name: Post-Build DMG & Pure-Rust Static Linkage Verification Gate
         run: |
           MOUNT_DIR="$(hdiutil attach dist/Saker-1.5.0-macos-arm64.dmg -nobrowse | awk '/\/Volumes\// {print substr($0, index($0, "/Volumes/"))}')"
           echo "Mounted DMG at: $MOUNT_DIR"
           test -x "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker"
           test -f "$MOUNT_DIR/Saker.app/Contents/Resources/Saker.icns"
           test -f "$MOUNT_DIR/Saker.app/Contents/Frameworks/libmpv.2.dylib"
+          nm "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker" | grep -q "saker_core_audio_create"
           if otool -L "$MOUNT_DIR/Saker.app/Contents/Frameworks/libmpv.2.dylib" | grep -q "/opt/homebrew"; then
             echo "::error::Unbundled /opt/homebrew reference inside DMG!"
             hdiutil detach "$MOUNT_DIR" -force
@@ -74,9 +101,9 @@ jobs:
           fi
           file "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker" | grep -q "arm64"
           hdiutil detach "$MOUNT_DIR"
-          echo "DMG Mount & Self-Contained Apple Silicon Verification PASSED!"
+          echo "Hybrid Rust+Swift DMG Verification PASSED!"
 
-      - name: Upload macOS Apple Silicon DMG artifact
+      - name: Upload macOS Apple Silicon Hybrid DMG artifact
         uses: actions/upload-artifact@v4
         with:
           name: Saker-macos-native-arm64-dmg

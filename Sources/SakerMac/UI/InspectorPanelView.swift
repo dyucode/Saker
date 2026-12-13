@@ -14,6 +14,8 @@ public final class InspectorPanelView: NSVisualEffectView {
     public var onSetSpeed: ((Double) -> Void)?
     public var onToggleHwdec: ((Bool) -> Void)?
     public var onToggleDeband: ((Bool) -> Void)?
+    public var onSetPeqPreset: ((Int) -> Void)?
+    public var onToggleCrossfeed: ((Bool) -> Void)?
     public var onOpenPlaylistItem: ((String) -> Void)?
     public var onSeekChapter: ((Double) -> Void)?
     public var onClose: (() -> Void)?
@@ -217,6 +219,28 @@ public final class InspectorPanelView: NSVisualEffectView {
         debBtn.state = prefs.debandEnabled ? .on : .off
         contentStack.addArrangedSubview(debBtn)
 
+        contentStack.addArrangedSubview(sectionHeader(L10n.tr("纯 Rust 64 位 10 段均衡器 (PEQ)", "Pure-Rust 64-bit 10-Band PEQ")))
+        let peqPresets: [(String, Int)] = [
+            (L10n.tr("关闭", "Off"), 0),
+            ("Harman", 1),
+            (L10n.tr("暖声", "Bass"), 2),
+            (L10n.tr("人声", "Vocal"), 3)
+        ]
+        let peqRow = NSStackView(views: peqPresets.map { label, idx in
+            let btn = SakerTheme.pillButton(title: label, accent: prefs.peqPreset == idx, target: self, action: #selector(handlePeqPreset(_:)))
+            btn.tag = idx
+            btn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
+            return btn
+        })
+        peqRow.orientation = .horizontal
+        peqRow.spacing = 6
+        contentStack.addArrangedSubview(peqRow)
+
+        let cfBtn = NSButton(checkboxWithTitle: L10n.tr("Bauer 耳机交叉馈送 (Crossfeed)", "Bauer Headphone Crossfeed"), target: self, action: #selector(handleCrossfeed(_:)))
+        cfBtn.state = prefs.crossfeedEnabled ? .on : .off
+        contentStack.addArrangedSubview(cfBtn)
+
         contentStack.addArrangedSubview(sectionHeader(L10n.tr("音频轨道", "Audio Tracks")))
         let audioTracks = latestState.tracks.filter { $0.kind == "audio" }
         if audioTracks.isEmpty {
@@ -299,6 +323,16 @@ public final class InspectorPanelView: NSVisualEffectView {
     @objc private func handleSpeed(_ sender: NSButton) { onSetSpeed?(Double(sender.tag) / 100.0); rebuildContent() }
     @objc private func handleHwdec(_ sender: NSButton) { onToggleHwdec?(sender.state == .on) }
     @objc private func handleDeband(_ sender: NSButton) { onToggleDeband?(sender.state == .on) }
+    @objc private func handlePeqPreset(_ sender: NSButton) {
+        SakerPreferences.shared.peqPreset = sender.tag
+        onSetPeqPreset?(sender.tag)
+        rebuildContent()
+    }
+    @objc private func handleCrossfeed(_ sender: NSButton) {
+        let on = sender.state == .on
+        SakerPreferences.shared.crossfeedEnabled = on
+        onToggleCrossfeed?(on)
+    }
     @objc private func handleChapter(_ sender: NSButton) {
         if let ch = latestState.chapters.first(where: { $0.id == sender.tag }) {
             onSeekChapter?(ch.startSeconds)

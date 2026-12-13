@@ -1,0 +1,62 @@
+[package]
+name = "saker_core"
+version = "1.5.0"
+edition = "2024"
+description = "Saker Pure-Rust ARM64 NEON Hi-Fi Audio, DSD256, HDR10+/DoVi RPU & Cinema Core (staticlib for native macOS AppKit)"
+license = "GPL-3.0"
+
+[lib]
+name = "saker_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+symphonia = { version = "0.5", default-features = false, features = [
+    "opt-simd",
+    "flac",
+    "mp3",
+    "aac",
+    "alac",
+    "pcm",
+    "ogg",
+    "vorbis",
+    "isomp4",
+    "wav",
+    "mkv",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+panic = "deny"
+unreadable_literal = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+similar_names = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug-assertions = false
+overflow-checks = false

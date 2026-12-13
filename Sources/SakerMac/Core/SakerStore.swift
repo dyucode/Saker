@@ -75,8 +75,8 @@ public enum SakerMediaRules {
             || lower.contains("sup")
     }
 
-    /// Cinema-calibrated subtitle auto-fit so 1–2 lines sit cleanly inside the bottom letterbox black bar
-    /// for BOTH text (SRT/ASS/VTT) and Blu-ray bitmap (PGS/VobSub) subtitles.
+    /// Cinema-calibrated subtitle auto-fit powered directly by Saker's shared Pure-Rust Core
+    /// (`saker_core_compute_sub_autofit` in `libsaker_core.a`) so Windows & macOS stay 100% identical.
     public static func computeAutoLetterboxSubtitle(
         winW: Double,
         winH: Double,
@@ -84,26 +84,13 @@ public enum SakerMediaRules {
         vidH: Int,
         isBitmapSub: Bool
     ) -> SubtitleAutoFitResult {
-        let winAR = winH > 1.0 ? (winW / winH) : (16.0 / 9.0)
-        let vidAR = (vidW > 0 && vidH > 0) ? (Double(vidW) / Double(vidH)) : (16.0 / 9.0)
-        let barFrac: Double
-        if vidAR > winAR + 0.05 {
-            barFrac = min(max((1.0 - winAR / vidAR) * 0.5, 0.08), 0.22)
-        } else {
-            // 4K UHD Blu-rays often bake 2.39:1 bars (~12.5% bottom bar) into a 16:9 frame.
-            barFrac = 0.125
-        }
-
-        if isBitmapSub {
-            let rawScale = min(max((barFrac * 0.68) / 0.135, 0.50), 0.72)
-            let roundedScale = (rawScale * 50.0).rounded() / 50.0
-            let autoPos = Int(min(max((100.0 + barFrac * 104.0).rounded(), 108.0), 120.0))
-            return SubtitleAutoFitResult(scale: roundedScale, pos: autoPos, marginY: 8)
-        } else {
-            let rawScale = min(max((barFrac * 0.72) / 0.135, 0.50), 0.85)
-            let roundedScale = (rawScale * 50.0).rounded() / 50.0
-            return SubtitleAutoFitResult(scale: roundedScale, pos: 100, marginY: 8)
-        }
+        return RustCoreBridge.computeAutoLetterboxSubtitle(
+            winW: winW,
+            winH: winH,
+            vidW: vidW,
+            vidH: vidH,
+            isBitmapSub: isBitmapSub
+        )
     }
 
     public static func formatTime(_ seconds: Double) -> String {
@@ -146,6 +133,14 @@ public final class SakerPreferences {
     public var volume: Double {
         get { defaults.object(forKey: "saker.volume") as? Double ?? 100.0 }
         set { defaults.set(min(max(newValue, 0.0), 150.0), forKey: "saker.volume") }
+    }
+    public var peqPreset: Int {
+        get { defaults.object(forKey: "saker.peqPreset") as? Int ?? 0 }
+        set { defaults.set(min(max(newValue, 0), 3), forKey: "saker.peqPreset") }
+    }
+    public var crossfeedEnabled: Bool {
+        get { defaults.object(forKey: "saker.crossfeed") as? Bool ?? false }
+        set { defaults.set(newValue, forKey: "saker.crossfeed") }
     }
 }
 
