@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="330" viewBox="0 0 1080 330" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1080" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B0F17"/>
+      <stop offset="55%" stop-color="#0E1420"/>
+      <stop offset="100%" stop-color="#080B11"/>
+    </linearGradient>
+    <radialGradient id="amberGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(150 90) rotate(25) scale(340 220)">
+      <stop offset="0%" stop-color="#FFB547" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFB547" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="emeraldGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(880 240) rotate(-15) scale(360 200)">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="iconGrad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#192130"/>
+      <stop offset="100%" stop-color="#0E131D"/>
+    </linearGradient>
+    <linearGradient id="barSaker" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="barOther" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F87171"/>
+      <stop offset="100%" stop-color="#EF4444"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="1" y="1" width="1078" height="328" rx="20" fill="url(#bgGrad)" stroke="#232B3B" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1078" height="328" rx="20" fill="url(#amberGlow)"/>
+  <rect x="1" y="1" width="1078" height="328" rx="20" fill="url(#emeraldGlow)"/>
+
+  <!-- Left Brand Column -->
+  <g transform="translate(46, 42)">
+    <!-- Falcon Mark -->
+    <rect x="0" y="0" width="60" height="60" rx="15" fill="url(#iconGrad)" stroke="#2B3548" stroke-width="1.5"/>
+    <path d="M18 14L46 30L25 36L18 48L21 31L18 14Z" fill="#FFB547"/>
+    <path d="M21 31L46 30L25 36L21 31Z" fill="#FFD28A"/>
+
+    <!-- Evergreen Title (ZERO version number!) -->
+    <text x="78" y="34" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="38" font-weight="800" letter-spacing="-0.5">Saker</text>
+    <text x="78" y="56" fill="#FFB547" font-family="'Cascadia Mono', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="12" font-weight="700" letter-spacing="0.8">NATIVE RUST CINEMA &amp; HI-FI PLAYER</text>
+
+    <!-- Core Value Headline -->
+    <text x="0" y="104" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="700">Featherlight 8K HDR &amp; Dolby Atmos</text>
+    <text x="0" y="132" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5">Silky 8K60 200+ Mbps playback even on low-spec laptops.</text>
+    <text x="0" y="154" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5">Full HDR10 / HLG / HDR10+ / Dolby Vision &amp; spatial audio bitstream.</text>
+
+    <!-- Format & Platform Pills -->
+    <g transform="translate(0, 178)">
+      <rect x="0" y="0" width="118" height="28" rx="14" fill="#34D399" fill-opacity="0.14" stroke="#34D399" stroke-opacity="0.45"/>
+      <text x="59" y="18.5" text-anchor="middle" fill="#34D399" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="700">8K60 200+ Mbps</text>
+
+      <rect x="126" y="0" width="154" height="28" rx="14" fill="#FFB547" fill-opacity="0.14" stroke="#FFB547" stroke-opacity="0.45"/>
+      <text x="203" y="18.5" text-anchor="middle" fill="#FFB547" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="700">HDR10+ · HLG · DoVi</text>
+
+      <rect x="288" y="0" width="176" height="28" rx="14" fill="#38BDF8" fill-opacity="0.14" stroke="#38BDF8" stroke-opacity="0.45"/>
+      <text x="376" y="18.5" text-anchor="middle" fill="#38BDF8" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="700">Atmos · TrueHD · DTS:X</text>
+    </g>
+
+    <g transform="translate(0, 216)">
+      <rect x="0" y="0" width="464" height="28" rx="14" fill="#151C28" stroke="#283244"/>
+      <text x="232" y="18.5" text-anchor="middle" fill="#CBD5E1" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="600">Windows x64 · Windows ARM64 · macOS Apple Silicon · 100% Ad-Free</text>
+    </g>
+  </g>
+
+  <!-- Right Live Telemetry Benchmark Card -->
+  <g transform="translate(566, 36)">
+    <rect x="0" y="0" width="468" height="258" rx="16" fill="#111723" stroke="#263145" stroke-width="1.5"/>
+    <text x="22" y="30" fill="#FFB547" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="700">REAL HARDWARE BENCHMARK · ZERO BLOAT</text>
+    <line x1="22" y1="42" x2="446" y2="42" stroke="#1E2738"/>
+
+    <!-- Metric 1: 8K60 200 Mbps CPU -->
+    <text x="22" y="68" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700">8K60 10-bit HEVC HDR10 (200.5 Mbps) — CPU Load</text>
+    <text x="22" y="90" fill="#34D399" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="700">Saker</text>
+    <rect x="112" y="79" width="12" height="13" rx="4" fill="url(#barSaker)"/>
+    <text x="132" y="90" fill="#34D399" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="700">0.85% CPU · 647 MB RAM (75× lower)</text>
+
+    <text x="22" y="112" fill="#94A3B8" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5">Legacy Win32</text>
+    <rect x="112" y="101" width="220" height="13" rx="4" fill="url(#barOther)" fill-opacity="0.8"/>
+    <text x="340" y="112" fill="#FCA5A5" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5">63.6% · 4.09 GB</text>
+
+    <line x1="22" y1="128" x2="446" y2="128" stroke="#1E2738"/>
+
+    <!-- Metric 2: Low-Spec 4-Core 4K Remux -->
+    <text x="22" y="152" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700">Low-Spec 4-Core Laptop — 71 GB 4K HDR Remux</text>
+    <text x="22" y="174" fill="#34D399" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="700">Saker</text>
+    <rect x="112" y="163" width="24" height="13" rx="4" fill="url(#barSaker)"/>
+    <text x="144" y="174" fill="#34D399" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5" font-weight="700">2.80% CPU · 0.0% Idle UI</text>
+
+    <text x="22" y="196" fill="#94A3B8" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5">Legacy Win32</text>
+    <rect x="112" y="185" width="168" height="13" rx="4" fill="url(#barOther)" fill-opacity="0.8"/>
+    <text x="288" y="196" fill="#FCA5A5" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5">20.68% CPU</text>
+
+    <line x1="22" y1="212" x2="446" y2="212" stroke="#1E2738"/>
+
+    <!-- Metric 3: Hi-Res FLAC -->
+    <text x="22" y="238" fill="#CBD5E1" font-family="'Cascadia Mono', Consolas, monospace" font-size="11.5">Hi-Res 96kHz/24-bit FLAC: <tspan fill="#34D399" font-weight="700">0.087% CPU</tspan> (AVX2 / NEON)</text>
+  </g>
+</svg>
