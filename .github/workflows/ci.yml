@@ -20,7 +20,16 @@ jobs:
           sw_vers
           swift --version
 
-      - name: Run Swift Unit Tests
+      - name: Static Analysis Gate (C -Wall -Wextra -Werror + Swift Safety Audit)
+        run: |
+          clang -Wall -Wextra -Werror -fsyntax-only -ISources/CMPV/include Sources/CMPV/mpv_bridge.c
+          if grep -rnE 'fatalError\(|try!|as!' Sources/SakerMac/; then
+            echo "::error::Forbidden crash-prone pattern (fatalError / try! / as!) found in Sources/SakerMac/"
+            exit 1
+          fi
+          echo "Static analysis gate PASSED (0 C warnings, 0 forbidden Swift crash patterns)."
+
+      - name: Run Automated Button-by-Button & Unit XCTest Suite
         run: swift test
 
       - name: Install Homebrew mpv & dylibbundler (self-contained Frameworks)

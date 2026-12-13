@@ -28,7 +28,7 @@ public final class WelcomeWindowController: NSWindowController {
     }
 
     required init?(coder: NSCoder) {
-        fatalError("init(coder:) not supported")
+        return nil
     }
 
     private func buildUI() {
@@ -222,6 +222,7 @@ private final class RecentRowButton: NSView {
     private let path: String
     private let onClick: (String) -> Void
     private var tracking: NSTrackingArea?
+    private var isHovered = false
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -231,14 +232,28 @@ private final class RecentRowButton: NSView {
         tracking = area
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil && isHovered {
+            isHovered = false
+            NSCursor.pop()
+        }
+    }
+
     override func mouseEntered(with event: NSEvent) {
         layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.12).cgColor
-        NSCursor.pointingHand.push()
+        if !isHovered {
+            isHovered = true
+            NSCursor.pointingHand.push()
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
         layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.05).cgColor
-        NSCursor.pop()
+        if isHovered {
+            isHovered = false
+            NSCursor.pop()
+        }
     }
 
     init(item: HistoryItem, onClick: @escaping (String) -> Void) {
@@ -285,7 +300,7 @@ private final class RecentRowButton: NSView {
         ])
     }
 
-    required init?(coder: NSCoder) { fatalError() }
+    required init?(coder: NSCoder) { return nil }
 
     override func mouseDown(with event: NSEvent) {
         onClick(path)

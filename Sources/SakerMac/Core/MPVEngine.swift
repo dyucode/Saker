@@ -82,6 +82,7 @@ public final class MPVEngine {
     }
 
     private let lifecycleLock = NSLock()
+    private let queryQueue = DispatchQueue(label: "saker.mpv.query", qos: .userInitiated)
     private var eventThread: Thread?
     private var shuttingDown = false
     private var lastReportedTime: Double = -1.0
@@ -222,7 +223,7 @@ public final class MPVEngine {
         guard let h = currentHandle() else { return }
         _ = name.withCString { n in
             value.withCString { v in
-                saker_mpv_set_property_string(h, n, v)
+                saker_mpv_set_property_string_async(h, n, v)
             }
         }
     }
@@ -230,21 +231,21 @@ public final class MPVEngine {
     public func setPropertyDouble(_ name: String, _ value: Double) {
         guard let h = currentHandle() else { return }
         _ = name.withCString { n in
-            saker_mpv_set_property_double(h, n, value)
+            saker_mpv_set_property_double_async(h, n, value)
         }
     }
 
     public func setPropertyInt(_ name: String, _ value: Int64) {
         guard let h = currentHandle() else { return }
         _ = name.withCString { n in
-            saker_mpv_set_property_int64(h, n, value)
+            saker_mpv_set_property_int64_async(h, n, value)
         }
     }
 
     public func setPropertyFlag(_ name: String, _ value: Bool) {
         guard let h = currentHandle() else { return }
         _ = name.withCString { n in
-            saker_mpv_set_property_flag(h, n, value ? 1 : 0)
+            saker_mpv_set_property_flag_async(h, n, value ? 1 : 0)
         }
     }
 
@@ -376,23 +377,46 @@ public final class MPVEngine {
 
     public func selectAudioTrack(_ id: Int64) {
         setPropertyString("aid", id <= 0 ? "no" : "\(id)")
-        refreshTracksAndChapters()
+        refreshTracksAndChaptersAsync()
     }
 
     public func selectSubtitleTrack(_ id: Int64, winW: Double = 1920, winH: Double = 1080) {
         setPropertyString("sid", id <= 0 ? "no" : "\(id)")
-        refreshTracksAndChapters()
-        if SakerPreferences.shared.subAutoFit {
-            applyAutoSubtitleFit(winW: winW, winH: winH)
+        queryQueue.async { [weak self] in
+            guard let self else { return }
+            self.refreshTracksAndChapters()
+            if SakerPreferences.shared.subAutoFit {
+                _ = self.applyAutoSubtitleFit(winW: winW, winH: winH)
+            }
+            let snap = self.state
+            DispatchQueue.main.async {
+                self.delegate?.mpvEngineDidUpdateState(self, state: snap)
+            }
         }
     }
 
     public func addSubtitleFile(_ path: String, winW: Double = 1920, winH: Double = 1080) {
         command(["sub-add", path, "select"])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.refreshTracksAndChapters()
+        queryQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            self.refreshTracksAndChapters()
             if SakerPreferences.shared.subAutoFit {
-                self?.applyAutoSubtitleFit(winW: winW, winH: winH)
+                _ = self.applyAutoSubtitleFit(winW: winW, winH: winH)
+            }
+            let snap = self.state
+            DispatchQueue.main.async {
+                self.delegate?.mpvEngineDidUpdateState(self, state: snap)
+            }
+        }
+    }
+
+    public func refreshTracksAndChaptersAsync() {
+        queryQueue.async { [weak self] in
+            guard let self else { return }
+            self.refreshTracksAndChapters()
+            let snap = self.state
+            DispatchQueue.main.async {
+                self.delegate?.mpvEngineDidUpdateState(self, state: snap)
             }
         }
     }

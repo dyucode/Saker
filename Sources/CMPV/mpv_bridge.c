@@ -16,8 +16,7 @@ typedef mpv_event *(*fn_mpv_wait_event)(mpv_handle *, double);
 typedef void (*fn_mpv_free)(void *);
 typedef const char *(*fn_mpv_error_string)(int);
 typedef int (*fn_mpv_set_option_string)(mpv_handle *, const char *, const char *);
-typedef int (*fn_mpv_set_property)(mpv_handle *, const char *, mpv_format, void *);
-typedef int (*fn_mpv_set_property_string)(mpv_handle *, const char *, const char *);
+typedef int (*fn_mpv_set_property_async)(mpv_handle *, uint64_t, const char *, mpv_format, void *);
 typedef int (*fn_mpv_get_property)(mpv_handle *, const char *, mpv_format, void *);
 typedef char *(*fn_mpv_get_property_string)(mpv_handle *, const char *);
 typedef int (*fn_mpv_observe_property)(mpv_handle *, uint64_t, const char *, mpv_format);
@@ -39,8 +38,7 @@ static fn_mpv_wait_event p_wait_event = NULL;
 static fn_mpv_free p_free = NULL;
 static fn_mpv_error_string p_error_string = NULL;
 static fn_mpv_set_option_string p_set_option_string = NULL;
-static fn_mpv_set_property p_set_property = NULL;
-static fn_mpv_set_property_string p_set_property_string = NULL;
+static fn_mpv_set_property_async p_set_property_async = NULL;
 static fn_mpv_get_property p_get_property = NULL;
 static fn_mpv_get_property_string p_get_property_string = NULL;
 static fn_mpv_observe_property p_observe_property = NULL;
@@ -127,8 +125,7 @@ bool saker_mpv_load(const char *preferred_path, char *err_buf, size_t err_buf_le
     LOAD_SYM(p_free, "mpv_free");
     LOAD_SYM(p_error_string, "mpv_error_string");
     LOAD_SYM(p_set_option_string, "mpv_set_option_string");
-    LOAD_SYM(p_set_property, "mpv_set_property");
-    LOAD_SYM(p_set_property_string, "mpv_set_property_string");
+    LOAD_SYM(p_set_property_async, "mpv_set_property_async");
     LOAD_SYM(p_get_property, "mpv_get_property");
     LOAD_SYM(p_get_property_string, "mpv_get_property_string");
     LOAD_SYM(p_observe_property, "mpv_observe_property");
@@ -157,17 +154,19 @@ const char *saker_mpv_error_string(int error) { return p_error_string ? p_error_
 int saker_mpv_set_option_string(mpv_handle *ctx, const char *name, const char *data) {
     return p_set_option_string ? p_set_option_string(ctx, name, data) : -1;
 }
-int saker_mpv_set_property_string(mpv_handle *ctx, const char *name, const char *data) {
-    return p_set_property_string ? p_set_property_string(ctx, name, data) : -1;
+int saker_mpv_set_property_string_async(mpv_handle *ctx, const char *name, const char *data) {
+    if (!p_set_property_async || !ctx || !name || !data) return -1;
+    const char *val = data;
+    return p_set_property_async(ctx, 0, name, MPV_FORMAT_STRING, (void *)&val);
 }
-int saker_mpv_set_property_double(mpv_handle *ctx, const char *name, double value) {
-    return p_set_property ? p_set_property(ctx, name, MPV_FORMAT_DOUBLE, &value) : -1;
+int saker_mpv_set_property_double_async(mpv_handle *ctx, const char *name, double value) {
+    return (p_set_property_async && ctx && name) ? p_set_property_async(ctx, 0, name, MPV_FORMAT_DOUBLE, &value) : -1;
 }
-int saker_mpv_set_property_int64(mpv_handle *ctx, const char *name, int64_t value) {
-    return p_set_property ? p_set_property(ctx, name, MPV_FORMAT_INT64, &value) : -1;
+int saker_mpv_set_property_int64_async(mpv_handle *ctx, const char *name, int64_t value) {
+    return (p_set_property_async && ctx && name) ? p_set_property_async(ctx, 0, name, MPV_FORMAT_INT64, &value) : -1;
 }
-int saker_mpv_set_property_flag(mpv_handle *ctx, const char *name, int value) {
-    return p_set_property ? p_set_property(ctx, name, MPV_FORMAT_FLAG, &value) : -1;
+int saker_mpv_set_property_flag_async(mpv_handle *ctx, const char *name, int value) {
+    return (p_set_property_async && ctx && name) ? p_set_property_async(ctx, 0, name, MPV_FORMAT_FLAG, &value) : -1;
 }
 
 char *saker_mpv_get_property_string(mpv_handle *ctx, const char *name) {

@@ -59,7 +59,7 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     }
 
     required init?(coder: NSCoder) {
-        fatalError("init(coder:) not supported")
+        return nil
     }
 
     deinit {
@@ -405,11 +405,14 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         audioFallbackIcon.isHidden = false
         guard !path.contains("://") else { return }
         let url = URL(fileURLWithPath: path)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        Task { [weak self] in
             let asset = AVURLAsset(url: url)
-            let items = asset.commonMetadata.filter { $0.commonKey == .commonKeyArtwork }
-            if let data = items.first?.dataValue, let img = NSImage(data: data) {
-                DispatchQueue.main.async {
+            guard let metadata = try? await asset.load(.commonMetadata) else { return }
+            let items = metadata.filter { $0.commonKey == .commonKeyArtwork }
+            if let item = items.first,
+               let data = try? await item.load(.dataValue),
+               let img = NSImage(data: data) {
+                await MainActor.run {
                     guard let self, self.engine?.state.filePath == path else { return }
                     self.audioArtworkView.image = img
                     self.audioArtworkView.isHidden = false
@@ -435,16 +438,25 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             playlistPaths = [path]
             return
         }
+        playlistPaths = [path]
         let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
         let isAudio = SakerMediaRules.isAudioPath(path)
-        guard let entries = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
-            playlistPaths = [path]
-            return
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let entries = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+                return
+            }
+            let sorted = entries
+                .map(\.path)
+                .filter { isAudio ? SakerMediaRules.isAudioPath($0) : SakerMediaRules.isVideoPath($0) }
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            DispatchQueue.main.async {
+                guard let self, self.engine?.state.filePath == path else { return }
+                self.playlistPaths = sorted.isEmpty ? [path] : sorted
+                if !self.inspectorPanel.isHidden {
+                    self.inspectorPanel.update(state: self.engine?.state ?? PlaybackState(), playlist: self.playlistPaths)
+                }
+            }
         }
-        playlistPaths = entries
-            .map(\.path)
-            .filter { isAudio ? SakerMediaRules.isAudioPath($0) : SakerMediaRules.isVideoPath($0) }
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     private func handleDroppedURLs(_ urls: [URL]) {
@@ -510,6 +522,10 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
 
     public func togglePiP() {
         guard let win = window else { return }
+        if win.styleMask.contains(.fullScreen) {
+            showOSD("Exit Fullscreen to use Picture in Picture")
+            return
+        }
         isPiP.toggle()
         if isPiP {
             savedNormalFrame = win.frame

@@ -12,8 +12,8 @@ public final class FloatingOSCView: NSVisualEffectView {
     public var onTogglePiP: (() -> Void)?
     public var onToggleFullscreen: (() -> Void)?
 
-    private var playPauseBtn: NSButton!
-    private var muteBtn: NSButton!
+    private var playPauseBtn: NSButton = NSButton()
+    private var muteBtn: NSButton = NSButton()
     private var volumeSlider = SakerScrubBar()
     private var progressSlider = SakerScrubBar()
     private let elapsedLabel = NSTextField(labelWithString: "00:00")

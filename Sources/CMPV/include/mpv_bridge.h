@@ -105,10 +105,10 @@ void saker_mpv_free(void *data);
 const char *saker_mpv_error_string(int error);
 
 int saker_mpv_set_option_string(mpv_handle *ctx, const char *name, const char *data);
-int saker_mpv_set_property_string(mpv_handle *ctx, const char *name, const char *data);
-int saker_mpv_set_property_double(mpv_handle *ctx, const char *name, double value);
-int saker_mpv_set_property_int64(mpv_handle *ctx, const char *name, int64_t value);
-int saker_mpv_set_property_flag(mpv_handle *ctx, const char *name, int value);
+int saker_mpv_set_property_string_async(mpv_handle *ctx, const char *name, const char *data);
+int saker_mpv_set_property_double_async(mpv_handle *ctx, const char *name, double value);
+int saker_mpv_set_property_int64_async(mpv_handle *ctx, const char *name, int64_t value);
+int saker_mpv_set_property_flag_async(mpv_handle *ctx, const char *name, int value);
 
 char *saker_mpv_get_property_string(mpv_handle *ctx, const char *name);
 int saker_mpv_get_property_double(mpv_handle *ctx, const char *name, double *out_val);

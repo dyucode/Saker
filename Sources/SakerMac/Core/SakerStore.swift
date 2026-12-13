@@ -152,6 +152,7 @@ public final class SakerPreferences {
 public final class HistoryStore {
     public static let shared = HistoryStore()
     private let fileURL: URL
+    private let ioQueue = DispatchQueue(label: "saker.history.io", qos: .utility)
     public private(set) var items: [HistoryItem] = []
 
     private init() {
@@ -205,8 +206,12 @@ public final class HistoryStore {
     }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(items) {
-            try? data.write(to: fileURL, options: .atomic)
+        let snapshot = items
+        let url = fileURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 }
