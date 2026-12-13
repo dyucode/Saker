@@ -220,6 +220,7 @@ unsafe extern "C" {
 }
 
 /// Codec parameter sets required to initialize Apple Silicon `VideoToolbox`.
+#[derive(Clone, Copy)]
 pub enum VtCodecConfig<'a> {
     H264 {
         sps: &'a [u8],
@@ -466,7 +467,7 @@ impl VtHardwareDecoder {
         })
     }
 
-    /// Submits a 4-byte length-prefixed AVCC/HVCC access unit to Apple Silicon VideoToolbox.
+    /// Submits a 4-byte length-prefixed AVCC/HVCC access unit to Apple Silicon `VideoToolbox`.
     pub fn decode_avcc_frame(&self, avcc_payload: &[u8], pts_secs: f64) -> Result<(), String> {
         if avcc_payload.is_empty() {
             return Ok(());
@@ -588,7 +589,7 @@ mod tests {
 
     /// Real Apple Silicon hardware test (`macos-15`): creates a live `VTDecompressionSession`
     /// with Metal + `IOSurface` zero-copy attributes from valid 16x16 H.264 Baseline SPS/PPS,
-    /// decodes a real IDR slice, and verifies that VideoToolbox outputs a zero-copy `IOSurface`
+    /// decodes a real IDR slice, and verifies that `VideoToolbox` outputs a zero-copy `IOSurface`
     /// `CVPixelBuffer` (`width == 16`, `height == 16`, `has_iosurface == true`).
     #[test]
     fn test_macos_videotoolbox_hw_h264_zero_copy_iosurface_decode() -> Result<(), String> {
