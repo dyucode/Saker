@@ -1841,23 +1841,30 @@ fn parse_mkv_audio_element(a: &[u8]) -> (u32, u32) {
 }
 
 fn normalize_mkv_audio_codec(codec_id: &str) -> String {
-    if codec_id.contains("FLAC") {
+    let up = codec_id.to_ascii_uppercase();
+    if up.contains("TRUEHD") {
+        "truehd"
+    } else if up.contains("DTS") {
+        "dts"
+    } else if up.contains("MLP") {
+        "mlp"
+    } else if up.contains("FLAC") {
         "flac"
-    } else if codec_id.contains("AAC") {
+    } else if up.contains("AAC") {
         "aac"
-    } else if codec_id.contains("OPUS") {
+    } else if up.contains("OPUS") {
         "opus"
-    } else if codec_id.contains("VORBIS") {
+    } else if up.contains("VORBIS") {
         "vorbis"
-    } else if codec_id.contains("EAC3") {
+    } else if up.contains("EAC3") {
         "eac3"
-    } else if codec_id.contains("AC3") {
+    } else if up.contains("AC3") {
         "ac3"
-    } else if codec_id.contains("MP3") || codec_id.contains("MPEG/L3") {
+    } else if up.contains("MP3") || up.contains("MPEG/L3") {
         "mp3"
-    } else if codec_id.contains("ALAC") {
+    } else if up.contains("ALAC") {
         "alac"
-    } else if codec_id.contains("PCM") {
+    } else if up.contains("PCM") {
         "pcm"
     } else {
         "audio"
@@ -2309,11 +2316,13 @@ fn enqueue_mkv_block(
 }
 
 #[inline]
-fn is_mf_unsupported_cinema_audio(codec_lower: &str) -> bool {
-    matches!(codec_lower, "dts" | "truehd" | "mlp" | "vorbis")
-        || codec_lower.contains("dts")
-        || codec_lower.contains("truehd")
-        || codec_lower.contains("mlp")
+fn is_mf_unsupported_cinema_audio(codec: &str) -> bool {
+    let low = codec.to_ascii_lowercase();
+    matches!(low.as_str(), "dts" | "truehd" | "mlp" | "vorbis")
+        || low.contains("dts")
+        || low.contains("truehd")
+        || low.contains("mlp")
+        || low.contains("vorbis")
 }
 
 /// Extracted HDR10 Static Metadata (`MaxCLL`, `MaxFALL`, Mastering Display Luminance) for
@@ -2819,6 +2828,12 @@ mod tests {
         let nas_pure_mp4 = r"\\192.168.0.99\Movie\E04 (high).mp4";
         if Path::new(nas_pure_mp4).exists() && probe_container_requires_full_compat(nas_pure_mp4) {
             return Err("NAS E04 (high).mp4 without subtitles must stay on pure-Rust fast-lane!");
+        }
+        // Regression guard (#1): 87 GB 55-stream Blu-ray Remux (TrueHD 7.1 Atmos + DTS-HD MA)
+        // MUST route to MpvEngine so it never plays silently on Windows Media Foundation!
+        let nas_forrest = r"\\192.168.0.99\Movie\Forrest.Gump.1994.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT\Forrest.Gump.1994.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT.mkv";
+        if Path::new(nas_forrest).exists() && !probe_container_requires_full_compat(nas_forrest) {
+            return Err("Forrest Gump 55-stream TrueHD Atmos Remux MUST route to MpvEngine!");
         }
         Ok(())
     }

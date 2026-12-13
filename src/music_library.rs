@@ -354,6 +354,39 @@ mod tests {
         {
             return Err("smart filter classification mismatch");
         }
+        // Regression guard (#10): Lossless/DSD smart filter MUST apply BEFORE limit truncation
+        let mut big_lib = Vec::with_capacity(260);
+        for i in 0..250 {
+            big_lib.push(LibraryTrack {
+                path: format!("C:\\Music\\Track_{i:03}.mp3"),
+                title: format!("Track {i:03}"),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                ext: "MP3".into(),
+            });
+        }
+        big_lib.push(tracks[0].clone());
+        big_lib.push(tracks[2].clone());
+        let flac_hits = search_tracks_filtered(&big_lib, "", LibrarySmartFilter::Lossless, 80);
+        if flac_hits.len() != 2 {
+            return Err("Lossless smart filter missed tracks past index 200");
+        }
+        let dsd_only = search_tracks_filtered(&big_lib, "", LibrarySmartFilter::Dsd, 80);
+        if dsd_only.len() != 1 || dsd_only[0].ext != "DSF" {
+            return Err("DSD smart filter missed DSF track past index 200");
+        }
+        // Live NAS scan regression guard (skips cleanly on CI runners without local NAS)
+        let nas_music = r"\\192.168.0.99\Music";
+        if Path::new(nas_music).exists() {
+            let scanned = scan_library_folders(&[nas_music.to_string()]);
+            if scanned.is_empty() {
+                return Err("NAS Music folder returned 0 tracks during live scan");
+            }
+            let lossless = search_tracks_filtered(&scanned, "", LibrarySmartFilter::Lossless, 50);
+            if lossless.is_empty() {
+                return Err("NAS Music lossless filter returned 0 FLAC tracks");
+            }
+        }
         Ok(())
     }
 }

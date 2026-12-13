@@ -2011,7 +2011,9 @@ impl D3d11FlipPresenter {
             //    (`cs_hdr_hist` + `cs_hdr_resolve`) + `ITU-R BT.2390` Hermite Spline + Ordered Dithering!
             // 2. Rotated video (`90°/180°/270°`) or HQ Mode without active hardware VSR: runs optical shader!
             // 3. Hardware RTX VSR / Intel VPE / Fast Zero-Copy SDR: runs native `D3D11VP` directly!
+            let is_hlg_to_hdr10 = stream.color_transfer == "hlg" && self.output_is_hdr10;
             let use_optical_shader = (stream.source_is_hdr_pq && !self.output_is_hdr10)
+                || is_hlg_to_hdr10
                 || self.rotation_quadrant != 0
                 || (hq_mode && self.active_super_res == ActiveSuperResKind::None);
             if use_optical_shader && let Some(ref mut opt) = self.optical {
@@ -2022,7 +2024,10 @@ impl D3d11FlipPresenter {
                 } else {
                     0_u32
                 };
-                let transfer_mode = if stream.source_is_hdr_pq {
+                let transfer_mode = if is_hlg_to_hdr10 {
+                    // Step 1: Convert ARIB STD-B67 HLG -> ST.2084 PQ so HDR10 displays light up natively!
+                    4_u32
+                } else if stream.source_is_hdr_pq {
                     if self.output_is_hdr10 {
                         3_u32
                     } else if stream.color_transfer == "hlg" {

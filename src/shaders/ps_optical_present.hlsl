@@ -17,7 +17,7 @@ cbuffer PresentCB : register(b0) {
     float2 uv_scale;        // Active visible crop ratio (src_w/coded_w, src_h/coded_h)
     float2 uv_max;          // Safe max UV clamped 0.5 texel inside visible crop (zero padding bleed!)
     uint   color_matrix;    // 0 = BT.709, 1 = BT.2020, 2 = BT.601
-    uint   transfer_mode;   // 0 = SDR, 1 = PQ->SDR (BT.2390 Dynamic), 2 = HLG->SDR, 3 = PQ->HDR10
+    uint   transfer_mode;   // 0 = SDR, 1 = PQ->SDR (BT.2390), 2 = HLG->SDR, 3 = PQ->HDR10, 4 = HLG->HDR10 PQ, 5 = DoVi P5 IPTPQc2->HDR10 PQ
     uint   quality_flags;   // bit0 = Catmull-Rom crisp HQ scaling, bit1 = ordered dithering, bit2 = 10-bit P010
     float  sdr_target_nits; // Reference display peak (e.g. 203.0 nits)
 };
@@ -247,6 +247,40 @@ float4 main(PSIn inp) : SV_TARGET {
     } else if (transfer_mode == 3u) {
         // Native HDR10 PQ Pass-Through to 10-bit RGB10A2 HDR10 SwapChain (zero gamut loss!)
         // rgb is already BT.2020 PQ [0..1]
+    } else if (transfer_mode == 4u) {
+        // Step 1: Native ARIB STD-B67 HLG -> BT.2020 Linear (1000 nits ref) -> ST.2084 PQ HDR10!
+        // Lights up Windows HDR10 monitors cleanly for CCTV 4K / NHK / iPhone HLG content!
+        float3 scene = hlg_inv_oetf(rgb);
+        float ys = max(dot(scene, float3(0.2627, 0.6780, 0.0593)), 1e-6);
+        float3 disp_1000 = scene * pow(ys, 0.2); // BT.2100 HLG OOTF (gamma = 1.2)
+        float3 lin_norm = saturate(disp_1000 * 0.1); // 1000 nits / 10000 nits
+        rgb = float3(
+            pq_oetf_scalar(lin_norm.r),
+            pq_oetf_scalar(lin_norm.g),
+            pq_oetf_scalar(lin_norm.b)
+        );
+    } else if (transfer_mode == 5u) {
+        // Step 2: Dolby Vision Profile 5 IPTPQc2 (ICtCp) -> LMS -> BT.2020 Linear -> ST.2084 PQ!
+        // Eliminates the infamous Profile 5 green/purple screen in pure HLSL!
+        float i_ch = y;
+        float ct_ch = cb;
+        float cp_ch = cr;
+        float3 lms_pq = saturate(float3(
+            i_ch + 0.097569 * ct_ch + 0.205226 * cp_ch,
+            i_ch - 0.113880 * ct_ch + 0.133217 * cp_ch,
+            i_ch + 0.032615 * ct_ch - 0.676887 * cp_ch
+        ));
+        float3 lms_lin = pq_eotf(lms_pq);
+        float3 lin_2020 = saturate(float3(
+             3.4366067 * lms_lin.x - 2.5064521 * lms_lin.y + 0.0698454 * lms_lin.z,
+            -0.7913296 * lms_lin.x + 1.9836005 * lms_lin.y - 0.1922709 * lms_lin.z,
+            -0.0259499 * lms_lin.x - 0.0989137 * lms_lin.y + 1.1248636 * lms_lin.z
+        ));
+        rgb = float3(
+            pq_oetf_scalar(lin_2020.r),
+            pq_oetf_scalar(lin_2020.g),
+            pq_oetf_scalar(lin_2020.b)
+        );
     } else if (color_matrix == 1u) {
         // Wide-gamut BT.2020 SDR -> BT.709 SDR
         float3 lin = pow(max(rgb, 0.0), 2.2);
@@ -255,7 +289,7 @@ float4 main(PSIn inp) : SV_TARGET {
 
     // Triangular-PDF Ordered Dithering (eliminates 8-bit sky / dark gradient banding!)
     if ((quality_flags & 2u) != 0u) {
-        float lsb = (transfer_mode == 3u) ? (1.0 / 1023.0) : (1.0 / 255.0);
+        float lsb = (transfer_mode >= 3u) ? (1.0 / 1023.0) : (1.0 / 255.0);
         rgb = saturate(rgb + ign_tpdf_dither(inp.pos.xy) * (0.5 * lsb));
     }
 
