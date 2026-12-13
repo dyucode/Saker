@@ -41,7 +41,17 @@ jobs:
           ls -lh /tmp/saker_e2e_test.mp4 /tmp/saker_e2e_test.srt
 
       - name: Run Full Regression Suite (Unit + Button Torture + Live libmpv 1080p Decode E2E)
-        run: swift test
+        run: |
+          set +e
+          set -o pipefail
+          swift test 2>&1 | tee /tmp/swift_test.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            grep -E '(failed|error:|XCTAssert|Fatal|Test Case.*failed)' /tmp/swift_test.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$rc"
+          fi
 
       - name: Build Apple Silicon Saker.app & DMG
         run: |

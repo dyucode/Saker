@@ -87,7 +87,7 @@ public final class MPVEngine {
     private var shuttingDown = false
     private var lastReportedTime: Double = -1.0
 
-    public init() throws {
+    public init(vo: String = "libmpv", ao: String = "coreaudio") throws {
         var errBuf = [CChar](repeating: 0, count: 512)
         let bundleFrameworks = Bundle.main.privateFrameworksPath.map { "\($0)/libmpv.2.dylib" } ?? ""
         let loaded = bundleFrameworks.withCString { cPath in
@@ -105,8 +105,8 @@ public final class MPVEngine {
 
         // Core IINA-grade macOS Apple Silicon configuration:
         // vo=libmpv renders into our native CAOpenGLLayer with VideoToolbox zero-copy decode.
-        setOption("vo", "libmpv")
-        setOption("ao", "coreaudio")
+        setOption("vo", vo)
+        setOption("ao", ao)
         setOption("hwdec", SakerPreferences.shared.hwdecEnabled ? "videotoolbox" : "no")
         setOption("hwdec-codecs", "all")
         setOption("target-colorspace-hint", "yes")

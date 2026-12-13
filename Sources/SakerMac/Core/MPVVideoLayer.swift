@@ -209,6 +209,7 @@ public final class MPVVideoView: NSView {
     private func setup() {
         wantsLayer = true
         layer = videoLayer
+        layerContentsRedrawPolicy = .duringViewResize
         registerForDraggedTypes([.fileURL])
     }
 

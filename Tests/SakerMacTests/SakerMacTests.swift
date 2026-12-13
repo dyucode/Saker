@@ -170,7 +170,13 @@ final class SakerMacTests: XCTestCase {
             throw XCTSkip("Live E2E media fixture not present at \(testVideo)")
         }
 
-        let engine = try MPVEngine()
+        // 1. Verify production `vo=libmpv` initializes cleanly on Apple Silicon
+        let prodEngine = try MPVEngine(vo: "libmpv", ao: "null")
+        XCTAssertNotNil(prodEngine.handle)
+        prodEngine.destroyHandle()
+
+        // 2. Run headless real 1080p MP4 + AAC + SRT E2E decode/seek/control regression (`vo=null, ao=null`)
+        let engine = try MPVEngine(vo: "null", ao: "null")
         defer { engine.destroyHandle() }
 
         let loadedExp = expectation(description: "libmpv loaded real 1080p MP4")
