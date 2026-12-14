@@ -330,7 +330,14 @@ impl PlaybackChoices {
             .collect();
 
         if matching.len() == 1 {
-            return Some(matching[0].id);
+            let only = matching[0];
+            if target_lang == "zh"
+                && ((want_sc && is_traditional_sub_variant(&only.label))
+                    || (want_tc && is_simplified_sub_variant(&only.label)))
+            {
+                return None;
+            }
+            return Some(only.id);
         }
         if matching.len() > 1 && target_lang == "zh" {
             if want_sc {
@@ -355,13 +362,13 @@ impl PlaybackChoices {
     }
 }
 
-/// Detects commentary / director / descriptive audio tracks so cross-episode matching never
-/// accidentally selects a commentary track over the main dialogue track.
+/// Detects commentary / director-commentary / descriptive audio tracks so cross-episode matching
+/// never accidentally selects a commentary track over the main dialogue track (while leaving
+/// `"Director's Cut"` untouched).
 #[must_use]
 pub fn is_commentary_track_label(label: &str) -> bool {
     let low = label.to_ascii_lowercase();
     low.contains("commentary")
-        || low.contains("director")
         || low.contains("audio description")
         || low.contains("descriptive")
         || low.contains("visually impaired")
@@ -371,23 +378,28 @@ pub fn is_commentary_track_label(label: &str) -> bool {
         || label.contains("旁白")
 }
 
+fn has_ascii_token(lower: &str, targets: &[&str]) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| targets.contains(&tok))
+}
+
 fn is_simplified_sub_variant(label: &str) -> bool {
     let low = label.to_ascii_lowercase();
-    low.contains("chs")
-        || low.contains("hans")
-        || low.contains("zh-cn")
-        || low.contains("sc")
-        || label.contains("简")
+    low.contains("zh-cn")
+        || low.contains("zh_cn")
+        || has_ascii_token(&low, &["chs", "hans", "sc", "gb"])
+        || label.contains('简')
 }
 
 fn is_traditional_sub_variant(label: &str) -> bool {
     let low = label.to_ascii_lowercase();
-    low.contains("cht")
-        || low.contains("hant")
-        || low.contains("zh-tw")
+    low.contains("zh-tw")
+        || low.contains("zh_tw")
         || low.contains("zh-hk")
-        || low.contains("tc")
-        || label.contains("繁")
+        || low.contains("zh_hk")
+        || has_ascii_token(&low, &["cht", "hant", "tc", "big5"])
+        || label.contains('繁')
 }
 
 /// Extracts a normalized ISO language family (`"ja"`, `"zh"`, `"en"`, `"ko"`, `"fr"`, `"de"`, `"es"`)
@@ -505,20 +517,25 @@ fn strip_episode_marker_prefix(stem: &str) -> Option<&str> {
                 return Some(&stem[..i]);
             }
         }
-        // 01x02
+        // 01x02 (strictly 1-2 digit season <= 99 and 1-3 digit episode so 1920x1080 never matches!)
         if bytes[i].is_ascii_digit() {
             let mut j = i;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            if j > i && j < bytes.len() && bytes[j].eq_ignore_ascii_case(&b'x') {
+            let season_len = j - i;
+            if (1..=2).contains(&season_len)
+                && j < bytes.len()
+                && bytes[j].eq_ignore_ascii_case(&b'x')
+            {
                 j += 1;
                 let e_start = j;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
                     j += 1;
                 }
+                let ep_len = j - e_start;
                 let next_sep = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
-                if j > e_start && next_sep {
+                if (1..=3).contains(&ep_len) && next_sep {
                     return Some(&stem[..i]);
                 }
             }
@@ -1262,6 +1279,32 @@ mod choice_tests {
         if sub_id != Some(11) {
             return Err(
                 "Cross-episode subtitle resolution must prefer Simplified Chinese over Traditional",
+            );
+        }
+
+        // Guard against Codex-flagged edge cases:
+        if extract_series_key(r"D:\Movies\Dune.1920x1080.BluRay.mkv").is_some()
+            || extract_series_key(r"D:\Movies\Dune.3840x2160.HDR.mkv").is_some()
+        {
+            return Err("Resolution NxM must not be misclassified as a TV episode");
+        }
+        if is_commentary_track_label("eng · Director's Cut · TrueHD") {
+            return Err("Director's Cut must not be misclassified as commentary");
+        }
+        if is_simplified_sub_variant("English (Script) · Disc 1")
+            || is_traditional_sub_variant("English (Pitch) · Match")
+        {
+            return Err("sc/tc substring false positive on English words");
+        }
+        let tc_only = vec![MediaTrack {
+            id: 20,
+            kind: "sub".into(),
+            label: "繁體中文 · CHT · SRT".into(),
+            selected: false,
+        }];
+        if PlaybackChoices::resolve(&tc_only, "sub", "简体中文 · CHS · ASS").is_some() {
+            return Err(
+                "Single Traditional Chinese track must not match Simplified Chinese preference",
             );
         }
         Ok(())

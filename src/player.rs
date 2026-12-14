@@ -2554,10 +2554,6 @@ impl MediaBackend {
         tracks: &[MediaTrack],
     ) {
         use crate::storage::PlaybackChoices;
-        let delta = choices.delay_ms.clamp(-60_000, 60_000) - self.sub_delay_ms();
-        if delta != 0 {
-            let _ = self.adjust_sub_delay_ms(delta);
-        }
         if let Some(label) = &choices.audio
             && let Some(id) = PlaybackChoices::resolve(tracks, "audio", label)
         {
@@ -2569,11 +2565,26 @@ impl MediaBackend {
             }
             choices.audio = None;
         }
-        if let Some(label) = &choices.subtitle
-            && let Some(id) = PlaybackChoices::resolve(tracks, "sub", label)
-        {
-            self.select_sub_track(id);
-            choices.subtitle = None;
+        // Bind subtitle delay strictly to a confirmed subtitle track match (never apply Ep1 delay
+        // to an unmatched Ep2 subtitle track!).
+        if let Some(label) = &choices.subtitle {
+            if let Some(id) = PlaybackChoices::resolve(tracks, "sub", label) {
+                self.select_sub_track(id);
+                if id > 0 && choices.delay_ms != 0 {
+                    let delta = choices.delay_ms.clamp(-60_000, 60_000) - self.sub_delay_ms();
+                    if delta != 0 {
+                        let _ = self.adjust_sub_delay_ms(delta);
+                    }
+                }
+                choices.subtitle = None;
+                choices.delay_ms = 0;
+            }
+        } else if choices.delay_ms != 0 {
+            let delta = choices.delay_ms.clamp(-60_000, 60_000) - self.sub_delay_ms();
+            if delta != 0 {
+                let _ = self.adjust_sub_delay_ms(delta);
+            }
+            choices.delay_ms = 0;
         }
     }
 
