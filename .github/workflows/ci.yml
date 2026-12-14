@@ -51,6 +51,28 @@ jobs:
       - name: Native ARM64 unit & NEON SIMD test suite
         run: cargo test -- --test-threads=1
 
+      - name: Build Native Windows ARM64 Release Portable ZIP
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ./scripts/fetch-libmpv.ps1 -Arch arm64
+          $fxc = ./scripts/ensure-fxc.ps1
+          $env:GPUI_FXC_PATH = $fxc
+          cargo build --release --target aarch64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path dist/win-arm64 | Out-Null
+          Copy-Item target/aarch64-pc-windows-msvc/release/saker.exe dist/win-arm64/saker.exe -Force
+          Copy-Item native/win-arm64/libmpv-2.dll dist/win-arm64/libmpv-2.dll -Force
+          Compress-Archive -Path dist/win-arm64/* -DestinationPath dist/Saker-Portable-1.5.1-arm64.zip -Force
+          Get-Item dist/Saker-Portable-1.5.1-arm64.zip | Select-Object Name, Length
+
+      - name: Upload Windows ARM64 Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Saker-win-arm64-portable
+          path: dist/Saker-Portable-1.5.1-arm64.zip
+          retention-days: 30
+
   test-macos-apple-silicon:
     name: macOS Apple Silicon M-Series (aarch64-apple-darwin · Metal & NEON)
     runs-on: macos-15
