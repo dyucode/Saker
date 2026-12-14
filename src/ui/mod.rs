@@ -17,8 +17,8 @@ use crate::ring_buffer::{
 use crate::rust_audio::RustAudioEngine;
 use crate::rust_video::RustVideoEngine;
 use crate::storage::{
-    SakerConfig, UiLang, WatchHistoryEntry, is_audio_path, load_config, load_history,
-    lookup_resume_position, record_watch_progress, save_config, save_history,
+    PlaybackChoices, SakerConfig, UiLang, WatchHistoryEntry, is_audio_path, load_config,
+    load_history, lookup_resume_position, record_watch_progress, save_config, save_history,
     save_history_async_eco,
 };
 use crate::thumbnailer::ThumbnailEngine;
@@ -300,6 +300,7 @@ pub struct PlayerView {
     init_error: Option<String>,
     config: SakerConfig,
     history: Vec<WatchHistoryEntry>,
+    pending_restore: Option<(String, PlaybackChoices, Instant)>,
     playlist: Vec<String>,
     playlist_index: usize,
     tracks: Vec<MediaTrack>,
@@ -463,6 +464,7 @@ impl PlayerView {
                         &snap.title,
                         snap.position,
                         snap.duration,
+                        PlaybackChoices::capture(&eng.query_tracks(), eng.sub_delay_ms()),
                     );
                 }
                 eng.stop_for_exit();
@@ -501,6 +503,7 @@ impl PlayerView {
             init_error: None,
             config,
             history,
+            pending_restore: None,
             playlist: Vec::new(),
             playlist_index: 0,
             tracks: Vec::new(),
@@ -711,7 +714,7 @@ impl PlayerView {
                     if view.has_active_motion() {
                         return Some(16);
                     }
-                    if view.pending_audio_reprobe.is_some() {
+                    if view.pending_audio_reprobe.is_some() || view.pending_restore.is_some() {
                         return Some(150);
                     }
                     let has_osd = view.osd.is_some()
@@ -880,6 +883,7 @@ impl PlayerView {
                             }
                         }
 
+                        let old_gen = view.snapshot.cold_gen;
                         if hot_has_media != view.snapshot.has_media {
                             if let Some(host) = view.video_host() {
                                 host.set_visible(hot_has_media && !hot_audio);
@@ -945,6 +949,25 @@ impl PlayerView {
                                 }
                             }
 
+                            if !hot_audio && old_gen != view.snapshot.cold_gen {
+                                view.tracks = eng.query_tracks();
+                                if view.snapshot.last_error.as_ref() == "Audio switch failed" {
+                                    view.show_osd(
+                                        icons::CLOSE,
+                                        view.config
+                                            .lang()
+                                            .tr(
+                                                "音轨切换失败，已保留原轨",
+                                                "Audio switch failed. Kept previous track.",
+                                            )
+                                            .to_string(),
+                                        cx,
+                                    );
+                                }
+                            }
+                            if !hot_audio && view.pending_restore.is_some() {
+                                view.restore_choices(&eng);
+                            }
                             if !hot_audio && view.snapshot.duration >= 1.5 {
                                 let dur_u32 = view.snapshot.duration.round() as u32;
                                 let need_bind =
@@ -1348,7 +1371,7 @@ impl PlayerView {
             if lifted != self.last_sub_margin_lifted {
                 self.last_sub_margin_lifted = lifted;
                 if let Some(eng) = self.engine() {
-                    eng.set_sub_margin_y(if lifted { 72 } else { 8 });
+                    eng.set_sub_margin_y(if lifted { 108 } else { 8 });
                 }
             }
         }
@@ -1412,14 +1435,35 @@ impl PlayerView {
         });
     }
 
+    fn restore_choices(&mut self, eng: &MediaBackend) {
+        let Some((path, mut choices, deadline)) = self.pending_restore.take() else {
+            return;
+        };
+        if Instant::now() >= deadline {
+            return;
+        }
+        if self.snapshot.duration > 0.0 && self.snapshot.file_path.eq_ignore_ascii_case(&path) {
+            self.tracks = eng.query_tracks();
+            eng.restore_choices(&mut choices, &self.tracks);
+            if choices.audio.is_none() && choices.subtitle.is_none() {
+                return;
+            }
+        }
+        self.pending_restore = Some((path, choices, deadline));
+    }
+
     fn save_current_progress(&mut self) {
         if self.snapshot.has_media && !self.snapshot.file_path.is_empty() {
+            let choices = self.engine().map_or_else(PlaybackChoices::default, |eng| {
+                PlaybackChoices::capture(&eng.query_tracks(), eng.sub_delay_ms())
+            });
             record_watch_progress(
                 &mut self.history,
                 &self.snapshot.file_path,
                 &self.snapshot.title,
                 self.snapshot.position,
                 self.snapshot.duration,
+                choices,
             );
         }
     }
@@ -1432,6 +1476,10 @@ impl PlayerView {
             let title = self.snapshot.title.as_ref();
             let pos = self.snapshot.position;
             let dur = self.snapshot.duration;
+            let choices = PlaybackChoices::capture(
+                &self.tracks,
+                self.engine().map_or(0, |e| e.sub_delay_ms()),
+            );
             self.history.retain(|e| !e.path.eq_ignore_ascii_case(path));
             self.history.insert(
                 0,
@@ -1448,6 +1496,7 @@ impl PlayerView {
                         pos.max(0.0)
                     },
                     duration_secs: dur.max(0.0),
+                    choices,
                 },
             );
             if self.history.len() > 16 {
@@ -1520,6 +1569,7 @@ impl PlayerView {
     /// releases video-only buffers, clears video thumbnail cache, drops any idle D3D11/DirectComposition
     /// video backdrop, and trims cold one-shot GPUI/DirectWrite pages after the first frame paints.
     fn reclaim_music_mode_memory(&mut self, cx: &mut Context<Self>) {
+        self.pending_restore = None;
         self.tracks.clear();
         self.tracks.shrink_to_fit();
         self.chapters.clear();
@@ -1716,6 +1766,25 @@ impl PlayerView {
 
         self.last_default_audio_endpoint =
             crate::video_host::query_default_audio_render_endpoint_id();
+        self.pending_restore = self
+            .history
+            .iter()
+            .find(|h| {
+                !audio_only
+                    && h.path.eq_ignore_ascii_case(media_path)
+                    && h.choices != PlaybackChoices::default()
+            })
+            .map(|h| {
+                (
+                    media_path.to_string(),
+                    h.choices.clone(),
+                    Instant::now() + Duration::from_secs(8),
+                )
+            });
+        let restore_subtitle = self
+            .pending_restore
+            .as_ref()
+            .is_some_and(|(_, c, _)| c.subtitle.is_some());
         eng.load_file(media_path, resume);
 
         // Background `EcoQoS` directory scan:
@@ -1800,7 +1869,7 @@ impl PlayerView {
                             };
                             if let Some(sub_eng) = target_eng {
                                 for (si, sp) in ext_subs.iter().enumerate() {
-                                    if si == 0 {
+                                    if si == 0 && !restore_subtitle {
                                         let _ = sub_eng.add_subtitle(sp);
                                     } else {
                                         let _ = sub_eng.add_subtitle_auto(sp);
@@ -2155,6 +2224,9 @@ impl PlayerView {
     }
 
     fn toggle_popover(&mut self, target: ActivePopover, cx: &mut Context<Self>) {
+        self.seek_hover_ratio = None;
+        self.thumb_smooth_ratio = None;
+        self.thumbnailer.cancel_hover();
         if self.active_popover == target {
             self.active_popover = ActivePopover::None;
         } else {
@@ -2165,6 +2237,7 @@ impl PlayerView {
             if target == ActivePopover::Tracks
                 && let Some(eng) = self.engine()
             {
+                self.pending_restore = None;
                 self.tracks = eng.query_tracks();
             }
             self.wake_chrome(cx);
@@ -3471,6 +3544,7 @@ impl PlayerView {
     /// the progress bar never twitches backward to an earlier GOP keyframe.
     fn finish_seek_drag(&mut self, cx: &mut Context<Self>) {
         self.is_dragging_seek = false;
+        self.seek_hover_ratio = None;
         self.thumbnailer.cancel_hover();
         self.post_seek_quiet_until = Some(Instant::now() + Duration::from_millis(2200));
         if let Some(rel) = self.seek_drag_ratio.take() {
@@ -3484,13 +3558,8 @@ impl PlayerView {
                     eng.hot()
                         .position_bits
                         .store(target.to_bits(), Ordering::Relaxed);
-                    if self.snapshot.is_audio_only {
-                        eng.seek_exact(target);
-                    } else {
-                        // Video progress-bar drop: use instant IDR keyframe seek (`< 15 ms`)
-                        // instead of multi-hundred-frame exact GOP chase to eliminate post-drag hitch!
-                        eng.seek_fast(target);
-                    }
+                    // Keyframes are previews only. Commit the exact target on release.
+                    eng.seek_exact(target);
                 }
             }
         }
@@ -4200,9 +4269,9 @@ impl PlayerView {
                     self.show_osd(
                         icons::AUDIO_LINES,
                         if ex {
-                            lang.tr("WASAPI 独占", "WASAPI Exclusive")
+                            lang.tr("已请求独占输出", "Exclusive output requested")
                         } else {
-                            lang.tr("WASAPI 共享", "WASAPI Shared")
+                            lang.tr("已请求共享输出", "Shared output requested")
                         },
                         cx,
                     );
@@ -5292,7 +5361,10 @@ impl Render for PlayerView {
                         ),
                 )
                 .when(!self.active_sub_cues.is_empty(), |v| {
-                    v.child(self.render_native_subtitle_overlay(window, show_video_chrome))
+                    v.child(self.render_native_subtitle_overlay(
+                        window,
+                        show_video_chrome || self.chrome_alpha > 0.01,
+                    ))
                 })
                 .when(show_video_chrome || self.chrome_alpha > 0.01, |v| {
                     v.child(self.render_video_osc(window, cx))
@@ -5302,8 +5374,41 @@ impl Render for PlayerView {
                     v.child(self.render_video_top_bar(window, cx))
                 })
             })
+            .when(
+                self.snapshot.output_missing()
+                    && !self.is_pip
+                    && self.active_popover == ActivePopover::None
+                    && !self.show_stats,
+                |el| {
+                    let lang = self.config.lang();
+                    let notice = if self.snapshot.is_audio_only {
+                        lang.tr(
+                            "暂无音频输出 · 连接设备后继续",
+                            "No audio output · Waiting for a device",
+                        )
+                    } else {
+                        lang.tr(
+                            "暂无音频输出 · 视频将静音继续",
+                            "No audio output · Playing video silently",
+                        )
+                    };
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(44.))
+                            .left(px(16.))
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgba(0x10141CEE))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_sm()
+                            .child(notice),
+                    )
+                },
+            )
             // Stats for Nerds Overlay (works in BOTH Video & Music Mode!)
-            .when(has_media && self.show_stats, |el| {
+            .when(has_media && self.show_stats && !self.is_pip, |el| {
                 el.child(self.render_stats_overlay(window, cx))
             })
             // Right-Click Player Context Menu

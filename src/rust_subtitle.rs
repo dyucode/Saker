@@ -689,7 +689,7 @@ pub fn parse_mkv_subtitle_block(
 ) -> Option<SubtitleCue> {
     let raw = decode_subtitle_bytes(payload);
     let dur = if duration_secs > 0.02 {
-        duration_secs.min(30.0)
+        duration_secs
     } else {
         3.2
     };
@@ -752,6 +752,7 @@ struct MkvSubTrackMeta {
 #[derive(Clone, Copy, Debug)]
 struct MkvCueAnchor {
     pts_secs: f64,
+    end_secs: f64,
     abs_offset: u64,
 }
 
@@ -958,7 +959,7 @@ fn parse_mkv_cues_anchors(
         if id == ID_CUE_POINT {
             let pt = &buf[bs..be];
             let mut cue_time: Option<u64> = None;
-            let mut cluster_rel: Option<u64> = None;
+            let mut positions = Vec::new();
             let mut pc = 0_usize;
             while pc < pt.len() {
                 let Some((pid, phdr, Some(psz))) = read_ebml_hdr_slice(&pt[pc..]) else {
@@ -968,7 +969,9 @@ fn parse_mkv_cues_anchors(
                 let pbe = pbs.saturating_add(psz as usize).min(pt.len());
                 match pid {
                     ID_CUE_TIME => cue_time = Some(read_be_u64_slice(&pt[pbs..pbe])),
-                    ID_CUE_TRACK_POS if cluster_rel.is_none() => {
+                    ID_CUE_TRACK_POS => {
+                        let mut cluster_rel = None;
+                        let mut duration = 0;
                         let tp = &pt[pbs..pbe];
                         let mut tc = 0_usize;
                         while tc < tp.len() {
@@ -980,21 +983,29 @@ fn parse_mkv_cues_anchors(
                             let tbe = tbs.saturating_add(tsz as usize).min(tp.len());
                             if tid == ID_CUE_CLUSTER_POS {
                                 cluster_rel = Some(read_be_u64_slice(&tp[tbs..tbe]));
-                                break;
+                            } else if tid == 0xb2 {
+                                // Matroska CueDuration
+                                duration = read_be_u64_slice(&tp[tbs..tbe]);
                             }
                             tc = tbe;
+                        }
+                        if let Some(rel) = cluster_rel {
+                            positions.push((rel, duration));
                         }
                     }
                     _ => {}
                 }
                 pc = pbe;
             }
-            if let (Some(ct), Some(rel)) = (cue_time, cluster_rel) {
-                let pts_secs = (ct as f64) * (ts_scale_ns as f64) * 1e-9;
-                out.push(MkvCueAnchor {
-                    pts_secs,
-                    abs_offset: segment_start.saturating_add(rel),
-                });
+            if let Some(ct) = cue_time {
+                for (rel, duration) in positions {
+                    let pts_secs = (ct as f64) * (ts_scale_ns as f64) * 1e-9;
+                    out.push(MkvCueAnchor {
+                        pts_secs,
+                        end_secs: pts_secs + duration as f64 * ts_scale_ns as f64 * 1e-9,
+                        abs_offset: segment_start.saturating_add(rel),
+                    });
+                }
             }
         }
         cur = be;
@@ -1169,6 +1180,7 @@ fn build_mkv_sub_index(reader: &mut PingPongReader<File>) -> Option<MkvSubIndex>
     if cues.is_empty() {
         cues.push(MkvCueAnchor {
             pts_secs: 0.0,
+            end_secs: 0.0,
             abs_offset: first_cluster_off.unwrap_or(segment_data_start),
         });
     }
@@ -1209,6 +1221,8 @@ fn scan_mkv_clusters_for_subtitles(
 
     let mut pos = start_offset.clamp(index.segment_data_start, index.segment_end);
     let mut last_cluster_ts = 0.0_f64;
+    // Commit cache hits only when the full batch of extracted cues can be returned.
+    let mut completed = Vec::new();
     let mut clusters_visited = 0_usize;
 
     while pos < index.segment_end && clusters_visited < max_clusters {
@@ -1394,13 +1408,14 @@ fn scan_mkv_clusters_for_subtitles(
             cur = cbe;
         }
 
-        scanned_clusters.insert(pos);
+        completed.push(pos);
         pos = body_end;
         if last_cluster_ts > target_end_secs {
             break;
         }
     }
 
+    scanned_clusters.extend(completed);
     Ok((pos, last_cluster_ts, extracted))
 }
 
@@ -1600,8 +1615,9 @@ impl RustSubtitleManager {
         if let Some(ref st) = *self.streamer.lock() {
             st.target_pts_bits
                 .store(target_secs.max(0.0).to_bits(), Ordering::Release);
-            st.seek_seq.fetch_add(1, Ordering::AcqRel);
+            // Publish the cancellation before allowing the worker to observe the new seek.
             st.cancel_gen.fetch_add(1, Ordering::AcqRel);
+            st.seek_seq.fetch_add(1, Ordering::Release);
             if let Some(ref th) = st.thread_handle {
                 th.unpark();
             }
@@ -1888,6 +1904,7 @@ fn run_mkv_subtitle_streamer(
     let _ = wake_tx.try_send(WakeSignal::StateChanged);
 
     let mut scanned_clusters: HashSet<u64> = HashSet::new();
+    let mut recovered = Vec::new();
     let mut cursor_offset: u64 = index.segment_data_start;
     let mut cursor_ts_secs: f64 = -1.0;
     let mut seen_seek_seq: u64 = 0;
@@ -1904,7 +1921,29 @@ fn run_mkv_subtitle_streamer(
             // Reuse the existing SMB file handle + `PingPongReader` cache (`0` extra SMB `CREATE` round-trips!)
             reader.refresh_cancel_snapshot();
 
-            let anchor_pts = (play_pts - 4.0).max(0.0);
+            // Recover long events by reading only their indexed clusters, even over SMB.
+            let target = (play_pts - delay_ms.load(Ordering::Relaxed) as f64 / 1000.0).max(0.0);
+            let anchor_pts = (target - 4.0).max(0.0);
+            for anchor in index
+                .cues
+                .iter()
+                .take_while(|a| a.pts_secs <= anchor_pts)
+                .filter(|a| a.end_secs > target)
+                .take(16)
+            {
+                if !scanned_clusters.contains(&anchor.abs_offset)
+                    && let Ok((_, _, events)) = scan_mkv_clusters_for_subtitles(
+                        &mut reader,
+                        &index,
+                        anchor.abs_offset,
+                        target,
+                        1,
+                        &mut scanned_clusters,
+                    )
+                {
+                    recovered.extend(events);
+                }
+            }
             let idx_pos = index
                 .cues
                 .partition_point(|c| c.pts_secs <= anchor_pts)
@@ -1942,7 +1981,8 @@ fn run_mkv_subtitle_streamer(
             2,
             &mut scanned_clusters,
         ) {
-            Ok((next_off, last_ts, new_cues)) => {
+            Ok((next_off, last_ts, mut new_cues)) => {
+                new_cues.append(&mut recovered);
                 if next_off <= cursor_offset {
                     cursor_offset = index.segment_end;
                 } else {
@@ -1980,7 +2020,8 @@ fn run_mkv_subtitle_streamer(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                // Atomic cancel fired due to new seek or shutdown: re-check loop state immediately!
+                // Re-bind the reader even if the cancellation raced with a seek.
+                cursor_ts_secs = -1.0;
             }
             Err(_) => {
                 thread::park_timeout(Duration::from_millis(250));
@@ -1992,6 +2033,15 @@ fn run_mkv_subtitle_streamer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_mkv_cues_preserve_real_duration() -> Result<(), &'static str> {
+        let cue =
+            parse_mkv_subtitle_block("S_TEXT/UTF8", b"Long cue", 90.0, 149.9, &HashMap::default())
+                .ok_or("missing cue")?;
+        assert!((cue.end_secs - 239.9).abs() < 0.001);
+        Ok(())
+    }
 
     #[test]
     fn test_srt_html_and_inline_ass_tag_parsing() -> Result<(), &'static str> {

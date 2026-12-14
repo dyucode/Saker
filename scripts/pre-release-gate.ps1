@@ -1,12 +1,18 @@
 <#
 .SYNOPSIS
     Saker Pre-Release Quality Gate (Layer 1 + Layer 2 + Layer 3)
-    Run before EVERY Microsoft Store or GitHub Release to guarantee zero whack-a-mole regressions.
+    Independent smoke tests. Hardware and installation evidence is tracked separately.
 #>
 param(
-    [switch]$SkipReleaseBuild
+    [switch]$SkipReleaseBuild,
+    [string]$FixtureDir = $env:SAKER_P0_FIXTURES,
+    [switch]$RequirePlayback
 )
 
+$savedEnv = @{}
+foreach ($key in 'PATH','SAKER_DATA_DIR','SAKER_NO_SINGLE_INSTANCE','SAKER_P0_FIXTURES','GPUI_FXC_PATH') {
+    $savedEnv[$key] = [Environment]::GetEnvironmentVariable($key)
+}
 $ErrorActionPreference = "Stop"
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:USERPROFILE\.mingw64\mingw64\bin;$env:PATH"
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -16,7 +22,14 @@ $failures = @()
 function Pass($msg) { Write-Host "[PASS] $msg" -ForegroundColor Green }
 function Fail($msg) { Write-Host "[FAIL] $msg" -ForegroundColor Red; $script:failures += $msg }
 
+$installDir = Join-Path $env:TEMP ("Saker-QA-" + [guid]::NewGuid())
+$incomplete = @()
+$spawned = @()
 try {
+    New-Item -ItemType Directory -Path $installDir | Out-Null
+    $env:SAKER_DATA_DIR = Join-Path $installDir 'profile'
+    $env:SAKER_NO_SINGLE_INSTANCE = '1'
+    Write-Host "QA directory $installDir"
     Write-Host "==================================================================" -ForegroundColor Cyan
     Write-Host "  SAKER PRE-RELEASE QUALITY GATE (Layers 1 - 3)" -ForegroundColor Cyan
     Write-Host "==================================================================" -ForegroundColor Cyan
@@ -41,8 +54,20 @@ try {
 
     # --- LAYER 2: Full Unit & Anti-Regression Suite ---
     Write-Host "`n[Layer 2] Full Unit & Anti-Regression Test Suite..." -ForegroundColor Yellow
-    cargo test -- --test-threads=1
-    if ($LASTEXITCODE -eq 0) { Pass "All Rust unit & anti-regression tests passed" } else { Fail "cargo test failed" }
+    $results = Join-Path $installDir 'tests.txt'
+    cargo test -- --test-threads=1 --nocapture | Tee-Object -FilePath $results
+    if ($LASTEXITCODE -ne 0) { Fail "cargo test failed" }
+    if (-not (Select-String -Path $results -SimpleMatch "P0 NAS exact")) { $incomplete += "NAS" }
+    if ($FixtureDir) {
+        $env:SAKER_P0_FIXTURES = (Resolve-Path -LiteralPath $FixtureDir).Path
+        foreach ($sample in 'Signal.mkv','UHD60.mp4','Night.flac') {
+            Get-FileHash -LiteralPath (Join-Path $FixtureDir $sample) | Format-List
+        }
+        $real = Join-Path $installDir 'playback.txt'
+        cargo test p0_real -- --ignored --test-threads=1 --nocapture | Tee-Object -FilePath $real
+        if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path $real -SimpleMatch "2 passed")) { Fail "Playback regression" }
+        if (Select-String -Path $real -SimpleMatch "SKIP") { $incomplete += "real audio output" }
+    } else { $incomplete += "local playback fixtures" }
 
     # --- LAYER 3: Release Build, Portability Gate & Live 4-Workload Smoke ---
     Write-Host "`n[Layer 3] Release Build, Portability & Live Performance Redlines..." -ForegroundColor Yellow
@@ -51,7 +76,7 @@ try {
         $fxc = & (Join-Path $PSScriptRoot "ensure-fxc.ps1")
         $env:GPUI_FXC_PATH = $fxc
         cargo build --release
-        if ($LASTEXITCODE -ne 0) { Fail "cargo build --release failed"; return }
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
     }
 
     $exeAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($releaseExe))
@@ -61,16 +86,13 @@ try {
         Fail "Portability gate failed: external .hlsl paths found in saker.exe"
     }
 
-    $installDir = "$env:LOCALAPPDATA\Programs\Saker"
+    Get-FileHash -LiteralPath $releaseExe | Format-List
     $installExe = Join-Path $installDir "saker.exe"
     $installDll = Join-Path $installDir "libmpv-2.dll"
     $srcDll = Join-Path $repoRoot "target\release\libmpv-2.dll"
     if (-not (Test-Path $srcDll)) {
         $srcDll = Join-Path $repoRoot "native\win-x64\libmpv-2.dll"
     }
-    Stop-Process -Name saker -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 300
-    New-Item -ItemType Directory -Force -Path $installDir | Out-Null
     Copy-Item -Force $releaseExe $installExe
     if (Test-Path $srcDll) {
         if (-not (Test-Path $installDll) -or ((Get-Item $installDll).Length -ne (Get-Item $srcDll).Length)) {
@@ -85,17 +107,22 @@ try {
     $env:SAKER_NO_SINGLE_INSTANCE = "1"
 
     # 3A. Idle Welcome Smoke + RAM/CPU Redline
-    $p0 = Start-Process -FilePath $installExe -PassThru
+    $p0 = Start-Process -FilePath $installExe -PassThru -WindowStyle Hidden
+    $spawned += $p0
     Start-Sleep -Milliseconds 2200
     $p0.Refresh()
     $hwndOk = (-not $p0.HasExited) -and ($p0.MainWindowHandle -ne [IntPtr]::Zero)
     $c1 = $p0.TotalProcessorTime.TotalMilliseconds
-    Start-Sleep -Milliseconds 1500
+    # A 15.625 ms Windows CPU tick is ~0.087 percentage points on 12 threads
+    # in 1.5 seconds. Sample longer while keeping the 0.25% threshold.
+    $idleTimer = [Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Seconds 15
     $p0.Refresh()
     $c2 = $p0.TotalProcessorTime.TotalMilliseconds
+    $idleTimer.Stop()
     $idleRam = [Math]::Round($p0.WorkingSet64 / 1MB, 2)
-    $idleCpu = [Math]::Round((($c2 - $c1) / (1500.0 * [Environment]::ProcessorCount)) * 100.0, 3)
-    Stop-Process -Id $p0.Id -Force -ErrorAction SilentlyContinue
+    $idleCpu = [Math]::Round((($c2 - $c1) / ($idleTimer.Elapsed.TotalMilliseconds * [Environment]::ProcessorCount)) * 100.0, 3)
+    if (-not $p0.HasExited) { $p0.Kill(); $p0.WaitForExit() }
     if ($hwndOk -and $idleRam -lt 25.0 -and $idleCpu -lt 0.25) {
         Pass "Idle Welcome Smoke: HWND=OK | RAM=${idleRam}MB (<25MB) | IdleCPU=${idleCpu}% (<0.25%)"
     } else {
@@ -103,7 +130,7 @@ try {
     }
 
     # 3B. Live Lossless Music Smoke + RAM Redline
-    $wav = Join-Path $env:TEMP "saker_gate_music.wav"
+    $wav = Join-Path $installDir "saker_gate_music.wav"
     $sr = 48000; $ch = 2; $bps = 16; $secs = 10; $dataBytes = $sr * $ch * ($bps / 8) * $secs
     $fs = [System.IO.File]::Create($wav); $bw = New-Object System.IO.BinaryWriter($fs)
     $bw.Write([System.Text.Encoding]::ASCII.GetBytes("RIFF")); $bw.Write([uint32](36 + $dataBytes))
@@ -114,31 +141,22 @@ try {
     $bw.Write((New-Object byte[] $dataBytes)); $bw.Close(); $fs.Close()
 
     Start-Sleep -Milliseconds 300
-    $pm = Start-Process -FilePath $installExe -ArgumentList "`"$wav`"" -PassThru
+    $pm = Start-Process -FilePath $installExe -ArgumentList ('"' + $wav + '"') -PassThru -WindowStyle Hidden
+    $spawned += $pm
     Start-Sleep -Milliseconds 2500
     $pm.Refresh()
     $mRam = [Math]::Round($pm.WorkingSet64 / 1MB, 2)
     $mOk = (-not $pm.HasExited) -and ($mRam -lt 40.0)
-    Stop-Process -Id $pm.Id -Force -ErrorAction SilentlyContinue
+    if (-not $pm.HasExited) { $pm.Kill(); $pm.WaitForExit() }
     Remove-Item -Force $wav -ErrorAction SilentlyContinue
-    if ($mOk) { Pass "Live Music Smoke: RAM=${mRam}MB (<40MB)" } else { Fail "Live Music Redline Failed: RAM=${mRam}MB" }
+    if ($mOk) { Pass "Music process memory only: RAM=${mRam}MB (<40MB)" } else { Fail "Live Music Redline Failed: RAM=${mRam}MB" }
 
-    # 3C. NAS 4K60 Pure-Rust Smoke (if NAS reachable)
-    $nas4k = "\\192.168.0.99\Movie\E04.mkv"
-    if (Test-Path $nas4k) {
-        Start-Sleep -Milliseconds 300
-        $pv = Start-Process -FilePath $installExe -ArgumentList "`"$nas4k`"" -PassThru
-        Start-Sleep -Milliseconds 3500
-        $pv.Refresh()
-        $vRam = [Math]::Round($pv.WorkingSet64 / 1MB, 2)
-        $vOk = (-not $pv.HasExited) -and ($vRam -lt 300.0)
-        Stop-Process -Id $pv.Id -Force -ErrorAction SilentlyContinue
-        if ($vOk) { Pass "NAS 4K60 Pure-Rust Smoke: RAM=${vRam}MB (<300MB)" } else { Fail "NAS 4K60 Redline Failed: RAM=${vRam}MB" }
+    foreach ($item in $incomplete) {
+        Write-Warning "INCOMPLETE $item"
+        if ($RequirePlayback) { Fail $item }
     }
-
-    Write-Host "`n==================================================================" -ForegroundColor Cyan
     if ($failures.Count -eq 0) {
-        Write-Host "  ALL PRE-RELEASE QUALITY GATES PASSED! READY FOR RELEASE." -ForegroundColor Green
+        Write-Host "  Automated checks finished. Review incomplete items and hardware QA before release." -ForegroundColor Green
         Write-Host "==================================================================" -ForegroundColor Cyan
         exit 0
     } else {
@@ -149,5 +167,9 @@ try {
     }
 }
 finally {
+    foreach ($process in $spawned) {
+        if (-not $process.HasExited) { $process.Kill() }
+    }
+    foreach ($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key,$savedEnv[$key]) }
     Pop-Location
 }

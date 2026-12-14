@@ -248,7 +248,11 @@ impl PlayerView {
             (s.volume / 100.0).clamp(0.0, 1.0) as f32
         };
         let is_fs = window.is_fullscreen();
-        let hover_ratio = self.seek_hover_ratio;
+        let hover_ratio = if self.active_popover == ActivePopover::None && !self.drawer_open {
+            self.seek_hover_ratio
+        } else {
+            None
+        };
         let track_thick = self.is_dragging_seek || hover_ratio.is_some();
 
         let has_active_sub = self.tracks.iter().any(|t| t.kind == "sub" && t.selected);

@@ -257,14 +257,7 @@ impl PlayerView {
             } else {
                 &s.audio_format
             };
-            format!(
-                "Audio Stream / {sr} · {ch} ({fmt} · {})",
-                if s.audio_exclusive {
-                    "Exclusive"
-                } else {
-                    "Shared"
-                }
-            )
+            format!("Audio Stream / {sr} · {ch} ({fmt} · {})", s.output_mode())
         } else {
             let phys_w = (vp_w as f32 * scale).round() as i32;
             let phys_h = (vp_h as f32 * scale).round() as i32;

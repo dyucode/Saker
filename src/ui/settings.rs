@@ -470,12 +470,12 @@ impl PlayerView {
                                     "sw-wasapi",
                                     icons::AUDIO_LINES,
                                     lang.tr(
-                                        "WASAPI 独占音频直通",
-                                        "WASAPI Exclusive Bit-Perfect Audio",
+                                        "优先使用 WASAPI 独占",
+                                        "Prefer WASAPI exclusive output",
                                     ),
                                     lang.tr(
-                                        "绕过系统混音器输出无损原声 (E)",
-                                        "Bypasses Windows mixer for lossless output (E)",
+                                        "设备不支持时尝试共享输出，实际模式见统计 (E)",
+                                        "Falls back to shared when available. See Stats for the active mode (E)",
                                     ),
                                     cfg.audio_exclusive,
                                     cx.listener(|this, _, _, cx| {
@@ -1592,19 +1592,7 @@ impl PlayerView {
                     .flex_col()
                     .child(info_row(
                         lang.tr("应用版本", "Version"),
-                        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                            concat!(
-                                env!("CARGO_PKG_VERSION"),
-                                " (macOS Apple Silicon · Metal & NEON)"
-                            )
-                        } else if cfg!(target_arch = "aarch64") {
-                            concat!(env!("CARGO_PKG_VERSION"), " (Windows ARM64 · NEON Fat-LTO)")
-                        } else {
-                            concat!(
-                                env!("CARGO_PKG_VERSION"),
-                                " (Windows x86_64 · Fat-LTO Release)"
-                            )
-                        },
+                        concat!(env!("CARGO_PKG_VERSION")," · ", env!("SAKER_REV")," · ",env!("SAKER_TARGET")),
                     ))
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(

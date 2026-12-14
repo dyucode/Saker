@@ -181,6 +181,20 @@ impl<R: Read + Seek> PingPongReader<R> {
 }
 
 impl<R: Read + Seek> Read for PingPongReader<R> {
+    // The default read_exact retries Interrupted forever. A generation change
+    // remains cancelled until the outer scanner rebinds, so propagate it.
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
+        while !dst.is_empty() {
+            match self.read(dst) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => dst = &mut dst[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => self.check_cancelled()?,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         self.check_cancelled()?;
         if dst.is_empty() || self.pos >= self.file_len {
@@ -2457,7 +2471,7 @@ pub fn probe_container_requires_full_compat_ex(path: &str, hdmi_passthrough: boo
         .map_or_default(str::to_ascii_lowercase);
 
     match ext.as_str() {
-        "mkv" | "webm" => probe_mkv_header_requires_compat(path, hdmi_passthrough),
+        "mkv" | "webm" => probe_mkv_header_requires_compat(path, hdmi_passthrough, &mut Vec::new()),
         "mp4" | "m4v" | "mov" => probe_mp4_header_requires_compat(path, hdmi_passthrough),
         _ => false,
     }
@@ -2474,7 +2488,18 @@ fn is_hdmi_bitstream_eligible_audio(codec_name: &str) -> bool {
         || low.contains("mlp")
 }
 
-fn probe_mkv_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool {
+#[cfg(target_os = "windows")]
+pub fn mkv_audio_metadata(path: &str) -> Vec<AudioTrackInfo> {
+    let mut tracks = Vec::new();
+    let _ = probe_mkv_header_requires_compat(path, false, &mut tracks);
+    tracks
+}
+
+fn probe_mkv_header_requires_compat(
+    path: &str,
+    hdmi_passthrough: bool,
+    audio_tracks: &mut Vec<AudioTrackInfo>,
+) -> bool {
     const ID_SEGMENT: u64 = 0x1853_8067;
     const ID_SEEK_HEAD: u64 = 0x114D_9B74;
     const ID_TRACKS: u64 = 0x1654_AE6B;
@@ -2530,7 +2555,7 @@ fn probe_mkv_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool 
     };
 
     let mut video: Option<VideoTrackInfo> = None;
-    let mut audio_tracks: Vec<AudioTrackInfo> = Vec::new();
+
     let mut sub_tracks: Vec<SubtitleTrackInfo> = Vec::new();
     let mut seek_targets: Vec<(u64, usize)> = Vec::new();
     let mut parsed_tracks = false;
@@ -2559,7 +2584,7 @@ fn probe_mkv_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool 
                         0,
                         tracks_buf.len(),
                         &mut video,
-                        &mut audio_tracks,
+                        audio_tracks,
                         &mut sub_tracks,
                     );
                     parsed_tracks = true;
@@ -2582,7 +2607,7 @@ fn probe_mkv_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool 
                     b_start,
                     b_end,
                     &mut video,
-                    &mut audio_tracks,
+                    audio_tracks,
                     &mut sub_tracks,
                 );
                 parsed_tracks = true;
@@ -2606,14 +2631,7 @@ fn probe_mkv_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool 
             {
                 let ts = thdr;
                 let te = ts.saturating_add(tsz).min(tail_buf.len());
-                parse_mkv_tracks(
-                    &tail_buf,
-                    ts,
-                    te,
-                    &mut video,
-                    &mut audio_tracks,
-                    &mut sub_tracks,
-                );
+                parse_mkv_tracks(&tail_buf, ts, te, &mut video, audio_tracks, &mut sub_tracks);
                 parsed_tracks = true;
             }
         }
@@ -2888,6 +2906,7 @@ mod tests {
 
         // 3. Bump atomic cancel generation -> immediate Interrupted error with zero backend I/O!
         cancel_gen.fetch_add(1, Ordering::Release);
+        assert!(matches!(r.read_exact(&mut buf),Err(e) if e.kind()==io::ErrorKind::Interrupted));
         match r.read(&mut buf) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
             _ => Err("expected io::ErrorKind::Interrupted after atomic cancel generation bump"),

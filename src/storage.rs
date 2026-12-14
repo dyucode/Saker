@@ -277,8 +277,47 @@ impl Default for SakerConfig {
     }
 }
 
+/// Only persist confirmed selections. Stream indices can change on remux.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PlaybackChoices {
+    pub audio: Option<String>,
+    /// Empty label means explicitly disabled. None means no tracks known.
+    pub subtitle: Option<String>,
+    pub delay_ms: i64,
+}
+
+impl PlaybackChoices {
+    pub fn capture(tracks: &[crate::player::MediaTrack], delay_ms: i64) -> Self {
+        let selected = |kind| {
+            tracks
+                .iter()
+                .find(|t| t.kind == kind && t.selected)
+                .map(|t| t.label.clone())
+        };
+        Self {
+            audio: selected("audio"),
+            subtitle: selected("sub")
+                .or_else(|| tracks.iter().any(|t| t.kind == "sub").then(String::new)),
+            delay_ms,
+        }
+    }
+
+    // A duplicate label could be commentary. Leave the engine default in place.
+    pub fn resolve(tracks: &[crate::player::MediaTrack], kind: &str, label: &str) -> Option<i64> {
+        if kind == "sub" && label.is_empty() && tracks.iter().any(|t| t.kind == "sub") {
+            return Some(-1);
+        }
+        let mut candidates = tracks.iter().filter(|t| t.kind == kind && t.label == label);
+        let id = candidates.next()?.id;
+        candidates.next().is_none().then_some(id)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WatchHistoryEntry {
+    #[serde(default)]
+    pub choices: PlaybackChoices,
     pub path: String,
     pub title: String,
     pub position_secs: f64,
@@ -577,7 +616,24 @@ pub fn load_history() -> Vec<WatchHistoryEntry> {
     load_history_from_disk()
 }
 
+static HISTORY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HISTORY_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn history_ticket() -> u64 {
+    HISTORY_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1)
+}
+
 pub fn save_history(entries: &[WatchHistoryEntry]) {
+    write_history(entries, history_ticket());
+}
+
+fn write_history(entries: &[WatchHistoryEntry], ticket: u64) {
+    let _lock = HISTORY_WRITE.lock();
+    if HISTORY_SEQ.load(std::sync::atomic::Ordering::Acquire) != ticket {
+        return;
+    }
     let dir = data_dir();
     if std::fs::create_dir_all(&dir).is_ok()
         && let Ok(json) = serde_json::to_string_pretty(entries)
@@ -589,11 +645,12 @@ pub fn save_history(entries: &[WatchHistoryEntry]) {
 /// Flushes watch history to disk on a low-priority `EcoQoS` E-Core thread so periodic progress
 /// persistence never performs synchronous disk I/O on the GPUI 165Hz UI thread.
 pub fn save_history_async_eco(entries: Vec<WatchHistoryEntry>) {
+    let ticket = history_ticket();
     let _ = std::thread::Builder::new()
         .name("saker-eco-history".into())
         .spawn(move || {
             crate::video_host::set_current_thread_qos(crate::video_host::ThreadQoS::Eco);
-            save_history(&entries);
+            write_history(&entries, ticket);
         });
 }
 
@@ -604,6 +661,7 @@ pub fn record_watch_progress(
     title: &str,
     position_secs: f64,
     duration_secs: f64,
+    choices: PlaybackChoices,
 ) {
     let healed_path = repair_utf8_mojibake(path.trim());
     if healed_path.is_empty() {
@@ -640,6 +698,7 @@ pub fn record_watch_progress(
             title: display,
             position_secs: clean_pos,
             duration_secs: clean_dur,
+            choices,
         },
     );
     if entries.len() > MAX_HISTORY_ENTRIES {
@@ -804,6 +863,53 @@ mod tests {
                 return Err("Failed to decode legacy GBK-in-Latin1 MP3 ID3 tag");
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+    use crate::player::MediaTrack;
+    #[test]
+    fn legacy_history_and_track_changes() -> Result<(), serde_json::Error> {
+        let entry: WatchHistoryEntry = serde_json::from_str(
+            r#"{"path":"a","position_secs":11,"duration_secs":60,"title":"a"}"#,
+        )?;
+        assert_eq!(entry.choices, PlaybackChoices::default());
+        let mut tracks = vec![
+            MediaTrack {
+                id: 1,
+                kind: "audio".into(),
+                label: "jpn · Main · AAC".into(),
+                selected: true,
+            },
+            MediaTrack {
+                id: 2,
+                kind: "sub".into(),
+                label: "中文".into(),
+                selected: false,
+            },
+        ];
+        let choice = PlaybackChoices::capture(&tracks, -175);
+        let copy: PlaybackChoices = serde_json::from_str(&serde_json::to_string(&choice)?)?;
+        assert_eq!(choice, copy);
+        assert_eq!(copy.subtitle.as_deref(), Some(""));
+        assert_eq!(PlaybackChoices::resolve(&tracks, "sub", ""), Some(-1));
+        tracks[0].id = 4;
+        assert_eq!(
+            PlaybackChoices::resolve(&tracks, "audio", "jpn · Main · AAC"),
+            Some(4)
+        );
+        tracks.push(tracks[0].clone());
+        assert_eq!(
+            PlaybackChoices::resolve(&tracks, "audio", "jpn · Main · AAC"),
+            None
+        );
+        assert_eq!(
+            PlaybackChoices::resolve(&tracks, "sub", "removed.srt"),
+            None
+        );
         Ok(())
     }
 }

@@ -143,6 +143,30 @@ mod win_hlsl {
 }
 
 fn main() {
+    for path in ["HEAD", "index"] {
+        if let Ok(out) = std::process::Command::new("git")
+            .args(["rev-parse", "--git-path", path])
+            .output()
+            && out.status.success()
+        {
+            println!(
+                "cargo:rerun-if-changed={}",
+                String::from_utf8_lossy(&out.stdout).trim()
+            );
+        }
+    }
+    let revision = std::process::Command::new("git")
+        .args(["describe", "--always", "--dirty", "--abbrev=10"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .unwrap_or_else(|| "source".into());
+    println!("cargo:rustc-env=SAKER_REV={}", revision.trim());
+    println!(
+        "cargo:rustc-env=SAKER_TARGET={}",
+        std::env::var("TARGET").unwrap_or_default()
+    );
     #[cfg(target_os = "windows")]
     {
         println!("cargo:rerun-if-changed=saker.rc");

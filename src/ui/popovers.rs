@@ -381,14 +381,19 @@ impl PlayerView {
         let base_font_px =
             (win_h * 0.033 * self.config.sub_scale.clamp(0.45, 2.0)).clamp(12.0, 54.0);
         let base_bottom_margin = if show_video_chrome {
-            if self.is_pip { 56.0 } else { 72.0 }
+            if self.is_pip { 98.0 } else { 108.0 }
         } else if self.is_pip {
             10.0
         } else {
             8.0
         };
         let sub_pos_offset = ((100 - self.config.sub_pos.clamp(50, 135)) as f32) * (win_h * 0.008);
-        let bottom_margin = (base_bottom_margin + sub_pos_offset).clamp(6.0, win_h * 0.75);
+        let min_margin = if show_video_chrome {
+            base_bottom_margin
+        } else {
+            6.0
+        };
+        let bottom_margin = (base_bottom_margin + sub_pos_offset).clamp(min_margin, win_h * 0.75);
         let top_margin = if show_video_chrome { 54.0 } else { 24.0 };
         let max_line_w = (win_w * 0.88).max(240.0);
 
@@ -548,11 +553,13 @@ impl PlayerView {
                 for bmp in &self.sub_layout_cache.bitmaps {
                     let vw = f32::from(bmp.video_w.max(1));
                     let vh = f32::from(bmp.video_h.max(1));
-                    let left = (f32::from(bmp.x) / vw) * win_w;
-                    let raw_top = (f32::from(bmp.y) / vh) * win_h - sub_pos_offset;
-                    let bw = (f32::from(bmp.width) / vw) * win_w;
-                    let bh = (f32::from(bmp.height) / vh) * win_h;
-                    let top = raw_top.clamp(8.0, (win_h - bh - 8.0).max(8.0));
+                    let scale = (win_w / vw).min(win_h / vh);
+                    let left = (win_w - vw * scale) * 0.5 + f32::from(bmp.x) * scale;
+                    let raw_top =
+                        (win_h - vh * scale) * 0.5 + f32::from(bmp.y) * scale - sub_pos_offset;
+                    let bw = f32::from(bmp.width) * scale;
+                    let bh = f32::from(bmp.height) * scale;
+                    let top = raw_top.clamp(8.0, (win_h - bh - min_margin).max(8.0));
                     root = root.child(
                         div()
                             .absolute()
@@ -947,7 +954,7 @@ impl PlayerView {
                                                         this.active_popover = ActivePopover::None;
                                                         let msg = format!(
                                                             "{}: {label_for_osd}",
-                                                            this.config.lang().tr("音轨", "Audio")
+                                                            this.config.lang().tr("请求切换音轨", "Switching audio")
                                                         );
                                                         this.show_osd(icons::AUDIO_LINES, msg, cx);
                                                         cx.stop_propagation();

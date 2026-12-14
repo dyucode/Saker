@@ -218,7 +218,7 @@ impl RustAudioEngine {
     pub fn new(wake_tx: Sender<WakeSignal>, cfg: &SakerConfig) -> Self {
         let hot = Arc::new(HotPlaybackState::new_for_rust_audio(cfg));
         let cold = Arc::new(Mutex::new(RustAudioColdMeta {
-            current_ao: SharedString::new_static("wasapi (rust)"),
+            current_ao: SharedString::default(),
             ..Default::default()
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1159,7 +1159,7 @@ fn open_symphonia_stream(path: &str) -> Result<OpenedAudioStream, String> {
         file_path: SharedString::from(path.to_string()),
         audio_codec: SharedString::from(codec_name),
         audio_format: SharedString::from(fmt_str),
-        current_ao: SharedString::new_static("wasapi (rust)"),
+        current_ao: SharedString::default(),
         last_error: SharedString::default(),
         embedded_lyrics: tags.lyrics,
         audio_channels: channels,
@@ -1435,9 +1435,7 @@ fn open_wasapi_session(
             IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eMultimedia, eRender,
         },
         System::{
-            Com::{
-                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-            },
+            Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
             Threading::CreateEventW,
         },
     };
@@ -1447,7 +1445,6 @@ fn open_wasapi_session(
     // SAFETY: Initializes Core Audio `IAudioClient` preferring zero-APO native `GetMixFormat()`
     // + hardware `GetDevicePeriod()` (~10ms) in Shared Mode (matching `libmpv` 1.0!).
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator
@@ -2298,6 +2295,12 @@ pub(crate) fn wasapi_render_loop_shared<F>(
     let mut seen_epoch = active_epoch.load(Ordering::Acquire);
     let mut seen_reload = ao_reload_gen.load(Ordering::Acquire);
     #[cfg(target_os = "windows")]
+    let com_initialized = {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        // SAFETY: One initialization for the lifetime of the dedicated render thread.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() }
+    };
+    #[cfg(target_os = "windows")]
     let mut session: Option<WasapiSession> = None;
     #[cfg(target_os = "macos")]
     let mut mac_session: Option<crate::platform::coreaudio_macos::CoreAudioSink> = None;
@@ -2315,6 +2318,10 @@ pub(crate) fn wasapi_render_loop_shared<F>(
     let mut epoch_source_secs: f64 = 0.0;
     let mut last_popped_pts_secs: f64 = -1.0;
     let mut last_null_tick = Instant::now();
+    #[cfg(target_os = "windows")]
+    let mut retry_at = Instant::now();
+    #[cfg(target_os = "windows")]
+    let mut last_dma = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
         let cur_ep = active_epoch.load(Ordering::Acquire);
@@ -2388,13 +2395,14 @@ pub(crate) fn wasapi_render_loop_shared<F>(
         #[cfg(target_os = "windows")]
         {
             // CRITICAL:
-            // 1. Only attempt initial `open_wasapi_session` ONCE (`!attempted_open`) or when
+            // 1. Back off null output probes. Attempt initial `open_wasapi_session` ONCE (`!attempted_open`) or when
             //    `WM_DEVICECHANGE` increments `ao_reload_gen` (`rel != seen_reload`) — NEVER hammer
             //    COM every 20ms when no speaker/Bluetooth is connected (`session == None`)!
             // 2. Compare `requested_exclusive` (NOT `actual exclusive`) so Exclusive->Shared fallback
             //    never thrashes!
             let need_reopen = rel != seen_reload
                 || !attempted_open
+                || (session.is_none() && Instant::now() >= retry_at)
                 || session.as_ref().is_some_and(|s| {
                     (s.source_rate_bound != 0 && s.source_rate_bound != want_rate)
                         || s.requested_exclusive != want_excl
@@ -2406,6 +2414,9 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 drop(session.take());
                 session = open_wasapi_session(want_rate, want_ch, want_excl);
                 let is_null = session.is_none();
+                last_dma = Instant::now();
+                retry_at = last_dma + Duration::from_secs(2);
+                let was_null = hot.current_ao_is_null.load(Ordering::Acquire);
                 hot.current_ao_is_null.store(is_null, Ordering::Release);
                 if is_null && let Some(clk) = master_clock {
                     clk.hw_active.store(false, Ordering::Release);
@@ -2415,8 +2426,11 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                     Some(_) => SharedString::new_static("wasapi (rust)"),
                     None => SharedString::new_static("null (rust)"),
                 };
-                on_ao_label(ao_label);
-                hot.cold_gen.fetch_add(1, Ordering::Release);
+                if !is_null || !was_null {
+                    on_ao_label(ao_label);
+                    hot.cold_gen.fetch_add(1, Ordering::Release);
+                    let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                }
             }
         }
 
@@ -2595,8 +2609,13 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 windows::Win32::System::Threading::WaitForSingleObject(sess.event_handle, 40)
             };
             if wait_ok.0 != 0 {
+                if last_dma.elapsed() >= Duration::from_secs(1) {
+                    session = None;
+                    attempted_open = false;
+                }
                 continue;
             }
+            last_dma = Instant::now();
             // Refresh epoch immediately after wakeup so seeks that fired while waiting flush
             // resampler/WSOLA state BEFORE pulling the next DMA period!
             let cur_ep_after_wait = active_epoch.load(Ordering::Acquire);
@@ -2613,7 +2632,11 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 fade_in_rem = 128;
             }
             // SAFETY: Valid active `IAudioClient` and `IAudioRenderClient`.
-            let pad = unsafe { sess.client.GetCurrentPadding() }.unwrap_or(sess.buffer_frames);
+            let Ok(pad) = (unsafe { sess.client.GetCurrentPadding() }) else {
+                session = None;
+                attempted_open = false;
+                continue;
+            };
             let avail = sess.buffer_frames.saturating_sub(pad);
             if avail == 0 {
                 continue;
@@ -2621,6 +2644,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             // SAFETY: Requests `avail` frames of IEEE float32 output buffer from WASAPI.
             let Ok(ptr) = (unsafe { sess.render.GetBuffer(avail) }) else {
                 session = None;
+                attempted_open = false;
                 continue;
             };
             let out_ch = sess.channels as usize;
@@ -2762,6 +2786,10 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 sess.total_written_dev_frames = sess
                     .total_written_dev_frames
                     .saturating_add(u64::from(avail));
+            } else {
+                session = None;
+                attempted_open = false;
+                continue;
             }
             if let Some(th) = decode_th {
                 th.unpark();
@@ -2821,6 +2849,13 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             continue;
         }
 
+        // Never consume a music track while the endpoint is missing. Leave the user's
+        // pause intent untouched so reconnect cannot resume a manually paused track.
+        #[cfg(target_os = "windows")]
+        if drives_position_and_eof {
+            thread::park_timeout(Duration::from_millis(100));
+            continue;
+        }
         // Graceful Null-Sink Pacemaker (when NO Bluetooth/speaker endpoint is connected yet!)
         // Sleep 8 ms (< `target_ring_frames` = 16.6 ms) so each tick drains cleanly at 1.00x
         // real-time without outrunning the low-latency decode watermark on macOS or headless CI.
@@ -2873,6 +2908,14 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    if com_initialized {
+        drop(session);
+        // SAFETY: Balanced on this same thread after all session references are dropped.
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2880,6 +2923,46 @@ mod tests {
     use super::*;
 
     static WASAPI_HW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    #[ignore = "requires Night.flac in SAKER_P0_FIXTURES"]
+    fn p0_real_music() -> Result<(), String> {
+        let dir = std::env::var("SAKER_P0_FIXTURES").map_err(|_| "missing fixtures")?;
+        let path = std::path::Path::new(&dir).join("Night.flac");
+        let (tx, _rx) = async_channel::bounded(8);
+        let eng = RustAudioEngine::new(tx, &SakerConfig::default());
+        eng.set_volume(0.0);
+        let start = Instant::now();
+        eng.load_file(path.to_str().ok_or("invalid path")?, None);
+        let mut snap = PlaybackSnapshot::default();
+        while start.elapsed() < Duration::from_secs(1) {
+            eng.sync_snapshot(&mut snap);
+            if snap.duration > 0.0 && !snap.current_ao.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ready = start.elapsed();
+        let pos = snap.position;
+        let missing = snap.output_missing();
+        thread::sleep(Duration::from_millis(2300));
+        eng.sync_snapshot(&mut snap);
+        eng.stop_for_exit();
+        println!(
+            "P0 Night ready {ready:?}, AO {:?}, {pos:.3} to {:.3}",
+            snap.current_ao, snap.position
+        );
+        assert!(
+            ready < Duration::from_secs(1) && snap.duration > 0.0 && !snap.current_ao.is_empty()
+        );
+        if missing && snap.output_missing() {
+            assert!((snap.position - pos).abs() < 0.001 && snap.output_mode() == "No output");
+            println!("SKIP real sound, music hold verified");
+        } else if !missing && !snap.output_missing() {
+            assert!(snap.position > pos + 1.0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_rust_audio_supported_extensions() -> Result<(), &'static str> {
@@ -2987,6 +3070,23 @@ mod tests {
         // Wait for initial WASAPI/Bluetooth radio wake (or Null-Sink transition) before timing 1.0x pace
         let wake_t0 = Instant::now();
         while eng.hot.position() <= 0.01 && wake_t0.elapsed() < Duration::from_secs(12) {
+            #[cfg(target_os = "windows")]
+            if eng.is_audio_on_null_sink() {
+                let pos = eng.hot.position();
+                thread::sleep(Duration::from_millis(300));
+                if eng.is_audio_on_null_sink() {
+                    let drift = (eng.hot.position() - pos).abs();
+                    eng.stop_for_exit();
+                    let _ = std::fs::remove_file(&tmp);
+                    if drift > 0.001 {
+                        return Err("music advanced on null output");
+                    }
+                    eprintln!(
+                        "SKIP real audio timing: no WASAPI session; null-output hold verified"
+                    );
+                    return Ok(());
+                }
+            }
             thread::sleep(Duration::from_millis(15));
         }
         let base_p = eng.hot.position();
@@ -3073,6 +3173,23 @@ mod tests {
 
         let wake_t0 = Instant::now();
         while eng.hot.position() <= 0.01 && wake_t0.elapsed() < Duration::from_secs(12) {
+            #[cfg(target_os = "windows")]
+            if eng.is_audio_on_null_sink() {
+                let pos = eng.hot.position();
+                thread::sleep(Duration::from_millis(300));
+                if eng.is_audio_on_null_sink() {
+                    let drift = (eng.hot.position() - pos).abs();
+                    eng.stop_for_exit();
+                    let _ = std::fs::remove_file(&tmp);
+                    if drift > 0.001 {
+                        return Err("music advanced on null output");
+                    }
+                    eprintln!(
+                        "SKIP real audio timing: no WASAPI session; null-output hold verified"
+                    );
+                    return Ok(());
+                }
+            }
             thread::sleep(Duration::from_millis(15));
         }
         let base_96k = eng.hot.position();

@@ -88,6 +88,8 @@ pub struct HotPlaybackState {
     pub display_resample: AtomicBool,
     pub current_ao_is_null: AtomicBool,
     pub audio_hotplug_gen: AtomicU64,
+    #[cfg(test)]
+    pub settled_pts: AtomicU64,
     pub cold_gen: AtomicU64,
     pub eof_count: AtomicU64,
 }
@@ -124,6 +126,8 @@ impl HotPlaybackState {
             display_resample: AtomicBool::new(cfg.display_resample),
             current_ao_is_null: AtomicBool::new(false),
             audio_hotplug_gen: AtomicU64::new(0),
+            #[cfg(test)]
+            settled_pts: AtomicU64::new(0),
             cold_gen: AtomicU64::new(1),
             eof_count: AtomicU64::new(0),
         }
@@ -298,6 +302,26 @@ pub struct FormatBadge {
 }
 
 impl PlaybackSnapshot {
+    pub fn output_missing(&self) -> bool {
+        self.has_media
+            && self.current_ao.starts_with("null")
+            && (self.is_audio_only
+                || (!self.audio_codec.is_empty() && self.audio_codec.as_ref() != "none"))
+    }
+    pub fn output_mode(&self) -> &'static str {
+        if self.current_ao.starts_with("null") {
+            "No output"
+        } else if self.current_ao.starts_with("wasapi-excl") {
+            "Exclusive"
+        } else if self.current_ao.as_ref() == "wasapi (rust)" {
+            "Shared"
+        } else if self.audio_passthrough_active {
+            "Bitstream"
+        } else {
+            "System"
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn is_hdr(&self) -> bool {
@@ -394,8 +418,13 @@ impl PlaybackSnapshot {
         };
         let passthrough_on = self.audio_passthrough_active;
         let hw_multichannel = passthrough_on || self.audio_hw_channels >= 6;
-        let hw_hires = self.audio_exclusive || self.audio_hw_samplerate > 48_000;
-        let hw_lossless = self.audio_exclusive || self.audio_hw_samplerate >= 44_100;
+        if self.output_missing() {
+            return badges;
+        }
+        let hw_hires =
+            self.current_ao.starts_with("wasapi-excl") || self.audio_hw_samplerate > 48_000;
+        let hw_lossless =
+            self.current_ao.starts_with("wasapi-excl") || self.audio_hw_samplerate >= 44_100;
 
         let has_atmos_hint = contains_ascii_nocase(ac, b"atmos")
             || contains_ascii_nocase(track_s, b"atmos")
@@ -2519,6 +2548,35 @@ pub enum MediaBackend {
 }
 
 impl MediaBackend {
+    pub fn restore_choices(
+        &self,
+        choices: &mut crate::storage::PlaybackChoices,
+        tracks: &[MediaTrack],
+    ) {
+        use crate::storage::PlaybackChoices;
+        let delta = choices.delay_ms.clamp(-60_000, 60_000) - self.sub_delay_ms();
+        if delta != 0 {
+            let _ = self.adjust_sub_delay_ms(delta);
+        }
+        if let Some(label) = &choices.audio
+            && let Some(id) = PlaybackChoices::resolve(tracks, "audio", label)
+        {
+            if !tracks
+                .iter()
+                .any(|t| t.kind == "audio" && t.id == id && t.selected)
+            {
+                self.select_audio_track(id);
+            }
+            choices.audio = None;
+        }
+        if let Some(label) = &choices.subtitle
+            && let Some(id) = PlaybackChoices::resolve(tracks, "sub", label)
+        {
+            self.select_sub_track(id);
+            choices.subtitle = None;
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn hot(&self) -> &HotPlaybackState {
@@ -2874,10 +2932,10 @@ impl MediaBackend {
 
     #[must_use]
     pub fn sub_delay_ms(&self) -> i64 {
-        if let Self::Mpv(e) = self {
-            e.sub_delay_ms()
-        } else {
-            0
+        match self {
+            Self::Mpv(e) => e.sub_delay_ms(),
+            Self::RustVideo(e) => e.hot.sub_delay_ms.load(Ordering::Acquire),
+            Self::RustAudio(_) => 0,
         }
     }
 
@@ -3357,6 +3415,9 @@ mod tests {
                         snap.av_sync * 1000.0
                     );
                 }
+                let landed = f64::from_bits(eng.hot.settled_pts.load(Ordering::Acquire));
+                println!("P0 NAS exact target={settle_target} settled={landed:.3}");
+                assert!((landed - settle_target).abs() <= 0.100 && snap.position > landed);
                 let total_drops_after_seek = snap.dropped_frames - start_drops;
                 if total_drops_after_seek > 1 {
                     eng.stop_for_exit();
