@@ -639,6 +639,9 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
                 ? L10n.tr("就绪 · USB DAC 独占自动采样率", "Ready · USB DAC Exclusive Auto-Rate")
                 : L10n.tr("就绪 · 共享 48kHz (ARM64 NEON Kaiser-Sinc)", "Ready · Shared 48kHz (ARM64 NEON Kaiser-Sinc)")
         }
+        if snap.deviceRate == 0 {
+            return L10n.tr("等待音频输出设备", "Waiting for audio output")
+        }
         let srcKhz = String(format: "%.1f", Double(snap.sampleRate) / 1000.0)
         let devRate = snap.deviceRate > 0 ? snap.deviceRate : 48_000
         let devKhz = String(format: "%.1f", Double(devRate) / 1000.0)
@@ -697,7 +700,10 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
                 let srcKhz = String(format: "%.1f kHz", Double(snap.sampleRate) / 1000.0)
                 let devRate = snap.deviceRate > 0 ? snap.deviceRate : 48_000
                 let devKhz = String(format: "%.1f kHz", Double(devRate) / 1000.0)
-                if snap.bitExact {
+                if snap.deviceRate == 0 {
+                    self.audioSubtitleLabel.stringValue = L10n.tr("等待音频输出设备", "Waiting for audio output")
+                    self.refreshBadges([])
+                } else if snap.bitExact {
                     self.audioSubtitleLabel.stringValue = "\(snap.codec) · \(srcKhz) · Bit-Exact 1:1"
                     self.refreshBadges(["Bit-Exact 1:1", "\(snap.codec) \(srcKhz)"])
                 } else if snap.exclusiveActive {
@@ -837,7 +843,9 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             title: st.title,
             position: st.position,
             duration: st.duration,
-            isAudio: st.isAudioOnly
+            isAudio: st.isAudioOnly,
+            tracks: st.tracks,
+            subDelay: st.subDelay
         )
     }
 
@@ -1221,6 +1229,19 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     // MARK: - MPVEngineDelegate
 
     public func mpvEngineDidLoadFile(_ engine: MPVEngine, state: PlaybackState) {
+        let saved = HistoryStore.shared.items.first(where: { $0.path == state.filePath })
+        func uniqueID(_ kind: String, _ key: String?) -> Int64? {
+            guard let key, !key.isEmpty else { return nil }
+            let matches = state.tracks.filter { $0.kind == kind && $0.resumeKey == key }
+            return matches.count == 1 ? matches.first?.id : nil
+        }
+        engine.setSubDelay(saved?.subtitleDelay ?? 0)
+        if let id = uniqueID("audio", saved?.audioKey) { engine.selectAudioTrack(id) }
+        if saved?.subtitleKey == "" {
+            engine.selectSubtitleTrack(-1)
+        } else if let id = uniqueID("sub", saved?.subtitleKey) {
+            engine.selectSubtitleTrack(id)
+        }
         audioStageView.isHidden = !state.isAudioOnly
         if state.isAudioOnly {
             audioTitleLabel.stringValue = state.title

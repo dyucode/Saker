@@ -533,7 +533,7 @@ impl CoreAudioSink {
             let hw_rate = hal.active_rate;
             let hog_on = hal.hog_acquired;
             if let Some(mut sink) = Self::open_exact_rate(hw_rate, sample_rate) {
-                sink.exclusive_active = hog_on || (hw_rate == sample_rate);
+                sink.exclusive_active = hog_on;
                 sink.hal_guard = Some(hal);
                 return Some(sink);
             }
@@ -542,7 +542,7 @@ impl CoreAudioSink {
             if hal.hog_acquired {
                 hal.release_hog_only();
                 if let Some(mut sink) = Self::open_exact_rate(hw_rate, sample_rate) {
-                    sink.exclusive_active = hw_rate == sample_rate;
+                    sink.exclusive_active = false;
                     sink.hal_guard = Some(hal);
                     return Some(sink);
                 }

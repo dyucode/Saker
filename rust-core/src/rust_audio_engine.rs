@@ -573,6 +573,8 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
 
     #[cfg(target_os = "macos")]
     let mut sink: Option<CoreAudioSink> = None;
+    #[cfg(target_os = "macos")]
+    let mut last_open = std::time::Instant::now();
 
     loop {
         // Drain pending commands
@@ -599,7 +601,8 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
                             // Drop old sink first so CoreAudio HAL releases previous Hog/rate lock cleanly.
                             drop(sink.take());
                             sink = CoreAudioSink::open(source_rate, want_excl);
-                            device_rate = sink.as_ref().map_or(48_000, |s| s.device_rate);
+                            last_open = std::time::Instant::now();
+                            device_rate = sink.as_ref().map_or(0, |s| s.device_rate);
                             exclusive_active = sink.as_ref().is_some_and(|s| s.exclusive_active);
                         }
                         #[cfg(not(target_os = "macos"))]
@@ -612,6 +615,7 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
                         let mut snap = shared.snapshot.lock();
                         snap.device_rate = device_rate;
                         snap.exclusive_active = exclusive_active;
+                        snap.bit_exact = false;
                     }
                 }
                 EngineCmd::Load { path, start_secs } => {
@@ -632,7 +636,8 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
                         {
                             drop(sink.take());
                             sink = CoreAudioSink::open(source_rate, want_excl);
-                            device_rate = sink.as_ref().map_or(48_000, |s| s.device_rate);
+                            last_open = std::time::Instant::now();
+                            device_rate = sink.as_ref().map_or(0, |s| s.device_rate);
                             exclusive_active = sink.as_ref().is_some_and(|s| s.exclusive_active);
                         }
                         #[cfg(not(target_os = "macos"))]
@@ -652,9 +657,7 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
                             device_rate,
                             channels: ch,
                             exclusive_active,
-                            bit_exact: source_rate == device_rate
-                                && !peq.is_enabled()
-                                && !crossfeed.is_enabled(),
+                            bit_exact: false,
                             codec,
                             lyric_line: String::new(),
                             lyric_translation: String::new(),
@@ -685,6 +688,15 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
 
         if shared.paused.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(12));
+            continue;
+        }
+
+        #[cfg(target_os = "macos")]
+        if sink.is_none() {
+            if last_open.elapsed() >= Duration::from_secs(2) {
+                shared.cmds.lock().push_back(EngineCmd::ReopenSink);
+            }
+            thread::sleep(Duration::from_millis(50));
             continue;
         }
 
@@ -764,10 +776,8 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
         };
         snap.device_rate = device_rate;
         snap.exclusive_active = exclusive_active;
-        snap.bit_exact = source_rate == device_rate
-            && (speed - 1.0).abs() < 0.001
-            && !peq.is_enabled()
-            && !crossfeed.is_enabled();
+        // The mixer applies gain and a limiter. Equal sample rates do not prove bit identity.
+        snap.bit_exact = false;
         snap.paused = shared.paused.load(Ordering::Acquire);
         if eof_hit {
             snap.eof = true;

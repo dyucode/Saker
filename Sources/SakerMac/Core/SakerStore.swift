@@ -8,6 +8,11 @@ public struct MediaTrack: Identifiable, Equatable {
     public let codec: String
     public let selected: Bool
 
+    public var resumeKey: String? {
+        guard !lang.isEmpty || !title.isEmpty || !codec.isEmpty else { return nil }
+        return [lang, title, codec].joined(separator: "\u{1f}")
+    }
+
     public var displayLabel: String {
         var parts: [String] = []
         if !title.isEmpty { parts.append(title) }
@@ -31,6 +36,9 @@ public struct HistoryItem: Codable, Equatable, Identifiable {
     public var duration: Double
     public var lastOpened: Date
     public var isAudio: Bool
+    public var audioKey: String?
+    public var subtitleKey: String?
+    public var subtitleDelay: Double?
 }
 
 public struct SubtitleAutoFitResult: Equatable {
@@ -183,9 +191,12 @@ public final class HistoryStore {
         items = decoded.sorted { $0.lastOpened > $1.lastOpened }
     }
 
-    public func saveProgress(path: String, title: String, position: Double, duration: Double, isAudio: Bool) {
+    public func saveProgress(path: String, title: String, position: Double, duration: Double, isAudio: Bool, tracks: [MediaTrack] = [], subDelay: Double = 0) {
         guard !path.isEmpty else { return }
         let cleanPos = (duration > 15 && position > duration - 8) ? 0.0 : max(0.0, position)
+        let subtitles = tracks.filter { $0.kind == "sub" }
+        let selectedSub = subtitles.first(where: { $0.selected })
+        let subKey = !subtitles.isEmpty && selectedSub == nil ? "" : selectedSub?.resumeKey
         items.removeAll { $0.path == path }
         items.insert(
             HistoryItem(
@@ -194,7 +205,10 @@ public final class HistoryStore {
                 position: cleanPos,
                 duration: max(0.0, duration),
                 lastOpened: Date(),
-                isAudio: isAudio
+                isAudio: isAudio,
+                audioKey: tracks.first(where: { $0.kind == "audio" && $0.selected })?.resumeKey,
+                subtitleKey: subKey,
+                subtitleDelay: subDelay.isFinite ? subDelay : nil
             ),
             at: 0
         )
