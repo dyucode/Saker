@@ -15,6 +15,7 @@ typedef void (*fn_mpv_wakeup)(mpv_handle *);
 typedef mpv_event *(*fn_mpv_wait_event)(mpv_handle *, double);
 typedef void (*fn_mpv_free)(void *);
 typedef const char *(*fn_mpv_error_string)(int);
+typedef int (*fn_mpv_set_option)(mpv_handle *, const char *, mpv_format, void *);
 typedef int (*fn_mpv_set_option_string)(mpv_handle *, const char *, const char *);
 typedef int (*fn_mpv_set_property_async)(mpv_handle *, uint64_t, const char *, mpv_format, void *);
 typedef int (*fn_mpv_get_property)(mpv_handle *, const char *, mpv_format, void *);
@@ -37,6 +38,7 @@ static fn_mpv_wakeup p_wakeup = NULL;
 static fn_mpv_wait_event p_wait_event = NULL;
 static fn_mpv_free p_free = NULL;
 static fn_mpv_error_string p_error_string = NULL;
+static fn_mpv_set_option p_set_option = NULL;
 static fn_mpv_set_option_string p_set_option_string = NULL;
 static fn_mpv_set_property_async p_set_property_async = NULL;
 static fn_mpv_get_property p_get_property = NULL;
@@ -124,6 +126,7 @@ bool saker_mpv_load(const char *preferred_path, char *err_buf, size_t err_buf_le
     LOAD_SYM(p_wait_event, "mpv_wait_event");
     LOAD_SYM(p_free, "mpv_free");
     LOAD_SYM(p_error_string, "mpv_error_string");
+    LOAD_SYM(p_set_option, "mpv_set_option");
     LOAD_SYM(p_set_option_string, "mpv_set_option_string");
     LOAD_SYM(p_set_property_async, "mpv_set_property_async");
     LOAD_SYM(p_get_property, "mpv_get_property");
@@ -153,6 +156,9 @@ const char *saker_mpv_error_string(int error) { return p_error_string ? p_error_
 
 int saker_mpv_set_option_string(mpv_handle *ctx, const char *name, const char *data) {
     return p_set_option_string ? p_set_option_string(ctx, name, data) : -1;
+}
+int saker_mpv_set_option_int64(mpv_handle *ctx, const char *name, int64_t value) {
+    return (p_set_option && ctx && name) ? p_set_option(ctx, name, MPV_FORMAT_INT64, &value) : -1;
 }
 int saker_mpv_set_property_string_async(mpv_handle *ctx, const char *name, const char *data) {
     if (!p_set_property_async || !ctx || !name || !data) return -1;

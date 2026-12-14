@@ -1,24 +1,57 @@
-//! Native macOS Apple Silicon `CoreAudio` (`AudioToolbox.framework` `AudioQueue`) wait-free stereo
-//! float32 output sink for Saker's Pure-Rust Hi-Fi Music Engine (`v1.5`).
+//! Native macOS Apple Silicon `CoreAudio` (`AudioToolbox.framework` `AudioQueue` +
+//! `CoreAudio.framework` HAL) wait-free stereo float32 output sink for Saker's Pure-Rust
+//! Hi-Fi Music Engine (`v1.5`).
 //!
 //! Architecture:
-//! - Zero external crate dependencies: links macOS system `AudioToolbox.framework` directly.
+//! - Zero external crate dependencies: links macOS system `AudioToolbox` + `CoreAudio` directly.
 //! - Real-time callback thread is **100% wait-free & allocation-free**: reads stereo `f32` frames
 //!   from a lock-free `SpscRing<[f32; 2], 8192>` and writes straight into `AudioQueueBuffer.mAudioData`.
-//! - Supports arbitrary native sample rates (44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz) so macOS
-//!   `CoreAudio` + Saker's 32-Tap Kaiser Sinc NEON + 10-Band 64-bit PEQ + Crossfeed + DSD64/128/256 +
-//!   24-Band FFT Spectrum work end-to-end on Apple Silicon.
+//! - **USB DAC Exclusive / Auto Sample-Rate Mode**: queries hardware supported nominal sample rates
+//!   (`44.1 / 48 / 88.2 / 96 / 176.4 / 192 / 384 kHz`), switches the DAC clock to match the track's
+//!   exact sample rate (enabling Saker's **0-instruction Bit-Exact 1:1 Passthrough**), optionally
+//!   acquires `kAudioDevicePropertyHogMode` exclusive ownership, and **restores** both Hog Mode and
+//!   original system sample rate deterministically in `Drop`.
 
 use crate::ring_buffer::SpscRing;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 const K_AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6C70_636D; // 'lpcm'
 const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
 const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
 const NUM_AQ_BUFFERS: usize = 3;
 const COREAUDIO_RING_CAP: usize = 8192;
+
+// CoreAudio HAL property selectors & scopes (`<CoreAudio/AudioHardware.h>`)
+type AudioObjectID = u32;
+const K_AUDIO_OBJECT_SYSTEM_OBJECT: AudioObjectID = 1;
+const K_AUDIO_OBJECT_UNKNOWN: AudioObjectID = 0;
+const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676C_6F62; // 'glob'
+const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: u32 = 0x6F75_7470; // 'outp'
+const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = 0x644F_7574; // 'dOut'
+const K_AUDIO_DEVICE_PROPERTY_HOG_MODE: u32 = 0x6F69_6E6B; // 'oink'
+const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = 0x6E73_7274; // 'nsrt'
+const K_AUDIO_DEVICE_PROPERTY_AVAILABLE_NOMINAL_SAMPLE_RATES: u32 = 0x6E73_7223; // 'nsr#'
+
+#[repr(C)]
+#[allow(clippy::struct_field_names)]
+#[derive(Clone, Copy)]
+struct AudioObjectPropertyAddress {
+    m_selector: u32,
+    m_scope: u32,
+    m_element: u32,
+}
+
+#[repr(C)]
+#[allow(clippy::struct_field_names)]
+#[derive(Clone, Copy)]
+pub struct AudioValueRange {
+    pub m_minimum: f64,
+    pub m_maximum: f64,
+}
 
 #[repr(C)]
 #[allow(clippy::struct_field_names)]
@@ -81,6 +114,321 @@ unsafe extern "C" {
     fn AudioQueueStart(in_aq: AudioQueueRef, in_start_time: *const c_void) -> OSStatus;
     fn AudioQueueStop(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
     fn AudioQueueDispose(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectGetPropertyDataSize(
+        in_object_id: AudioObjectID,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const c_void,
+        out_data_size: *mut u32,
+    ) -> OSStatus;
+
+    fn AudioObjectGetPropertyData(
+        in_object_id: AudioObjectID,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const c_void,
+        io_data_size: *mut u32,
+        out_data: *mut c_void,
+    ) -> OSStatus;
+
+    fn AudioObjectSetPropertyData(
+        in_object_id: AudioObjectID,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const c_void,
+        in_data_size: u32,
+        in_data: *const c_void,
+    ) -> OSStatus;
+
+    fn AudioObjectIsPropertySettable(
+        in_object_id: AudioObjectID,
+        in_address: *const AudioObjectPropertyAddress,
+        out_is_settable: *mut u8,
+    ) -> OSStatus;
+}
+
+/// Selects the optimal DAC hardware sample rate from `CoreAudio` HAL `AudioValueRange` entries.
+/// Prefers an exact `1:1` match (0-instruction Bit-Exact passthrough), then `2×` integer multiple,
+/// then falls back to `fallback_rate`.
+#[must_use]
+pub fn pick_best_hardware_rate(
+    source_rate: u32,
+    ranges: &[AudioValueRange],
+    fallback_rate: u32,
+) -> u32 {
+    let target = f64::from(source_rate.clamp(8_000, 384_000));
+    let supports = |r: f64| -> bool {
+        ranges
+            .iter()
+            .any(|rng| r + 1.0 >= rng.m_minimum && r - 1.0 <= rng.m_maximum)
+    };
+    if supports(target) {
+        return target.round() as u32;
+    }
+    if target * 2.0 <= 384_000.0 && supports(target * 2.0) {
+        return (target * 2.0).round() as u32;
+    }
+    if target * 0.5 >= 44_100.0 && supports(target * 0.5) {
+        return (target * 0.5).round() as u32;
+    }
+    for &std_rate in &[192_000.0_f64, 96_000.0, 48_000.0, 44_100.0] {
+        if std_rate >= target && supports(std_rate) {
+            return std_rate as u32;
+        }
+    }
+    fallback_rate.clamp(8_000, 384_000)
+}
+
+/// RAII CoreAudio HAL session that switches the default output device's hardware sample rate
+/// and optionally acquires exclusive Hog Mode (`kAudioDevicePropertyHogMode`), restoring both
+/// automatically on `Drop`.
+struct CoreAudioHalGuard {
+    device_id: AudioObjectID,
+    original_rate: f64,
+    rate_changed: bool,
+    hog_acquired: bool,
+    active_rate: u32,
+}
+
+impl CoreAudioHalGuard {
+    fn default_output_device() -> Option<AudioObjectID> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut dev_id: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
+        let mut size = std::mem::size_of::<AudioObjectID>() as u32;
+        // SAFETY: Queries system default output AudioDeviceID into stack local `dev_id`.
+        let st = unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &raw const addr,
+                0,
+                std::ptr::null(),
+                &raw mut size,
+                (&raw mut dev_id).cast::<c_void>(),
+            )
+        };
+        (st == 0 && dev_id != K_AUDIO_OBJECT_UNKNOWN).then_some(dev_id)
+    }
+
+    fn read_nominal_rate(device_id: AudioObjectID) -> Option<f64> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut rate = 0.0_f64;
+        let mut size = std::mem::size_of::<f64>() as u32;
+        // SAFETY: Queries nominal hardware sample rate (`f64`) from valid `device_id`.
+        let st = unsafe {
+            AudioObjectGetPropertyData(
+                device_id,
+                &raw const addr,
+                0,
+                std::ptr::null(),
+                &raw mut size,
+                (&raw mut rate).cast::<c_void>(),
+            )
+        };
+        (st == 0 && (8_000.0..=768_000.0).contains(&rate)).then_some(rate)
+    }
+
+    fn read_supported_rates(device_id: AudioObjectID) -> Vec<AudioValueRange> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_AVAILABLE_NOMINAL_SAMPLE_RATES,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut byte_size = 0_u32;
+        // SAFETY: Queries required byte size for `AudioValueRange` array.
+        let st = unsafe {
+            AudioObjectGetPropertyDataSize(
+                device_id,
+                &raw const addr,
+                0,
+                std::ptr::null(),
+                &raw mut byte_size,
+            )
+        };
+        if st != 0 || byte_size == 0 {
+            return Vec::new();
+        }
+        let count = (byte_size as usize) / std::mem::size_of::<AudioValueRange>();
+        if count == 0 || count > 256 {
+            return Vec::new();
+        }
+        let mut ranges = vec![
+            AudioValueRange {
+                m_minimum: 0.0,
+                m_maximum: 0.0,
+            };
+            count
+        ];
+        let mut io_size = (count * std::mem::size_of::<AudioValueRange>()) as u32;
+        // SAFETY: `ranges` holds `count` `AudioValueRange` elements matching `io_size`.
+        let st2 = unsafe {
+            AudioObjectGetPropertyData(
+                device_id,
+                &raw const addr,
+                0,
+                std::ptr::null(),
+                &raw mut io_size,
+                ranges.as_mut_ptr().cast::<c_void>(),
+            )
+        };
+        if st2 != 0 {
+            return Vec::new();
+        }
+        let actual = (io_size as usize) / std::mem::size_of::<AudioValueRange>();
+        ranges.truncate(actual);
+        ranges
+    }
+
+    fn acquire_exclusive_and_rate(source_rate: u32) -> Option<Self> {
+        let device_id = Self::default_output_device()?;
+        let original_rate = Self::read_nominal_rate(device_id).unwrap_or(48_000.0);
+        let ranges = Self::read_supported_rates(device_id);
+        let best_rate = pick_best_hardware_rate(source_rate, &ranges, original_rate.round() as u32);
+
+        let mut rate_changed = false;
+        let mut active_rate = original_rate.round() as u32;
+
+        if (f64::from(best_rate) - original_rate).abs() > 1.0 {
+            let addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let mut settable = 0_u8;
+            // SAFETY: Checks whether hardware sample rate can be switched programmatically.
+            let q = unsafe {
+                AudioObjectIsPropertySettable(device_id, &raw const addr, &raw mut settable)
+            };
+            if q == 0 && settable != 0 {
+                let target_f64 = f64::from(best_rate);
+                // SAFETY: Switches DAC hardware nominal sample rate to `target_f64`.
+                let set_st = unsafe {
+                    AudioObjectSetPropertyData(
+                        device_id,
+                        &raw const addr,
+                        0,
+                        std::ptr::null(),
+                        std::mem::size_of::<f64>() as u32,
+                        (&raw const target_f64).cast::<c_void>(),
+                    )
+                };
+                if set_st == 0 {
+                    // Wait briefly (up to 120ms) for USB DAC PLL clock lock
+                    for _ in 0..12 {
+                        if let Some(cur) = Self::read_nominal_rate(device_id)
+                            && (cur - target_f64).abs() <= 1.0
+                        {
+                            active_rate = best_rate;
+                            rate_changed = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if !rate_changed && let Some(cur) = Self::read_nominal_rate(device_id) {
+                        active_rate = cur.round() as u32;
+                        rate_changed = (cur - original_rate).abs() > 1.0;
+                    }
+                }
+            }
+        }
+
+        // Attempt CoreAudio HAL Hog Mode (exclusive hardware DAC ownership for our PID)
+        let mut hog_acquired = false;
+        let hog_addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_HOG_MODE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut hog_settable = 0_u8;
+        // SAFETY: Queries whether output device supports exclusive Hog Mode.
+        let hq = unsafe {
+            AudioObjectIsPropertySettable(device_id, &raw const hog_addr, &raw mut hog_settable)
+        };
+        if hq == 0 && hog_settable != 0 {
+            let pid: i32 = std::process::id() as i32;
+            // SAFETY: Claims exclusive HAL Hog Mode for current process `pid`.
+            let hs = unsafe {
+                AudioObjectSetPropertyData(
+                    device_id,
+                    &raw const hog_addr,
+                    0,
+                    std::ptr::null(),
+                    std::mem::size_of::<i32>() as u32,
+                    (&raw const pid).cast::<c_void>(),
+                )
+            };
+            if hs == 0 {
+                hog_acquired = true;
+            }
+        }
+
+        Some(Self {
+            device_id,
+            original_rate,
+            rate_changed,
+            hog_acquired,
+            active_rate: active_rate.clamp(8_000, 384_000),
+        })
+    }
+
+    fn release_hog_only(&mut self) {
+        if self.hog_acquired {
+            let hog_addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_DEVICE_PROPERTY_HOG_MODE,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let release_pid: i32 = -1;
+            // SAFETY: Releases exclusive HAL Hog Mode (`pid = -1`).
+            unsafe {
+                let _ = AudioObjectSetPropertyData(
+                    self.device_id,
+                    &raw const hog_addr,
+                    0,
+                    std::ptr::null(),
+                    std::mem::size_of::<i32>() as u32,
+                    (&raw const release_pid).cast::<c_void>(),
+                );
+            }
+            self.hog_acquired = false;
+        }
+    }
+}
+
+impl Drop for CoreAudioHalGuard {
+    fn drop(&mut self) {
+        self.release_hog_only();
+        if self.rate_changed {
+            let addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let orig = self.original_rate;
+            // SAFETY: Restores original system nominal sample rate upon stop/exit.
+            unsafe {
+                let _ = AudioObjectSetPropertyData(
+                    self.device_id,
+                    &raw const addr,
+                    0,
+                    std::ptr::null(),
+                    std::mem::size_of::<f64>() as u32,
+                    (&raw const orig).cast::<c_void>(),
+                );
+            }
+        }
+    }
 }
 
 struct CoreAudioShared {
@@ -148,8 +496,10 @@ pub struct CoreAudioSink {
     queue: AudioQueueRef,
     shared: Arc<CoreAudioShared>,
     user_data_raw: *const CoreAudioShared,
+    _hal_guard: Option<CoreAudioHalGuard>,
     pub device_rate: u32,
     pub source_rate_bound: u32,
+    pub exclusive_active: bool,
 }
 
 // SAFETY: `CoreAudioSink` owns its `AudioQueueRef` exclusively on the audio render thread and
@@ -157,22 +507,38 @@ pub struct CoreAudioSink {
 unsafe impl Send for CoreAudioSink {}
 
 impl CoreAudioSink {
-    /// Opens a live macOS `CoreAudio` `AudioQueue` output at `sample_rate` Hz stereo float32
-    /// (or 48 kHz macOS system mix rate in shared mode so Saker's 32-Tap Kaiser Sinc NEON
-    /// resampler handles 96/192 kHz cleanly across `AirPods`, built-in speakers, and virtual audio).
-    /// Returns `None` gracefully on headless hosts without an active audio output device.
+    /// Opens a live macOS `CoreAudio` output session.
+    /// - When `exclusive == true`: queries `CoreAudio` HAL supported hardware rates, switches the
+    ///   USB DAC / audio interface clock to match `sample_rate` (enabling 0-instruction 1:1
+    ///   Bit-Exact passthrough), and requests HAL Hog Mode with automatic fallback if unsupported.
+    /// - When `exclusive == false`: opens at the current system output rate (typically 48 kHz)
+    ///   so Saker's 32-Tap Kaiser Sinc NEON resampler handles 96/192 kHz cleanly across `AirPods`,
+    ///   built-in speakers, and Bluetooth.
+    /// - Returns `None` gracefully on headless hosts without an active audio output device.
     #[must_use]
     pub fn open(sample_rate: u32, exclusive: bool) -> Option<Self> {
-        let target_rate = if exclusive {
-            sample_rate.clamp(8_000, 384_000)
-        } else {
-            48_000
-        };
-        Self::open_exact_rate(target_rate, sample_rate).or_else(|| {
-            (target_rate != 48_000)
-                .then(|| Self::open_exact_rate(48_000, sample_rate))
-                .flatten()
-        })
+        if exclusive
+            && let Some(mut hal) = CoreAudioHalGuard::acquire_exclusive_and_rate(sample_rate)
+        {
+            let hw_rate = hal.active_rate;
+            let hog_on = hal.hog_acquired;
+            if let Some(mut sink) = Self::open_exact_rate(hw_rate, sample_rate) {
+                sink.exclusive_active = hog_on || (hw_rate == sample_rate);
+                sink._hal_guard = Some(hal);
+                return Some(sink);
+            }
+            // Some USB/BT devices reject AudioQueue while Hog Mode is held; release Hog
+            // while preserving the hardware sample-rate switch and retry cleanly.
+            if hal.hog_acquired {
+                hal.release_hog_only();
+                if let Some(mut sink) = Self::open_exact_rate(hw_rate, sample_rate) {
+                    sink.exclusive_active = hw_rate == sample_rate;
+                    sink._hal_guard = Some(hal);
+                    return Some(sink);
+                }
+            }
+        }
+        Self::open_exact_rate(48_000, sample_rate)
     }
 
     fn open_exact_rate(rate: u32, source_rate_bound: u32) -> Option<Self> {
@@ -261,8 +627,10 @@ impl CoreAudioSink {
             queue,
             shared,
             user_data_raw,
+            _hal_guard: None,
             device_rate: rate,
             source_rate_bound,
+            exclusive_active: false,
         })
     }
 
@@ -296,10 +664,49 @@ impl Drop for CoreAudioSink {
         self.shared.stopping.store(true, Ordering::Release);
         // SAFETY: `AudioQueueStop(queue, 1)` + `AudioQueueDispose(queue, 1)` synchronously halt
         // all real-time callbacks before reclaiming the `Arc<CoreAudioShared>` raw pointer.
+        // `_hal_guard` drops immediately afterward to release Hog Mode & restore hardware sample rate.
         unsafe {
             let _ = AudioQueueStop(self.queue, 1);
             let _ = AudioQueueDispose(self.queue, 1);
             drop(Arc::from_raw(self.user_data_raw));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hal_hardware_rate_selector_prefers_bit_exact() -> Result<(), &'static str> {
+        let dac_ranges = [
+            AudioValueRange {
+                m_minimum: 44_100.0,
+                m_maximum: 44_100.0,
+            },
+            AudioValueRange {
+                m_minimum: 48_000.0,
+                m_maximum: 48_000.0,
+            },
+            AudioValueRange {
+                m_minimum: 96_000.0,
+                m_maximum: 96_000.0,
+            },
+            AudioValueRange {
+                m_minimum: 192_000.0,
+                m_maximum: 192_000.0,
+            },
+        ];
+        if pick_best_hardware_rate(96_000, &dac_ranges, 48_000) != 96_000 {
+            return Err("Expected exact 1:1 96kHz hardware lock");
+        }
+        if pick_best_hardware_rate(44_100, &dac_ranges, 48_000) != 44_100 {
+            return Err("Expected exact 1:1 44.1kHz hardware lock");
+        }
+        // 88.2kHz not listed -> 2x multiple (176.4kHz) not listed -> nearest >= standard (96kHz)
+        if pick_best_hardware_rate(88_200, &dac_ranges, 48_000) != 96_000 {
+            return Err("Expected graceful fallback to 96kHz");
+        }
+        Ok(())
     }
 }

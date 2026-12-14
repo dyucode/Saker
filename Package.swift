@@ -37,7 +37,9 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("MediaPlayer"),
                 .linkedFramework("AVFoundation"),
-                .linkedFramework("AudioToolbox")
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("Metal")
             ]
         ),
         .testTarget(
@@ -46,7 +48,9 @@ let package = Package(
             path: "Tests/SakerMacTests",
             linkerSettings: [
                 .unsafeFlags(["-L\(rustCoreLibDir)", "-lsaker_core"]),
-                .linkedFramework("AudioToolbox")
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("Metal")
             ]
         )
     ]

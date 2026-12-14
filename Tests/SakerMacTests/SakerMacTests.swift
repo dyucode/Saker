@@ -96,7 +96,23 @@ final class SakerMacTests: XCTestCase {
             ChapterItem(id: 0, title: "Opening", startSeconds: 0.0),
             ChapterItem(id: 1, title: "Act I", startSeconds: 120.0)
         ]
-        inspector.update(state: mockState, playlist: ["/Movies/Test.mkv", "/Movies/Test2.mkv"])
+        let mockCue = CueSheetData(
+            albumTitle: "The Dark Side of the Moon",
+            albumPerformer: "Pink Floyd",
+            audioPath: "/Music/Album.flac",
+            tracks: [
+                CueTrackItem(id: 1, title: "Speak to Me", performer: "Pink Floyd", startSeconds: 0.0),
+                CueTrackItem(id: 2, title: "Breathe", performer: "Pink Floyd", startSeconds: 67.49)
+            ]
+        )
+        inspector.update(
+            state: mockState,
+            playlist: ["/Movies/Test.mkv", "/Movies/Test2.mkv"],
+            cue: mockCue,
+            activeCueTrack: 1,
+            audioRoute: "FLAC · 96.0 kHz → 96.0 kHz · Bit-Exact 1:1",
+            rendererStatus: "OpenGL Core · EDR 1.0×"
+        )
 
         var callbackCount = 0
         inspector.onSelectSubTrack = { _ in callbackCount += 1 }
@@ -109,8 +125,13 @@ final class SakerMacTests: XCTestCase {
         inspector.onSetSpeed = { _ in callbackCount += 1 }
         inspector.onToggleHwdec = { _ in callbackCount += 1 }
         inspector.onToggleDeband = { _ in callbackCount += 1 }
+        inspector.onToggleMetalRenderer = { _ in callbackCount += 1 }
+        inspector.onToggleDacExclusive = { _ in callbackCount += 1 }
         inspector.onSetPeqPreset = { _ in callbackCount += 1 }
+        inspector.onSetPeqBand = { _, _ in callbackCount += 1 }
+        inspector.onImportAutoEq = { callbackCount += 1 }
         inspector.onToggleCrossfeed = { _ in callbackCount += 1 }
+        inspector.onSelectCueTrack = { _ in callbackCount += 1 }
         inspector.onOpenPlaylistItem = { _ in callbackCount += 1 }
         inspector.onSeekChapter = { _ in callbackCount += 1 }
         inspector.onClose = { callbackCount += 1 }
@@ -267,8 +288,73 @@ final class SakerMacTests: XCTestCase {
         for preset in 0...3 {
             rustAudio.setPeqPreset(preset)
         }
+
+        // P1: Exercise custom 10-band PEQ slider update + AutoEQ .txt import + CUE sheet FFI
+        rustAudio.setPeqBand(0, gainDb: 4.5)
+        if let customPeq = rustAudio.peqState() {
+            XCTAssertTrue(customPeq.enabled)
+            XCTAssertEqual(customPeq.bandGains.count, 10)
+            XCTAssertEqual(Double(customPeq.bandGains[0]), 4.5, accuracy: 0.05)
+            XCTAssertLessThanOrEqual(customPeq.preampDb, -4.0)
+        } else {
+            XCTFail("Expected non-nil RustPeqState after custom band edit")
+        }
+
+        let autoEqTmp = "/tmp/saker_e2e_hd800s.txt"
+        let autoEqContent = "Preamp: -6.1 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.8 dB Q 0.71\nFilter 2: ON PK Fc 6000 Hz Gain -3.5 dB Q 2.20\n"
+        try autoEqContent.write(toFile: autoEqTmp, atomically: true, encoding: .utf8)
+        let loadedProfile = rustAudio.loadAutoEqFile(autoEqTmp)
+        XCTAssertEqual(loadedProfile, "saker_e2e_hd800s")
+        if let autoEqState = rustAudio.peqState() {
+            XCTAssertTrue(autoEqState.enabled)
+            XCTAssertEqual(Double(autoEqState.preampDb), -6.1, accuracy: 0.05)
+            XCTAssertEqual(Double(autoEqState.bandFreqs[0]), 105.0, accuracy: 0.5)
+        }
+
+        let testCue = "/tmp/saker_e2e_96k.cue"
+        if FileManager.default.fileExists(atPath: testCue) {
+            guard let cue = RustCoreBridge.parseCueFile(testCue) else {
+                XCTFail("RustCoreBridge.parseCueFile failed on valid CUE fixture")
+                return
+            }
+            XCTAssertEqual(cue.albumTitle, "Saker Reference Session")
+            XCTAssertEqual(cue.tracks.count, 2)
+            XCTAssertTrue(cue.audioPath.hasSuffix("saker_e2e_96k.flac"))
+            XCTAssertEqual(cue.tracks[1].startSeconds, 1.0, accuracy: 0.02)
+        }
+
+        // P2: Exercise CoreAudio HAL USB DAC Exclusive mode live toggle (must never crash on headless CI)
+        rustAudio.setExclusive(true)
+        Thread.sleep(forTimeInterval: 0.10)
+        rustAudio.setExclusive(false)
+        Thread.sleep(forTimeInterval: 0.08)
+
         rustAudio.setCrossfeed(false)
         rustAudio.setPaused(true)
         rustAudio.stop()
+    }
+
+    @MainActor
+    func testMetalEDRVideoViewAndFallbackEngineFactory() throws {
+        _ = NSApplication.shared
+        let vv = MPVVideoView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720))
+        XCTAssertEqual(vv.metalLayer.pixelFormat, .rgba16Float)
+        XCTAssertTrue(vv.metalLayer.wantsExtendedDynamicRangeContent)
+        XCTAssertNotEqual(vv.metalLayerPointer, 0)
+
+        vv.setRendererMode(useMetal: true)
+        XCTAssertTrue(vv.isUsingMetalLayer)
+        vv.setRendererMode(useMetal: false)
+        XCTAssertFalse(vv.isUsingMetalLayer)
+
+        // Verify fallback factory gracefully resolves either Metal EDR `gpu-next` or `OpenGL Core` without crashing
+        let best = try MPVEngine.createBestAvailable(
+            metalLayerPtr: vv.metalLayerPointer,
+            preferMetal: true,
+            ao: "null"
+        )
+        XCTAssertNotNil(best.handle)
+        XCTAssertFalse(best.rendererLabel.isEmpty)
+        best.destroyHandle()
     }
 }

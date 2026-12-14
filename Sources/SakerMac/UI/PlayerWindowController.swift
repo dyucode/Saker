@@ -9,6 +9,9 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     private let rustAudio = RustAudioController()
     private var usingRustAudio = false
     private var rustState = PlaybackState()
+    private var lastRustSnap: RustAudioSnapshot?
+    private var activeCueSheet: CueSheetData?
+    private var activeCueTrackNumber: UInt32 = 0
     private var rustPollTimer: Timer?
     private let mediaRemote = MediaRemoteBridge()
 
@@ -97,12 +100,16 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
 
     // MARK: - Setup
 
-    private func setupEngine() {
+    private func setupEngine(preferMetal: Bool = SakerPreferences.shared.metalGpuNextEnabled) {
         do {
-            let eng = try MPVEngine()
+            let eng = try MPVEngine.createBestAvailable(
+                metalLayerPtr: videoView.metalLayerPointer,
+                preferMetal: preferMetal
+            )
             eng.delegate = self
             self.engine = eng
-            if let h = eng.handle {
+            videoView.setRendererMode(useMetal: eng.isMetalNextActive)
+            if !eng.isMetalNextActive, let h = eng.handle {
                 videoView.videoLayer.attach(mpvHandle: h)
             }
         } catch {
@@ -110,9 +117,47 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
+    private func switchVideoRenderer(preferMetal: Bool) {
+        let resumePath = (!usingRustAudio && !activePlaybackState.filePath.isEmpty) ? activePlaybackState.filePath : nil
+        let resumePos = activePlaybackState.position
+        videoView.videoLayer.detach()
+        engine?.destroyHandle()
+        engine = nil
+        setupEngine(preferMetal: preferMetal)
+        if let eng = engine {
+            if preferMetal && !eng.isMetalNextActive {
+                showOSD(L10n.tr("Metal gpu-next 不可用，已自动回退 OpenGL Core", "Metal gpu-next unavailable — fell back to OpenGL Core"))
+            } else {
+                showOSD("\(L10n.tr("视频引擎", "Video Engine")): \(eng.rendererLabel)")
+            }
+        }
+        if let path = resumePath {
+            engine?.loadFile(path, startSeconds: resumePos > 1.0 ? resumePos : nil)
+        }
+        syncInspector()
+    }
+
     private func setupMediaRemote() {
-        mediaRemote.onPlay = { [weak self] in self?.engine?.setPaused(false) }
-        mediaRemote.onPause = { [weak self] in self?.engine?.setPaused(true) }
+        mediaRemote.onPlay = { [weak self] in
+            guard let self else { return }
+            if self.usingRustAudio {
+                self.rustState.isPaused = false
+                self.rustAudio.setPaused(false)
+                self.floatingOSC.update(state: self.rustState)
+            } else {
+                self.engine?.setPaused(false)
+            }
+        }
+        mediaRemote.onPause = { [weak self] in
+            guard let self else { return }
+            if self.usingRustAudio {
+                self.rustState.isPaused = true
+                self.rustAudio.setPaused(true)
+                self.floatingOSC.update(state: self.rustState)
+            } else {
+                self.engine?.setPaused(true)
+            }
+        }
         mediaRemote.onTogglePlayPause = { [weak self] in self?.togglePause() }
         mediaRemote.onNextTrack = { [weak self] in self?.playPlaylistDelta(1) }
         mediaRemote.onPreviousTrack = { [weak self] in self?.playPlaylistDelta(-1) }
@@ -270,15 +315,47 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             self?.engine?.setDeband(on)
             self?.showOSD(on ? L10n.tr("去色带: 开启", "Deband: On") : L10n.tr("去色带: 关闭", "Deband: Off"))
         }
+        inspectorPanel.onToggleMetalRenderer = { [weak self] on in
+            self?.switchVideoRenderer(preferMetal: on)
+        }
+        inspectorPanel.onToggleDacExclusive = { [weak self] on in
+            self?.rustAudio.setExclusive(on)
+            self?.showOSD(
+                on
+                    ? L10n.tr("USB DAC 独占模式: 开启 (自动匹配硬件采样率)", "USB DAC Exclusive: On (Auto Hardware Rate)")
+                    : L10n.tr("USB DAC 独占模式: 关闭 (共享 48kHz NEON)", "USB DAC Exclusive: Off (Shared 48kHz NEON)")
+            )
+            self?.syncInspector()
+        }
         inspectorPanel.onSetPeqPreset = { [weak self] presetId in
-            self?.rustAudio.setPeqPreset(presetId)
+            guard let self else { return }
+            self.rustAudio.setPeqPreset(presetId)
             let names = [L10n.tr("关闭", "Off"), "Harman Reference", L10n.tr("暖声低频", "Warm Bass"), L10n.tr("人声清澈", "Vocal Clarity")]
             let label = names.indices.contains(presetId) ? names[presetId] : "Off"
-            self?.showOSD("Rust 64-bit PEQ: \(label)")
+            self.showOSD("Rust 64-bit PEQ: \(label)")
+            if let st = self.rustAudio.peqState() {
+                self.inspectorPanel.refreshPeqDisplay(st)
+            }
+        }
+        inspectorPanel.onSetPeqBand = { [weak self] idx, gain in
+            self?.rustAudio.setPeqBand(idx, gainDb: gain)
+        }
+        inspectorPanel.onImportAutoEq = { [weak self] in
+            self?.promptImportAutoEqProfile()
         }
         inspectorPanel.onToggleCrossfeed = { [weak self] on in
             self?.rustAudio.setCrossfeed(on)
             self?.showOSD(on ? "Rust Bauer Crossfeed: On" : "Rust Bauer Crossfeed: Off")
+        }
+        inspectorPanel.onSelectCueTrack = { [weak self] track in
+            guard let self else { return }
+            self.activeCueTrackNumber = track.number
+            self.rustAudio.seek(to: track.startSeconds)
+            self.rustState.position = track.startSeconds
+            self.audioTitleLabel.stringValue = track.title
+            self.floatingOSC.update(state: self.rustState)
+            self.showOSD(String(format: "CUE %02d · %@", track.number, track.title))
+            self.syncInspector()
         }
         inspectorPanel.onOpenPlaylistItem = { [weak self] path in self?.openMedia(path: path) }
         inspectorPanel.onSeekChapter = { [weak self] sec in self?.engine?.seek(to: sec, exact: true) }
@@ -476,46 +553,78 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
 
     public func openMedia(path: String) {
         saveProgress()
-        scanFolderPlaylist(around: path)
-        let resume = HistoryStore.shared.resumePosition(for: path)
-        let fileName = URL(fileURLWithPath: path).lastPathComponent
-        titleLabel.stringValue = fileName
-        window?.title = fileName
+        activeCueSheet = nil
+        activeCueTrackNumber = 0
+        lastRustSnap = nil
 
-        if RustCoreBridge.supportsAudioPath(path) {
-            // Pure-Rust ARM64 NEON + CoreAudio Hi-Fi Fast-Lane (zero libmpv!)
+        var resolvedPath = path
+        var cueInitialStart: Double?
+
+        if SakerMediaRules.isCuePath(path),
+           let sheet = RustCoreBridge.parseCueFile(path),
+           FileManager.default.fileExists(atPath: sheet.audioPath) {
+            activeCueSheet = sheet
+            resolvedPath = sheet.audioPath
+            cueInitialStart = sheet.tracks.first?.startSeconds
+            activeCueTrackNumber = sheet.tracks.first?.number ?? 0
+        } else if RustCoreBridge.supportsAudioPath(path) && !path.contains("://") {
+            let companionCue = URL(fileURLWithPath: path).deletingPathExtension().appendingPathExtension("cue").path
+            if FileManager.default.fileExists(atPath: companionCue),
+               let sheet = RustCoreBridge.parseCueFile(companionCue) {
+                activeCueSheet = sheet
+                activeCueTrackNumber = sheet.tracks.first?.number ?? 0
+            }
+        }
+
+        scanFolderPlaylist(around: resolvedPath)
+        let resume = cueInitialStart ?? HistoryStore.shared.resumePosition(for: resolvedPath)
+        let fileName = URL(fileURLWithPath: resolvedPath).lastPathComponent
+        let displayTitle = activeCueSheet?.tracks.first?.title.isEmpty == false
+            ? (activeCueSheet?.tracks.first?.title ?? fileName)
+            : fileName
+        titleLabel.stringValue = displayTitle
+        window?.title = displayTitle
+
+        if RustCoreBridge.supportsAudioPath(resolvedPath) {
+            // Pure-Rust ARM64 NEON + CoreAudio HAL Hi-Fi Fast-Lane (zero libmpv!)
             engine?.stop()
             usingRustAudio = true
             rustState = PlaybackState()
-            rustState.filePath = path
-            rustState.title = fileName
+            rustState.filePath = resolvedPath
+            rustState.title = displayTitle
             rustState.isAudioOnly = true
             rustState.isPaused = false
             rustState.volume = SakerPreferences.shared.volume
             rustState.position = resume ?? 0.0
 
             audioStageView.isHidden = false
-            audioTitleLabel.stringValue = fileName
-            audioSubtitleLabel.stringValue = "Pure-Rust ARM64 NEON · CoreAudio"
+            audioTitleLabel.stringValue = displayTitle
+            audioSubtitleLabel.stringValue = activeCueSheet?.albumTitle.isEmpty == false
+                ? "\(activeCueSheet?.albumTitle ?? "") · Pure-Rust NEON"
+                : "Pure-Rust ARM64 NEON · CoreAudio HAL"
             lyricPrimaryLabel.stringValue = ""
             lyricTranslationLabel.stringValue = ""
-            loadAlbumArtwork(for: path)
+            loadAlbumArtwork(for: resolvedPath)
 
             rustAudio.setVolume(SakerPreferences.shared.volume)
-            rustAudio.setPeqPreset(SakerPreferences.shared.peqPreset)
+            rustAudio.setExclusive(SakerPreferences.shared.dacExclusiveMode)
             rustAudio.setCrossfeed(SakerPreferences.shared.crossfeedEnabled)
-            rustAudio.load(path: path, startSeconds: resume ?? 0.0)
+            rustAudio.load(path: resolvedPath, startSeconds: resume ?? 0.0)
             startRustPollTimer()
-            refreshBadges(["Rust NEON", "CoreAudio"])
+            refreshBadges(SakerPreferences.shared.dacExclusiveMode ? ["Rust NEON", "DAC Exclusive"] : ["Rust NEON", "CoreAudio"])
             floatingOSC.update(state: rustState)
+            syncInspector()
         } else {
             rustPollTimer?.invalidate()
             rustPollTimer = nil
             rustAudio.stop()
             usingRustAudio = false
             audioStageView.isHidden = true
-            engine?.loadFile(path, startSeconds: resume)
-            videoView.videoLayer.setNeedsDisplay()
+            engine?.loadFile(resolvedPath, startSeconds: resume)
+            if !videoView.isUsingMetalLayer {
+                videoView.videoLayer.setNeedsDisplay()
+            }
+            syncInspector()
         }
 
         showWindow(nil)
@@ -524,19 +633,80 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         wakeHUD()
     }
 
+    private func currentAudioRouteSummary() -> String {
+        guard let snap = lastRustSnap, snap.active, snap.sampleRate > 0 else {
+            return SakerPreferences.shared.dacExclusiveMode
+                ? L10n.tr("就绪 · USB DAC 独占自动采样率", "Ready · USB DAC Exclusive Auto-Rate")
+                : L10n.tr("就绪 · 共享 48kHz (ARM64 NEON Kaiser-Sinc)", "Ready · Shared 48kHz (ARM64 NEON Kaiser-Sinc)")
+        }
+        let srcKhz = String(format: "%.1f", Double(snap.sampleRate) / 1000.0)
+        let devRate = snap.deviceRate > 0 ? snap.deviceRate : 48_000
+        let devKhz = String(format: "%.1f", Double(devRate) / 1000.0)
+        if snap.bitExact {
+            return "\(snap.codec) · \(srcKhz) kHz → \(devKhz) kHz · Bit-Exact 1:1"
+        }
+        if snap.exclusiveActive {
+            return "\(snap.codec) · \(srcKhz) kHz → \(devKhz) kHz · DAC Exclusive"
+        }
+        return "\(snap.codec) · \(srcKhz) kHz → \(devKhz) kHz · NEON Sinc"
+    }
+
+    private func currentVideoRendererSummary() -> String {
+        let base = engine?.rendererLabel ?? "OpenGL Core"
+        let edr = videoView.currentEDRHeadroom
+        return String(format: "%@ · EDR %.1f×", base, Double(edr))
+    }
+
+    private func syncInspector() {
+        inspectorPanel.update(
+            state: activePlaybackState,
+            playlist: playlistPaths,
+            peq: rustAudio.peqState(),
+            cue: activeCueSheet,
+            activeCueTrack: activeCueTrackNumber,
+            audioRoute: currentAudioRouteSummary(),
+            rendererStatus: currentVideoRendererSummary()
+        )
+    }
+
     private func startRustPollTimer() {
         rustPollTimer?.invalidate()
         rustPollTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
             guard let self, self.usingRustAudio, let snap = self.rustAudio.pollSnapshot() else { return }
+            self.lastRustSnap = snap
             self.rustState.isPaused = snap.paused
             self.rustState.position = snap.position
             self.rustState.duration = snap.duration
             self.rustState.audioCodec = snap.codec
 
+            // Track live CUE track boundaries if an album CUE sheet is attached
+            if let cue = self.activeCueSheet, !cue.tracks.isEmpty {
+                if let currentTrack = cue.tracks.last(where: { $0.startSeconds <= snap.position + 0.25 }) {
+                    if currentTrack.number != self.activeCueTrackNumber {
+                        self.activeCueTrackNumber = currentTrack.number
+                        self.rustState.title = currentTrack.title
+                        self.audioTitleLabel.stringValue = currentTrack.title
+                        self.titleLabel.stringValue = currentTrack.title
+                        self.window?.title = currentTrack.title
+                        if !self.inspectorPanel.isHidden { self.syncInspector() }
+                    }
+                }
+            }
+
             if snap.sampleRate > 0 {
-                let khz = String(format: "%.1f kHz", Double(snap.sampleRate) / 1000.0)
-                self.audioSubtitleLabel.stringValue = "\(snap.codec) · \(khz) · Pure-Rust NEON"
-                self.refreshBadges(["Rust NEON", "\(snap.codec) \(khz)"])
+                let srcKhz = String(format: "%.1f kHz", Double(snap.sampleRate) / 1000.0)
+                let devRate = snap.deviceRate > 0 ? snap.deviceRate : 48_000
+                let devKhz = String(format: "%.1f kHz", Double(devRate) / 1000.0)
+                if snap.bitExact {
+                    self.audioSubtitleLabel.stringValue = "\(snap.codec) · \(srcKhz) · Bit-Exact 1:1"
+                    self.refreshBadges(["Bit-Exact 1:1", "\(snap.codec) \(srcKhz)"])
+                } else if snap.exclusiveActive {
+                    self.audioSubtitleLabel.stringValue = "\(snap.codec) · \(srcKhz) → \(devKhz) · DAC Exclusive"
+                    self.refreshBadges(["DAC Exclusive", "\(snap.codec) \(srcKhz)"])
+                } else {
+                    self.audioSubtitleLabel.stringValue = "\(snap.codec) · \(srcKhz) · Pure-Rust NEON"
+                    self.refreshBadges(["Rust NEON", "\(snap.codec) \(srcKhz)"])
+                }
             }
             self.lyricPrimaryLabel.stringValue = snap.lyricLine
             self.lyricTranslationLabel.stringValue = snap.lyricTranslation
@@ -558,7 +728,7 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
 
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu(title: "Saker")
-        let isPaused = engine?.state.isPaused ?? true
+        let isPaused = activePlaybackState.isPaused
         menu.addItem(withTitle: isPaused ? L10n.tr("播放", "Play") : L10n.tr("暂停", "Pause"), action: #selector(ctxTogglePause), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: L10n.tr("字幕设置…", "Subtitles…"), action: #selector(ctxOpenSubtitles), keyEquivalent: "").target = self
@@ -584,25 +754,32 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     public func toggleStatsOverlay() {
         showStats.toggle()
         statsOverlay.isHidden = !showStats
-        if showStats, let st = engine?.state {
-            refreshStatsText(st)
+        if showStats {
+            refreshStatsText(activePlaybackState)
         }
     }
 
     private func refreshStatsText(_ st: PlaybackState) {
+        let renderer = currentVideoRendererSummary()
         let engineLabel = usingRustAudio
             ? RustCoreBridge.versionString
-            : "libmpv (CAOpenGLLayer) + \(RustCoreBridge.versionString)"
+            : "\(renderer) + \(RustCoreBridge.versionString)"
         let res = st.videoWidth > 0 ? "\(st.videoWidth)×\(st.videoHeight)" : "Hi-Fi Audio Only"
         let fpsText = st.fps > 0.1 ? String(format: "%.2f fps", st.fps) : "—"
         let color = st.colorPrimaries.isEmpty ? "SDR" : "\(st.colorPrimaries) / \(st.colorGamma)"
-        let hw = usingRustAudio ? "ARM64 NEON + CoreAudio" : (st.hwdecCurrent.isEmpty ? "SW" : st.hwdecCurrent)
+        let hw = usingRustAudio ? currentAudioRouteSummary() : (st.hwdecCurrent.isEmpty ? "SW" : st.hwdecCurrent)
+        let peqSummary: String = {
+            if let p = rustAudio.peqState(), p.enabled {
+                return "\(p.presetName.isEmpty ? "Custom" : p.presetName) (\(String(format: "%+.1f dB", p.preampDb)))"
+            }
+            return "Bypass"
+        }()
         statsLabel.stringValue = """
         Engine: \(engineLabel)
         Media:  \(st.title)
         Video:  \(res) @ \(fpsText) · \(st.videoCodec.isEmpty ? "—" : st.videoCodec) (\(hw))
         Color:  \(color)
-        Audio:  \(st.audioCodec.isEmpty ? "—" : st.audioCodec.uppercased()) · Vol \(Int(st.volume))%
+        Audio:  \(st.audioCodec.isEmpty ? "—" : st.audioCodec.uppercased()) · PEQ \(peqSummary) · Vol \(Int(st.volume))%
         Time:   \(SakerMediaRules.formatTime(st.position)) / \(SakerMediaRules.formatTime(st.duration)) (\(String(format: "%.2f×", st.speed)))
         """
     }
@@ -681,10 +858,10 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
                 .filter { isAudio ? SakerMediaRules.isAudioPath($0) : SakerMediaRules.isVideoPath($0) }
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             DispatchQueue.main.async {
-                guard let self, self.engine?.state.filePath == path else { return }
+                guard let self, self.activePlaybackState.filePath == path else { return }
                 self.playlistPaths = sorted.isEmpty ? [path] : sorted
                 if !self.inspectorPanel.isHidden {
-                    self.inspectorPanel.update(state: self.engine?.state ?? PlaybackState(), playlist: self.playlistPaths)
+                    self.syncInspector()
                 }
             }
         }
@@ -696,6 +873,12 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             if SakerMediaRules.subtitleExtensions.contains(ext) {
                 engine?.addSubtitleFile(url.path)
                 showOSD("Subtitle Loaded: \(url.lastPathComponent)")
+            } else if ext == "txt", let name = rustAudio.loadAutoEqFile(url.path) {
+                SakerPreferences.shared.autoEqProfilePath = url.path
+                showOSD("AutoEQ Loaded: \(name)")
+                if let st = rustAudio.peqState() {
+                    inspectorPanel.refreshPeqDisplay(st)
+                }
             } else {
                 openMedia(path: url.path)
                 return
@@ -774,10 +957,8 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
             inspectorPanel.isHidden = true
         } else {
             inspectorPanel.isHidden = false
+            syncInspector()
             inspectorPanel.setTab(tab)
-            if let st = engine?.state {
-                inspectorPanel.update(state: st, playlist: playlistPaths)
-            }
         }
         wakeHUD()
     }
@@ -828,6 +1009,26 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         }
         window?.orderOut(nil)
         onReturnToWelcome?()
+    }
+
+    private func promptImportAutoEqProfile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.plainText]
+        panel.prompt = L10n.tr("导入 AutoEQ", "Import AutoEQ")
+        if panel.runModal() == .OK, let url = panel.url {
+            if let name = rustAudio.loadAutoEqFile(url.path) {
+                SakerPreferences.shared.autoEqProfilePath = url.path
+                showOSD("AutoEQ: \(name)")
+                if let st = rustAudio.peqState() {
+                    inspectorPanel.refreshPeqDisplay(st)
+                }
+            } else {
+                showOSD(L10n.tr("AutoEQ 文件格式无效", "Invalid AutoEQ / EqualizerAPO .txt file"))
+            }
+        }
     }
 
     private func promptLoadExternalSubtitle() {
@@ -976,7 +1177,9 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     // MARK: - NSWindowDelegate
 
     public func windowDidBecomeKey(_ notification: Notification) {
-        videoView.videoLayer.setNeedsDisplay()
+        if !videoView.isUsingMetalLayer {
+            videoView.videoLayer.setNeedsDisplay()
+        }
     }
 
     public func windowWillEnterFullScreen(_ notification: Notification) {
@@ -1030,11 +1233,13 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
                 _ = engine.applyAutoSubtitleFit(winW: Double(b.width), winH: Double(b.height))
             }
         }
-        videoView.videoLayer.setNeedsDisplay()
+        if !videoView.isUsingMetalLayer {
+            videoView.videoLayer.setNeedsDisplay()
+        }
         refreshBadges(state.formatBadges)
         if showStats { refreshStatsText(state) }
         floatingOSC.update(state: state)
-        inspectorPanel.update(state: state, playlist: playlistPaths)
+        syncInspector()
         mediaRemote.setPreventDisplaySleep(!state.isAudioOnly && !state.isPaused)
         mediaRemote.updateNowPlaying(title: state.title, position: state.position, duration: state.duration, isPlaying: !state.isPaused)
         wakeHUD()
@@ -1044,7 +1249,7 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
         floatingOSC.update(state: state)
         if showStats { refreshStatsText(state) }
         if !inspectorPanel.isHidden {
-            inspectorPanel.update(state: state, playlist: playlistPaths)
+            syncInspector()
         }
         mediaRemote.setPreventDisplaySleep(!state.isAudioOnly && !state.isPaused)
         mediaRemote.updateNowPlaying(title: state.title, position: state.position, duration: state.duration, isPlaying: !state.isPaused)

@@ -44,11 +44,15 @@ public enum SakerMediaRules {
         "mp4", "mkv", "mov", "m4v", "webm", "avi", "ts", "m2ts", "mts", "flv", "wmv", "mpg", "mpeg", "iso"
     ]
     public static let audioExtensions: Set<String> = [
-        "flac", "alac", "wav", "aiff", "aif", "mp3", "m4a", "aac", "ogg", "opus", "ape", "wv", "dsf", "dff"
+        "flac", "alac", "wav", "aiff", "aif", "mp3", "m4a", "aac", "ogg", "opus", "ape", "wv", "dsf", "dff", "cue"
     ]
     public static let subtitleExtensions: Set<String> = [
         "srt", "ass", "ssa", "vtt", "sub", "sup", "idx"
     ]
+
+    public static func isCuePath(_ path: String) -> Bool {
+        URL(fileURLWithPath: path).pathExtension.lowercased() == "cue"
+    }
 
     public static func isAudioPath(_ path: String) -> Bool {
         let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
@@ -141,6 +145,18 @@ public final class SakerPreferences {
     public var crossfeedEnabled: Bool {
         get { defaults.object(forKey: "saker.crossfeed") as? Bool ?? false }
         set { defaults.set(newValue, forKey: "saker.crossfeed") }
+    }
+    public var dacExclusiveMode: Bool {
+        get { defaults.object(forKey: "saker.dacExclusiveMode") as? Bool ?? false }
+        set { defaults.set(newValue, forKey: "saker.dacExclusiveMode") }
+    }
+    public var autoEqProfilePath: String {
+        get { defaults.string(forKey: "saker.autoEqProfilePath") ?? "" }
+        set { defaults.set(newValue, forKey: "saker.autoEqProfilePath") }
+    }
+    public var metalGpuNextEnabled: Bool {
+        get { defaults.object(forKey: "saker.metalGpuNext") as? Bool ?? false }
+        set { defaults.set(newValue, forKey: "saker.metalGpuNext") }
     }
 }
 

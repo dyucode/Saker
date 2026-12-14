@@ -7,8 +7,8 @@
 //! macOS `CoreAudio` (`AudioToolbox.framework` `AudioQueue`).
 
 use crate::audio_dsp::{
-    BauerCrossfeed, BiquadPeq10, KaiserSincResampler, PeqBand, PeqConfig, PeqFilterType,
-    ReplayGainMode, ReplayGainTags, soft_limit_sample,
+    BauerCrossfeed, BiquadPeq10, KaiserSincResampler, PEQ_BANDS, PeqBand, PeqConfig, PeqFilterType,
+    ReplayGainMode, ReplayGainTags, parse_autoeq_txt, soft_limit_sample,
 };
 #[cfg(target_os = "macos")]
 use crate::coreaudio_macos::CoreAudioSink;
@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
@@ -38,7 +38,10 @@ pub struct AudioSnapshot {
     pub position: f64,
     pub duration: f64,
     pub sample_rate: u32,
+    pub device_rate: u32,
     pub channels: u32,
+    pub exclusive_active: bool,
+    pub bit_exact: bool,
     pub codec: String,
     pub lyric_line: String,
     pub lyric_translation: String,
@@ -48,6 +51,7 @@ enum EngineCmd {
     Load { path: String, start_secs: f64 },
     Stop,
     Seek(f64),
+    ReopenSink,
     Shutdown,
 }
 
@@ -65,11 +69,12 @@ enum ActiveDecoder {
 struct SharedState {
     paused: AtomicBool,
     muted: AtomicBool,
+    exclusive: AtomicBool,
     volume_bits: AtomicU32,
     speed_bits: AtomicU32,
-    peq_preset: AtomicU8,
     crossfeed: AtomicBool,
     dsp_gen: AtomicU64,
+    peq_config: Mutex<PeqConfig>,
     cmds: Mutex<VecDeque<EngineCmd>>,
     snapshot: Mutex<AudioSnapshot>,
     lyrics: Mutex<SyncedLyrics>,
@@ -86,11 +91,12 @@ impl RustAudioEngine {
         let shared = Arc::new(SharedState {
             paused: AtomicBool::new(true),
             muted: AtomicBool::new(false),
+            exclusive: AtomicBool::new(false),
             volume_bits: AtomicU32::new(100.0_f32.to_bits()),
             speed_bits: AtomicU32::new(1.0_f32.to_bits()),
-            peq_preset: AtomicU8::new(0),
             crossfeed: AtomicBool::new(false),
             dsp_gen: AtomicU64::new(1),
+            peq_config: Mutex::new(PeqConfig::flat()),
             cmds: Mutex::new(VecDeque::new()),
             snapshot: Mutex::new(AudioSnapshot::default()),
             lyrics: Mutex::new(SyncedLyrics::default()),
@@ -172,13 +178,63 @@ impl RustAudioEngine {
     }
 
     pub fn set_peq_preset(&self, preset_id: u8) {
-        self.shared.peq_preset.store(preset_id, Ordering::Release);
+        *self.shared.peq_config.lock() = build_peq_preset(preset_id);
         self.shared.dsp_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn set_peq_band(&self, band_idx: usize, gain_db: f32) {
+        if band_idx >= PEQ_BANDS || !gain_db.is_finite() {
+            return;
+        }
+        let mut cfg = self.shared.peq_config.lock();
+        cfg.bands[band_idx].gain_db = gain_db.clamp(-12.0, 12.0);
+        let max_boost = cfg
+            .bands
+            .iter()
+            .map(|b| b.gain_db.max(0.0))
+            .fold(0.0_f32, f32::max);
+        let any_nonzero = cfg.bands.iter().any(|b| b.gain_db.abs() > 0.05);
+        cfg.enabled = any_nonzero;
+        cfg.preamp_db = if max_boost > 0.5 { -max_boost } else { 0.0 };
+        cfg.preset_name = if any_nonzero {
+            "Custom 10-Band".to_string()
+        } else {
+            String::new()
+        };
+        drop(cfg);
+        self.shared.dsp_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn load_autoeq_file(&self, path: &str) -> Result<String, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read AutoEQ file: {e}"))?;
+        let name = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("AutoEQ")
+            .to_string();
+        let cfg = parse_autoeq_txt(&text, &name)?;
+        let preset_name = cfg.preset_name.clone();
+        *self.shared.peq_config.lock() = cfg;
+        self.shared.dsp_gen.fetch_add(1, Ordering::AcqRel);
+        Ok(preset_name)
+    }
+
+    #[must_use]
+    pub fn peq_config(&self) -> PeqConfig {
+        self.shared.peq_config.lock().clone()
     }
 
     pub fn set_crossfeed(&self, enabled: bool) {
         self.shared.crossfeed.store(enabled, Ordering::Release);
         self.shared.dsp_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn set_exclusive(&self, enabled: bool) {
+        let prev = self.shared.exclusive.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.shared.cmds.lock().push_back(EngineCmd::ReopenSink);
+        }
     }
 
     #[must_use]
@@ -509,6 +565,7 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
     let mut last_dsp_gen = 0_u64;
     let mut source_rate = 48_000_u32;
     let mut device_rate = 48_000_u32;
+    let mut exclusive_active = false;
     let mut rg_linear = 1.0_f32;
     let mut pos_secs = 0.0_f64;
     let mut dur_secs = 0.0_f64;
@@ -528,10 +585,34 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
                     {
                         sink = None;
                     }
+                    exclusive_active = false;
                     src_queue.clear();
                     resampler.reset();
                     *shared.lyrics.lock() = SyncedLyrics::default();
                     *shared.snapshot.lock() = AudioSnapshot::default();
+                }
+                EngineCmd::ReopenSink => {
+                    if active_dec.is_some() {
+                        let want_excl = shared.exclusive.load(Ordering::Acquire);
+                        #[cfg(target_os = "macos")]
+                        {
+                            // Drop old sink first so CoreAudio HAL releases previous Hog/rate lock cleanly.
+                            sink = None;
+                            sink = CoreAudioSink::open(source_rate, want_excl);
+                            device_rate = sink.as_ref().map_or(48_000, |s| s.device_rate);
+                            exclusive_active = sink.as_ref().is_some_and(|s| s.exclusive_active);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            device_rate = if want_excl { source_rate } else { 48_000 };
+                            exclusive_active = want_excl;
+                        }
+                        resampler.reset();
+                        last_dsp_gen = 0;
+                        let mut snap = shared.snapshot.lock();
+                        snap.device_rate = device_rate;
+                        snap.exclusive_active = exclusive_active;
+                    }
                 }
                 EngineCmd::Load { path, start_secs } => {
                     src_queue.clear();
@@ -546,14 +627,18 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
                         if start_secs >= 1.0 {
                             pos_secs = seek_decoder(&mut dec, start_secs, source_rate);
                         }
+                        let want_excl = shared.exclusive.load(Ordering::Acquire);
                         #[cfg(target_os = "macos")]
                         {
-                            sink = CoreAudioSink::open(source_rate, false);
+                            sink = None;
+                            sink = CoreAudioSink::open(source_rate, want_excl);
                             device_rate = sink.as_ref().map_or(48_000, |s| s.device_rate);
+                            exclusive_active = sink.as_ref().is_some_and(|s| s.exclusive_active);
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
-                            device_rate = 48_000;
+                            device_rate = if want_excl { source_rate } else { 48_000 };
+                            exclusive_active = want_excl;
                         }
                         last_dsp_gen = 0; // force DSP reconfigure for new device_rate
                         *shared.lyrics.lock() = SyncedLyrics::load_for_track(&path, "");
@@ -564,7 +649,12 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
                             position: pos_secs,
                             duration: dur_secs,
                             sample_rate: source_rate,
+                            device_rate,
                             channels: ch,
+                            exclusive_active,
+                            bit_exact: source_rate == device_rate
+                                && !peq.is_enabled()
+                                && !crossfeed.is_enabled(),
                             codec,
                             lyric_line: String::new(),
                             lyric_translation: String::new(),
@@ -598,11 +688,11 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
             continue;
         }
 
-        // Reconfigure DSP when PEQ preset or Crossfeed changed
+        // Reconfigure DSP when PEQ preset/band/AutoEQ or Crossfeed changed
         let cur_gen = shared.dsp_gen.load(Ordering::Acquire);
         if cur_gen != last_dsp_gen {
             last_dsp_gen = cur_gen;
-            let peq_cfg = build_peq_preset(shared.peq_preset.load(Ordering::Acquire));
+            let peq_cfg = shared.peq_config.lock().clone();
             peq.apply_config(&peq_cfg, device_rate);
             crossfeed.configure(device_rate, shared.crossfeed.load(Ordering::Acquire));
         }
@@ -672,6 +762,12 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
         } else {
             pos_secs
         };
+        snap.device_rate = device_rate;
+        snap.exclusive_active = exclusive_active;
+        snap.bit_exact = source_rate == device_rate
+            && (speed - 1.0).abs() < 0.001
+            && !peq.is_enabled()
+            && !crossfeed.is_enabled();
         snap.paused = shared.paused.load(Ordering::Acquire);
         if eof_hit {
             snap.eof = true;

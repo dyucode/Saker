@@ -93,7 +93,18 @@ jobs:
           ffmpeg -y -f lavfi -i sine=frequency=440:sample_rate=96000:duration=2 \
             -c:a flac -sample_fmt s32 /tmp/saker_e2e_96k.flac
           printf "[00:00.10]Pure-Rust NEON Audio\n[00:00.10]纯 Rust NEON 无损音频\n" > /tmp/saker_e2e_96k.lrc
-          ls -lh /tmp/saker_e2e_test.mp4 /tmp/saker_e2e_96k.flac /tmp/saker_e2e_96k.lrc
+          cat > /tmp/saker_e2e_96k.cue <<'CUEOF'
+          PERFORMER "Saker Lab"
+          TITLE "Saker Reference Session"
+          FILE "saker_e2e_96k.flac" WAVE
+            TRACK 01 AUDIO
+              TITLE "Part I (Intro)"
+              INDEX 01 00:00:00
+            TRACK 02 AUDIO
+              TITLE "Part II (NEON Core)"
+              INDEX 01 00:01:00
+          CUEOF
+          ls -lh /tmp/saker_e2e_test.mp4 /tmp/saker_e2e_96k.flac /tmp/saker_e2e_96k.lrc /tmp/saker_e2e_96k.cue
 
       - name: Run Full Hybrid Regression Suite (Button Torture + Live libmpv 1080p + Live Rust NEON 96kHz FLAC)
         run: |

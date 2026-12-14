@@ -132,6 +132,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
         <string>opus</string>
         <string>dsf</string>
         <string>dff</string>
+        <string>cue</string>
       </array>
     </dict>
   </array>

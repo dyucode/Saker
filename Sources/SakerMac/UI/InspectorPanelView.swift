@@ -1,6 +1,6 @@
 import AppKit
 
-/// IINA-style Slide-Over Frosted Sidebar (`Subtitles` | `Audio & Video` | `Playlist`).
+/// IINA-style Slide-Over Frosted Sidebar (`Subtitles` | `Audio & Video` | `Playlist & CUE`).
 public final class InspectorPanelView: NSVisualEffectView {
     public override var mouseDownCanMoveWindow: Bool { false }
     public var onSelectSubTrack: ((Int64) -> Void)?
@@ -14,15 +14,26 @@ public final class InspectorPanelView: NSVisualEffectView {
     public var onSetSpeed: ((Double) -> Void)?
     public var onToggleHwdec: ((Bool) -> Void)?
     public var onToggleDeband: ((Bool) -> Void)?
+    public var onToggleMetalRenderer: ((Bool) -> Void)?
+    public var onToggleDacExclusive: ((Bool) -> Void)?
     public var onSetPeqPreset: ((Int) -> Void)?
+    public var onSetPeqBand: ((Int, Float) -> Void)?
+    public var onImportAutoEq: (() -> Void)?
     public var onToggleCrossfeed: ((Bool) -> Void)?
     public var onOpenPlaylistItem: ((String) -> Void)?
     public var onSeekChapter: ((Double) -> Void)?
+    public var onSelectCueTrack: ((CueTrackItem) -> Void)?
     public var onClose: (() -> Void)?
 
     public private(set) var activeTab: Int = 0
     private var latestState = PlaybackState()
     private var playlistPaths: [String] = []
+    private var peqState: RustPeqState?
+    private var cueSheet: CueSheetData?
+    private var activeCueTrackNumber: UInt32 = 0
+    private var audioRouteStatus: String = ""
+    private var videoRendererStatus: String = ""
+    private var peqValueLabels: [Int: NSTextField] = [:]
 
     private let segControl = NSSegmentedControl(
         labels: [L10n.tr("字幕", "Subtitles"), L10n.tr("音视频", "Audio & Video"), L10n.tr("列表", "Playlist")],
@@ -61,7 +72,7 @@ public final class InspectorPanelView: NSVisualEffectView {
 
         contentStack.orientation = .vertical
         contentStack.alignment = .leading
-        contentStack.spacing = 12
+        contentStack.spacing = 10
         contentStack.translatesAutoresizingMaskIntoConstraints = false
 
         let flipDoc = FlippedView()
@@ -104,21 +115,47 @@ public final class InspectorPanelView: NSVisualEffectView {
         rebuildContent()
     }
 
-    public func update(state: PlaybackState, playlist: [String]) {
+    public func update(
+        state: PlaybackState,
+        playlist: [String],
+        peq: RustPeqState? = nil,
+        cue: CueSheetData? = nil,
+        activeCueTrack: UInt32 = 0,
+        audioRoute: String = "",
+        rendererStatus: String = ""
+    ) {
         let changed = state.filePath != latestState.filePath
             || state.tracks != latestState.tracks
             || state.chapters != latestState.chapters
             || abs(state.speed - latestState.speed) > 0.001
             || abs(state.subDelay - latestState.subDelay) > 0.001
             || playlist != playlistPaths
+            || peq != peqState
+            || cue != cueSheet
+            || activeCueTrack != activeCueTrackNumber
+            || audioRoute != audioRouteStatus
+            || rendererStatus != videoRendererStatus
         self.latestState = state
         self.playlistPaths = playlist
+        if let peq { self.peqState = peq }
+        self.cueSheet = cue
+        self.activeCueTrackNumber = activeCueTrack
+        self.audioRouteStatus = audioRoute
+        self.videoRendererStatus = rendererStatus
         if changed && !isHidden {
             rebuildContent()
         }
     }
 
+    public func refreshPeqDisplay(_ peq: RustPeqState) {
+        self.peqState = peq
+        if !isHidden && activeTab == 1 {
+            rebuildContent()
+        }
+    }
+
     private func rebuildContent() {
+        peqValueLabels.removeAll()
         for v in contentStack.arrangedSubviews {
             contentStack.removeArrangedSubview(v)
             v.removeFromSuperview()
@@ -137,10 +174,17 @@ public final class InspectorPanelView: NSVisualEffectView {
         return lbl
     }
 
+    private func captionLabel(_ text: String) -> NSTextField {
+        let lbl = NSTextField(labelWithString: text)
+        lbl.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        lbl.textColor = SakerTheme.textSecondary
+        lbl.lineBreakMode = .byTruncatingMiddle
+        return lbl
+    }
+
     private func buildSubtitlesTab() {
         let prefs = SakerPreferences.shared
 
-        // Auto-fit toggle
         let autoBtn = NSButton(
             checkboxWithTitle: L10n.tr("黑边自动适配 (SRT / ASS / 蓝光 PGS)", "Auto-Fit Black Bar (SRT / ASS / Blu-ray PGS)"),
             target: self,
@@ -149,7 +193,6 @@ public final class InspectorPanelView: NSVisualEffectView {
         autoBtn.state = prefs.subAutoFit ? .on : .off
         contentStack.addArrangedSubview(autoBtn)
 
-        // Size controls
         contentStack.addArrangedSubview(sectionHeader(String(format: L10n.tr("字幕大小 (%.2f×)", "Subtitle Size (%.2f×)"), prefs.subScale)))
         let sizeRow = NSStackView(views: [
             makeMiniBtn("-", tag: -1, action: #selector(handleSubScaleStep(_:))),
@@ -162,7 +205,6 @@ public final class InspectorPanelView: NSVisualEffectView {
         sizeRow.spacing = 6
         contentStack.addArrangedSubview(sizeRow)
 
-        // Position controls
         contentStack.addArrangedSubview(sectionHeader("\(L10n.tr("字幕位置", "Subtitle Position")) (\(prefs.subPos)%)"))
         let posRow = NSStackView(views: [
             makeMiniBtn("↑", tag: -2, action: #selector(handleSubPosStep(_:))),
@@ -174,7 +216,6 @@ public final class InspectorPanelView: NSVisualEffectView {
         posRow.spacing = 6
         contentStack.addArrangedSubview(posRow)
 
-        // Delay controls
         contentStack.addArrangedSubview(sectionHeader(String(format: L10n.tr("字幕延迟 (%+.1fs)", "Subtitle Delay (%+.1fs)"), latestState.subDelay)))
         let delayRow = NSStackView(views: [
             makeMiniBtn("-0.1s", tag: -1, action: #selector(handleSubDelay(_:))),
@@ -189,7 +230,6 @@ public final class InspectorPanelView: NSVisualEffectView {
         loadBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
         contentStack.addArrangedSubview(loadBtn)
 
-        // Tracks
         contentStack.addArrangedSubview(sectionHeader(L10n.tr("字幕轨道", "Subtitle Tracks")))
         let subTracks = latestState.tracks.filter { $0.kind == "sub" }
         let offBtn = makeTrackButton(title: L10n.tr("关闭字幕", "Off"), selected: subTracks.allSatisfy { !$0.selected }, tag: 0, action: #selector(handleSelectSub(_:)))
@@ -210,7 +250,8 @@ public final class InspectorPanelView: NSVisualEffectView {
         speedRow.spacing = 4
         contentStack.addArrangedSubview(speedRow)
 
-        contentStack.addArrangedSubview(sectionHeader(L10n.tr("视频解码引擎", "Video Engine")))
+        // Video Engine & Metal EDR Toggle (P3)
+        contentStack.addArrangedSubview(sectionHeader(L10n.tr("视频解码与渲染引擎", "Video Decode & GPU Engine")))
         let hwBtn = NSButton(checkboxWithTitle: L10n.tr("硬件解码 (Apple VideoToolbox)", "Hardware Decode (Apple VideoToolbox)"), target: self, action: #selector(handleHwdec(_:)))
         hwBtn.state = prefs.hwdecEnabled ? .on : .off
         contentStack.addArrangedSubview(hwBtn)
@@ -219,7 +260,37 @@ public final class InspectorPanelView: NSVisualEffectView {
         debBtn.state = prefs.debandEnabled ? .on : .off
         contentStack.addArrangedSubview(debBtn)
 
+        let metalBtn = NSButton(checkboxWithTitle: L10n.tr("Metal EDR 渲染 (gpu-next · XDR HDR)", "Metal EDR Engine (gpu-next · XDR HDR)"), target: self, action: #selector(handleMetalToggle(_:)))
+        metalBtn.state = prefs.metalGpuNextEnabled ? .on : .off
+        contentStack.addArrangedSubview(metalBtn)
+        if !videoRendererStatus.isEmpty {
+            contentStack.addArrangedSubview(captionLabel(videoRendererStatus))
+        }
+
+        // CoreAudio HAL USB DAC Exclusive Mode (P2)
+        contentStack.addArrangedSubview(sectionHeader(L10n.tr("纯 Rust 发烧音频输出 (CoreAudio HAL)", "Pure-Rust Hi-Fi Output (CoreAudio HAL)")))
+        let exclBtn = NSButton(
+            checkboxWithTitle: L10n.tr("USB DAC 独占模式 (Bit-Perfect / 自动采样率)", "USB DAC Exclusive (Bit-Perfect / Auto-Rate)"),
+            target: self,
+            action: #selector(handleDacExclusive(_:))
+        )
+        exclBtn.state = prefs.dacExclusiveMode ? .on : .off
+        contentStack.addArrangedSubview(exclBtn)
+        if !audioRouteStatus.isEmpty {
+            contentStack.addArrangedSubview(captionLabel(audioRouteStatus))
+        }
+
+        // Pure-Rust 64-Bit 10-Band PEQ + AutoEQ Importer (P1)
+        let activePeqName: String = {
+            if let st = peqState, st.enabled {
+                let name = st.presetName.isEmpty ? "Custom" : st.presetName
+                return String(format: "%@ · Preamp %+.1f dB", name, st.preampDb)
+            }
+            return L10n.tr("直通 (Bit-Exact)", "Bypass (Bit-Exact)")
+        }()
         contentStack.addArrangedSubview(sectionHeader(L10n.tr("纯 Rust 64 位 10 段均衡器 (PEQ)", "Pure-Rust 64-bit 10-Band PEQ")))
+        contentStack.addArrangedSubview(captionLabel(activePeqName))
+
         let peqPresets: [(String, Int)] = [
             (L10n.tr("关闭", "Off"), 0),
             ("Harman", 1),
@@ -227,7 +298,8 @@ public final class InspectorPanelView: NSVisualEffectView {
             (L10n.tr("人声", "Vocal"), 3)
         ]
         let peqRow = NSStackView(views: peqPresets.map { label, idx in
-            let btn = SakerTheme.pillButton(title: label, accent: prefs.peqPreset == idx, target: self, action: #selector(handlePeqPreset(_:)))
+            let isSelected = (prefs.peqPreset == idx && prefs.autoEqProfilePath.isEmpty)
+            let btn = SakerTheme.pillButton(title: label, accent: isSelected, target: self, action: #selector(handlePeqPreset(_:)))
             btn.tag = idx
             btn.heightAnchor.constraint(equalToConstant: 26).isActive = true
             btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
@@ -237,6 +309,52 @@ public final class InspectorPanelView: NSVisualEffectView {
         peqRow.spacing = 6
         contentStack.addArrangedSubview(peqRow)
 
+        let autoEqBtn = SakerTheme.pillButton(
+            title: L10n.tr("导入 AutoEQ / EqualizerAPO (.txt)…", "Import AutoEQ Profile (.txt)…"),
+            accent: !prefs.autoEqProfilePath.isEmpty,
+            target: self,
+            action: #selector(handleImportAutoEq)
+        )
+        autoEqBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        contentStack.addArrangedSubview(autoEqBtn)
+
+        // Compact Live 10-Band Custom PEQ Sliders
+        let defaultFreqs: [Float] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+        let freqs = (peqState?.bandFreqs.count == 10) ? (peqState?.bandFreqs ?? defaultFreqs) : defaultFreqs
+        let gains = (peqState?.bandGains.count == 10) ? (peqState?.bandGains ?? [Float](repeating: 0, count: 10)) : [Float](repeating: 0, count: 10)
+
+        for idx in 0..<10 {
+            let f = freqs[idx]
+            let freqText = f >= 1000 ? String(format: "%.0fk", f / 1000.0) : String(format: "%.0f", f)
+            let fLbl = NSTextField(labelWithString: freqText)
+            fLbl.font = .monospacedSystemFont(ofSize: 10, weight: .medium)
+            fLbl.textColor = SakerTheme.textSecondary
+            fLbl.alignment = .right
+            fLbl.translatesAutoresizingMaskIntoConstraints = false
+            fLbl.widthAnchor.constraint(equalToConstant: 32).isActive = true
+
+            let slider = NSSlider(value: Double(gains[idx]), minValue: -12.0, maxValue: 12.0, target: self, action: #selector(handlePeqSlider(_:)))
+            slider.tag = idx
+            slider.controlSize = .mini
+            slider.isContinuous = true
+            slider.translatesAutoresizingMaskIntoConstraints = false
+            slider.widthAnchor.constraint(equalToConstant: 162).isActive = true
+
+            let gLbl = NSTextField(labelWithString: String(format: "%+.1f", gains[idx]))
+            gLbl.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+            gLbl.textColor = abs(gains[idx]) > 0.05 ? SakerTheme.amber : SakerTheme.textSecondary
+            gLbl.alignment = .right
+            gLbl.translatesAutoresizingMaskIntoConstraints = false
+            gLbl.widthAnchor.constraint(equalToConstant: 42).isActive = true
+            peqValueLabels[idx] = gLbl
+
+            let row = NSStackView(views: [fLbl, slider, gLbl])
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 6
+            contentStack.addArrangedSubview(row)
+        }
+
         let cfBtn = NSButton(checkboxWithTitle: L10n.tr("Bauer 耳机交叉馈送 (Crossfeed)", "Bauer Headphone Crossfeed"), target: self, action: #selector(handleCrossfeed(_:)))
         cfBtn.state = prefs.crossfeedEnabled ? .on : .off
         contentStack.addArrangedSubview(cfBtn)
@@ -244,7 +362,7 @@ public final class InspectorPanelView: NSVisualEffectView {
         contentStack.addArrangedSubview(sectionHeader(L10n.tr("音频轨道", "Audio Tracks")))
         let audioTracks = latestState.tracks.filter { $0.kind == "audio" }
         if audioTracks.isEmpty {
-            contentStack.addArrangedSubview(NSTextField(labelWithString: L10n.tr("未检测到音轨", "No audio tracks detected")))
+            contentStack.addArrangedSubview(captionLabel(L10n.tr("未检测到多音轨 / 当前使用纯 Rust 音频内核", "Single stream / Pure-Rust Audio Kernel")))
         } else {
             for t in audioTracks {
                 let b = makeTrackButton(title: t.displayLabel, selected: t.selected, tag: Int(t.id), action: #selector(handleSelectAudio(_:)))
@@ -254,6 +372,23 @@ public final class InspectorPanelView: NSVisualEffectView {
     }
 
     private func buildPlaylistTab() {
+        // P1: Red Book CUE Sheet Album Track Browser (Pure-Rust parser)
+        if let cue = cueSheet, !cue.tracks.isEmpty {
+            let albumHeader = cue.albumTitle.isEmpty
+                ? L10n.tr("CUE 专辑分轨", "CUE Album Tracks")
+                : "\(L10n.tr("CUE 分轨", "CUE")) · \(cue.albumTitle)"
+            contentStack.addArrangedSubview(sectionHeader("\(albumHeader) (\(cue.tracks.count))"))
+            if !cue.albumPerformer.isEmpty {
+                contentStack.addArrangedSubview(captionLabel(cue.albumPerformer))
+            }
+            for (idx, tr) in cue.tracks.enumerated() {
+                let label = String(format: "%02d  %@  %@", tr.number, SakerMediaRules.formatTime(tr.startSeconds), tr.title)
+                let isSelected = (tr.number == activeCueTrackNumber)
+                let b = makeTrackButton(title: label, selected: isSelected, tag: idx, action: #selector(handleCueTrack(_:)))
+                contentStack.addArrangedSubview(b)
+            }
+        }
+
         if !latestState.chapters.isEmpty {
             contentStack.addArrangedSubview(sectionHeader("\(L10n.tr("章节", "Chapters")) (\(latestState.chapters.count))"))
             for ch in latestState.chapters.prefix(30) {
@@ -323,15 +458,43 @@ public final class InspectorPanelView: NSVisualEffectView {
     @objc private func handleSpeed(_ sender: NSButton) { onSetSpeed?(Double(sender.tag) / 100.0); rebuildContent() }
     @objc private func handleHwdec(_ sender: NSButton) { onToggleHwdec?(sender.state == .on) }
     @objc private func handleDeband(_ sender: NSButton) { onToggleDeband?(sender.state == .on) }
+    @objc private func handleMetalToggle(_ sender: NSButton) {
+        let on = sender.state == .on
+        SakerPreferences.shared.metalGpuNextEnabled = on
+        onToggleMetalRenderer?(on)
+    }
+    @objc private func handleDacExclusive(_ sender: NSButton) {
+        let on = sender.state == .on
+        SakerPreferences.shared.dacExclusiveMode = on
+        onToggleDacExclusive?(on)
+    }
     @objc private func handlePeqPreset(_ sender: NSButton) {
+        SakerPreferences.shared.autoEqProfilePath = ""
         SakerPreferences.shared.peqPreset = sender.tag
         onSetPeqPreset?(sender.tag)
-        rebuildContent()
+    }
+    @objc private func handleImportAutoEq() {
+        onImportAutoEq?()
+    }
+    @objc private func handlePeqSlider(_ sender: NSSlider) {
+        let idx = sender.tag
+        let snapped = Float((sender.doubleValue * 2.0).rounded() / 2.0)
+        if let lbl = peqValueLabels[idx] {
+            lbl.stringValue = String(format: "%+.1f", snapped)
+            lbl.textColor = abs(snapped) > 0.05 ? SakerTheme.amber : SakerTheme.textSecondary
+        }
+        SakerPreferences.shared.autoEqProfilePath = ""
+        onSetPeqBand?(idx, snapped)
     }
     @objc private func handleCrossfeed(_ sender: NSButton) {
         let on = sender.state == .on
         SakerPreferences.shared.crossfeedEnabled = on
         onToggleCrossfeed?(on)
+    }
+    @objc private func handleCueTrack(_ sender: NSButton) {
+        if let tracks = cueSheet?.tracks, tracks.indices.contains(sender.tag) {
+            onSelectCueTrack?(tracks[sender.tag])
+        }
     }
     @objc private func handleChapter(_ sender: NSButton) {
         if let ch = latestState.chapters.first(where: { $0.id == sender.tag }) {

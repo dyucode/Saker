@@ -10,8 +10,13 @@ pub mod rust_audio_engine;
 pub mod rust_dsd;
 pub mod rust_hdr_meta;
 
+use crate::audio_dsp::PEQ_BANDS;
+use crate::cue_sheet::parse_cue_file;
 use crate::rust_audio_engine::RustAudioEngine;
 use std::ffi::{CStr, c_char};
+use std::path::Path;
+
+pub const MAX_FFI_CUE_TRACKS: usize = 64;
 
 #[repr(C)]
 pub struct SakerCoreAudioSnapshot {
@@ -21,10 +26,40 @@ pub struct SakerCoreAudioSnapshot {
     pub position: f64,
     pub duration: f64,
     pub sample_rate: u32,
+    pub device_rate: u32,
     pub channels: u32,
+    pub exclusive_active: bool,
+    pub bit_exact: bool,
     pub codec: [u8; 32],
     pub lyric_line: [u8; 256],
     pub lyric_translation: [u8; 256],
+}
+
+#[repr(C)]
+pub struct SakerCorePeqState {
+    pub enabled: bool,
+    pub preamp_db: f32,
+    pub band_freqs: [f32; PEQ_BANDS],
+    pub band_gains: [f32; PEQ_BANDS],
+    pub preset_name: [u8; 64],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SakerCoreCueTrack {
+    pub number: u32,
+    pub start_secs: f64,
+    pub title: [u8; 128],
+    pub performer: [u8; 128],
+}
+
+#[repr(C)]
+pub struct SakerCoreCueSheet {
+    pub album_title: [u8; 128],
+    pub album_performer: [u8; 128],
+    pub audio_path: [u8; 1024],
+    pub track_count: u32,
+    pub tracks: [SakerCoreCueTrack; MAX_FFI_CUE_TRACKS],
 }
 
 #[repr(C)]
@@ -196,6 +231,89 @@ pub unsafe extern "C" fn saker_core_audio_set_peq_preset(
     }
 }
 
+/// Updates a single band (`0..10`) of the 64-bit 10-band PEQ (`gain_db` in `-12.0..=12.0`).
+///
+/// # Safety
+/// `engine` must be null or a valid pointer from `saker_core_audio_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_set_peq_band(
+    engine: *mut RustAudioEngine,
+    band_idx: u32,
+    gain_db: f32,
+) {
+    if !engine.is_null() {
+        // SAFETY: Valid engine pointer.
+        unsafe { &*engine }.set_peq_band(band_idx as usize, gain_db);
+    }
+}
+
+/// Imports an `AutoEQ` / `EqualizerAPO` `.txt` headphone correction file into the 64-bit PEQ.
+///
+/// # Safety
+/// `engine` and `path` must be valid pointers; if `out_name` is non-null it must have `out_name_cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_load_autoeq_file(
+    engine: *mut RustAudioEngine,
+    path: *const c_char,
+    out_name: *mut u8,
+    out_name_cap: usize,
+) -> bool {
+    if engine.is_null() || path.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid pointers.
+    let (eng, Ok(p)) = (
+        unsafe { &*engine },
+        unsafe { CStr::from_ptr(path) }.to_str(),
+    ) else {
+        return false;
+    };
+    let Ok(name) = eng.load_autoeq_file(p) else {
+        return false;
+    };
+    if !out_name.is_null() && out_name_cap > 0 {
+        // SAFETY: Caller provides writable buffer of `out_name_cap` bytes.
+        let slice = unsafe { std::slice::from_raw_parts_mut(out_name, out_name_cap) };
+        copy_c_buf(&name, slice);
+    }
+    true
+}
+
+/// Exports the active 10-band PEQ frequencies, gains, preamp, and preset name into `out`.
+///
+/// # Safety
+/// `engine` and `out` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_get_peq_state(
+    engine: *mut RustAudioEngine,
+    out: *mut SakerCorePeqState,
+) -> bool {
+    if engine.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid engine pointer.
+    let cfg = unsafe { &*engine }.peq_config();
+    let mut freqs = [0.0_f32; PEQ_BANDS];
+    let mut gains = [0.0_f32; PEQ_BANDS];
+    for (i, b) in cfg.bands.iter().enumerate() {
+        freqs[i] = b.freq_hz;
+        gains[i] = b.gain_db;
+    }
+    let mut state = SakerCorePeqState {
+        enabled: cfg.enabled,
+        preamp_db: cfg.preamp_db,
+        band_freqs: freqs,
+        band_gains: gains,
+        preset_name: [0; 64],
+    };
+    copy_c_buf(&cfg.preset_name, &mut state.preset_name);
+    // SAFETY: `out` is a valid writable pointer.
+    unsafe {
+        *out = state;
+    }
+    true
+}
+
 /// Enables/disables Bauer Stereophonic-to-Binaural Crossfeed in `engine`.
 ///
 /// # Safety
@@ -211,7 +329,71 @@ pub unsafe extern "C" fn saker_core_audio_set_crossfeed(
     }
 }
 
-/// Writes the latest atomic playback & synced-lyrics snapshot into `out`.
+/// Enables/disables USB DAC Exclusive / Auto Sample-Rate Hardware Lock (`CoreAudio` HAL).
+///
+/// # Safety
+/// `engine` must be null or a valid pointer from `saker_core_audio_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_set_exclusive(
+    engine: *mut RustAudioEngine,
+    enabled: bool,
+) {
+    if !engine.is_null() {
+        // SAFETY: Valid engine pointer.
+        unsafe { &*engine }.set_exclusive(enabled);
+    }
+}
+
+/// Parses a Red Book `.cue` sheet (UTF-8 / BOM) and resolves its companion lossless audio image.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string; `out` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_parse_cue_file(
+    path: *const c_char,
+    out: *mut SakerCoreCueSheet,
+) -> bool {
+    if path.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: Caller passes valid C string pointer.
+    let Ok(p_str) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return false;
+    };
+    let Ok(sheet) = parse_cue_file(Path::new(p_str)) else {
+        return false;
+    };
+
+    // Zero-initialize caller's struct directly in place to avoid large stack array allocation.
+    // SAFETY: `out` is a valid, properly aligned writable pointer to `SakerCoreCueSheet`.
+    let dst_sheet = unsafe {
+        std::ptr::write_bytes(out, 0, 1);
+        &mut *out
+    };
+    copy_c_buf(&sheet.album_title, &mut dst_sheet.album_title);
+    copy_c_buf(&sheet.album_performer, &mut dst_sheet.album_performer);
+    copy_c_buf(
+        &sheet.audio_path.to_string_lossy(),
+        &mut dst_sheet.audio_path,
+    );
+
+    let count = sheet.tracks.len().min(MAX_FFI_CUE_TRACKS);
+    dst_sheet.track_count = count as u32;
+    for (dst, src) in dst_sheet
+        .tracks
+        .iter_mut()
+        .zip(sheet.tracks.iter())
+        .take(count)
+    {
+        dst.number = src.number;
+        dst.start_secs = src.start_secs;
+        copy_c_buf(&src.title, &mut dst.title);
+        copy_c_buf(&src.performer, &mut dst.performer);
+    }
+    true
+}
+
+/// Writes the latest atomic playback, hardware rate & synced-lyrics snapshot into `out`.
 ///
 /// # Safety
 /// `engine` and `out` must be valid pointers.
@@ -232,7 +414,10 @@ pub unsafe extern "C" fn saker_core_audio_get_snapshot(
         position: snap.position,
         duration: snap.duration,
         sample_rate: snap.sample_rate,
+        device_rate: snap.device_rate,
         channels: snap.channels,
+        exclusive_active: snap.exclusive_active,
+        bit_exact: snap.bit_exact,
         codec: [0; 32],
         lyric_line: [0; 256],
         lyric_translation: [0; 256],
@@ -308,6 +493,34 @@ mod tests {
         let harman = rust_audio_engine::build_peq_preset(1);
         if !harman.enabled {
             return Err("Harman Reference PEQ preset should be enabled");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_custom_peq_band_and_autoeq_roundtrip() -> Result<(), &'static str> {
+        let eng = RustAudioEngine::new();
+        eng.set_peq_band(0, 4.5);
+        let cfg = eng.peq_config();
+        if !cfg.enabled || (cfg.bands[0].gain_db - 4.5).abs() > 0.01 || cfg.preamp_db > -4.0 {
+            return Err("custom PEQ band update failed to adjust gain and headroom preamp");
+        }
+
+        let tmp = std::env::temp_dir().join("saker_test_hd650_autoeq.txt");
+        let sample = "Preamp: -5.4 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.2 dB Q 0.71\nFilter 2: ON PK Fc 3200 Hz Gain -2.1 dB Q 1.80\n";
+        std::fs::write(&tmp, sample).map_err(|_| "failed to write temp AutoEQ file")?;
+        let loaded_name = eng
+            .load_autoeq_file(&tmp.to_string_lossy())
+            .map_err(|_| "AutoEQ file load failed")?;
+        let _ = std::fs::remove_file(&tmp);
+
+        let cfg2 = eng.peq_config();
+        if !cfg2.enabled
+            || loaded_name != "saker_test_hd650_autoeq"
+            || (cfg2.preamp_db + 5.4).abs() > 0.01
+            || (cfg2.bands[0].freq_hz - 105.0).abs() > 0.1
+        {
+            return Err("AutoEQ loaded PEQ state mismatch");
         }
         Ok(())
     }

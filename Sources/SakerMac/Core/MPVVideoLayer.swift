@@ -1,5 +1,6 @@
 import AppKit
 import QuartzCore
+import Metal
 import OpenGL.GL3
 import CMPV
 
@@ -185,16 +186,33 @@ public final class MPVVideoLayer: CAOpenGLLayer {
     }
 }
 
-/// Native AppKit `NSView` hosting `MPVVideoLayer` with native Retina scaling, trackpad scroll
-/// gestures (vertical = volume, horizontal = seek), drag-and-drop, and right-click context menu.
+/// Native AppKit `NSView` supporting dual GPU backends:
+/// 1. **Metal EDR (`CAMetalLayer` + `mpv` `gpu-next` / MoltenVK)** for Apple Silicon XDR HDR10/DoVi.
+/// 2. **OpenGL Core (`CAOpenGLLayer` + `vo=libmpv`)** as ultra-stable zero-crash fallback.
+/// Includes native Retina scaling, trackpad scroll gestures, drag-and-drop, and right-click menu.
 public final class MPVVideoView: NSView {
     public let videoLayer = MPVVideoLayer()
+    public let metalLayer = CAMetalLayer()
+    public private(set) var isUsingMetalLayer = false
     public var onFilesDropped: (([URL]) -> Void)?
     public var onDoubleClick: (() -> Void)?
     public var onSingleClick: (() -> Void)?
     public var onScrollVolume: ((Double) -> Void)?
     public var onScrollSeek: ((Double) -> Void)?
     public var contextMenuProvider: (() -> NSMenu)?
+
+    public var metalLayerPointer: Int64 {
+        Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
+    }
+
+    public var currentEDRHeadroom: CGFloat {
+        if #available(macOS 10.15, *) {
+            return window?.screen?.maximumExtendedDynamicRangeColorComponentValue
+                ?? NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue
+                ?? 1.0
+        }
+        return 1.0
+    }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -207,10 +225,31 @@ public final class MPVVideoView: NSView {
     }
 
     private func setup() {
+        metalLayer.device = MTLCreateSystemDefaultDevice()
+        metalLayer.pixelFormat = .rgba16Float
+        metalLayer.framebufferOnly = true
+        metalLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        metalLayer.backgroundColor = NSColor(red: 0.03, green: 0.04, blue: 0.06, alpha: 1.0).cgColor
+        if #available(macOS 10.15, *) {
+            metalLayer.wantsExtendedDynamicRangeContent = true
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+        }
+
         wantsLayer = true
         layer = videoLayer
         layerContentsRedrawPolicy = .duringViewResize
         registerForDraggedTypes([.fileURL])
+    }
+
+    public func setRendererMode(useMetal: Bool) {
+        isUsingMetalLayer = useMetal
+        layer = useMetal ? metalLayer : videoLayer
+        syncBackingScale()
+    }
+
+    public override func layout() {
+        super.layout()
+        syncMetalDrawableSize()
     }
 
     public override func viewDidMoveToWindow() {
@@ -226,7 +265,18 @@ public final class MPVVideoView: NSView {
     private func syncBackingScale() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         videoLayer.contentsScale = scale
-        videoLayer.setNeedsDisplay()
+        metalLayer.contentsScale = scale
+        syncMetalDrawableSize()
+        if !isUsingMetalLayer {
+            videoLayer.setNeedsDisplay()
+        }
+    }
+
+    private func syncMetalDrawableSize() {
+        let scale = metalLayer.contentsScale > 0 ? metalLayer.contentsScale : 2.0
+        let w = max(1.0, (bounds.width * scale).rounded())
+        let h = max(1.0, (bounds.height * scale).rounded())
+        metalLayer.drawableSize = CGSize(width: w, height: h)
     }
 
     public override func mouseDown(with event: NSEvent) {

@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import CMPV
 
 public struct PlaybackState {
@@ -63,6 +64,8 @@ public protocol MPVEngineDelegate: AnyObject {
 public final class MPVEngine {
     public weak var delegate: MPVEngineDelegate?
     public private(set) var handle: OpaquePointer?
+    public let isMetalNextActive: Bool
+    public let rendererLabel: String
 
     // Dedicated lock guarding `_state` across main thread & `saker-mpv-events` thread (eliminates Swift ARC data races!)
     private let stateLock = NSLock()
@@ -87,7 +90,27 @@ public final class MPVEngine {
     private var shuttingDown = false
     private var lastReportedTime: Double = -1.0
 
-    public init(vo: String = "libmpv", ao: String = "coreaudio") throws {
+    public static func createBestAvailable(
+        metalLayerPtr: Int64?,
+        preferMetal: Bool,
+        ao: String = "coreaudio"
+    ) throws -> MPVEngine {
+        if preferMetal,
+           let ptr = metalLayerPtr,
+           ptr != 0,
+           MTLCreateSystemDefaultDevice() != nil,
+           let metalEngine = try? MPVEngine(vo: "gpu-next", ao: ao, wid: ptr, enableMetalNext: true) {
+            return metalEngine
+        }
+        return try MPVEngine(vo: "libmpv", ao: ao)
+    }
+
+    public init(
+        vo: String = "libmpv",
+        ao: String = "coreaudio",
+        wid: Int64? = nil,
+        enableMetalNext: Bool = false
+    ) throws {
         var errBuf = [CChar](repeating: 0, count: 512)
         let bundleFrameworks = Bundle.main.privateFrameworksPath.map { "\($0)/libmpv.2.dylib" } ?? ""
         let loaded = bundleFrameworks.withCString { cPath in
@@ -102,10 +125,29 @@ public final class MPVEngine {
             throw NSError(domain: "SakerMPV", code: 2, userInfo: [NSLocalizedDescriptionKey: "mpv_create failed"])
         }
         self.handle = h
+        self.isMetalNextActive = enableMetalNext
+        if enableMetalNext {
+            self.rendererLabel = "Metal EDR (gpu-next · MoltenVK)"
+        } else if vo == "libmpv" {
+            self.rendererLabel = "OpenGL Core (CAOpenGLLayer)"
+        } else {
+            self.rendererLabel = "Headless (\(vo))"
+        }
 
-        // Core IINA-grade macOS Apple Silicon configuration:
-        // vo=libmpv renders into our native CAOpenGLLayer with VideoToolbox zero-copy decode.
-        setOption("vo", vo)
+        // Core macOS Apple Silicon configuration:
+        // - Metal EDR path: `vo=gpu-next` + MoltenVK bound to `CAMetalLayer` (`wid`) with XDR EDR tone-mapping.
+        // - OpenGL fallback path: `vo=libmpv` renders into our native `CAOpenGLLayer` with VideoToolbox zero-copy.
+        if enableMetalNext, let widVal = wid, widVal != 0 {
+            _ = "wid".withCString { saker_mpv_set_option_int64(h, $0, widVal) }
+            setOption("vo", "gpu-next")
+            setOption("gpu-api", "vulkan")
+            setOption("gpu-context", "moltenvk")
+            setOption("tone-mapping", "bt.2446a")
+            setOption("hdr-compute-peak", "yes")
+            setOption("macos-render-timer", "feedback")
+        } else {
+            setOption("vo", vo)
+        }
         setOption("ao", ao)
         setOption("hwdec", SakerPreferences.shared.hwdecEnabled ? "videotoolbox" : "no")
         setOption("hwdec-codecs", "all")
