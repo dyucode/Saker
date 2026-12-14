@@ -86,6 +86,8 @@ public final class MPVEngine {
 
     private let lifecycleLock = NSLock()
     private let queryQueue = DispatchQueue(label: "saker.mpv.query", qos: .userInitiated)
+    private let eventLoopDone = DispatchSemaphore(value: 0)
+    private var eventLoopStarted = false
     private var eventThread: Thread?
     private var shuttingDown = false
     private var lastReportedTime: Double = -1.0
@@ -127,7 +129,7 @@ public final class MPVEngine {
         self.handle = h
         self.isMetalNextActive = enableMetalNext
         if enableMetalNext {
-            self.rendererLabel = "Metal EDR (gpu-next · MoltenVK)"
+            self.rendererLabel = "Metal EDR (gpu-next · macvk)"
         } else if vo == "libmpv" {
             self.rendererLabel = "OpenGL Core (CAOpenGLLayer)"
         } else {
@@ -135,15 +137,22 @@ public final class MPVEngine {
         }
 
         // Core macOS Apple Silicon configuration:
-        // - Metal EDR path: `vo=gpu-next` + MoltenVK bound to `CAMetalLayer` (`wid`) with XDR EDR tone-mapping.
-        // - OpenGL fallback path: `vo=libmpv` renders into our native `CAOpenGLLayer` with VideoToolbox zero-copy.
+        // - Metal EDR path: `vo=gpu-next` + `macvk` (MoltenVK) bound to `CAMetalLayer` (`wid`) with XDR EDR tone-mapping.
+        // - OpenGL fallback path: `vo=libmpv` renders into our native `CAOpenGLLayer` with VideoToolbox zero-copy + EDR.
         if enableMetalNext, let widVal = wid, widVal != 0 {
-            _ = "wid".withCString { saker_mpv_set_option_int64(h, $0, widVal) }
-            setOption("vo", "gpu-next")
-            setOption("gpu-api", "vulkan")
-            setOption("gpu-context", "moltenvk")
-            setOption("tone-mapping", "bt.2446a")
-            setOption("hdr-compute-peak", "yes")
+            let widRc = "wid".withCString { saker_mpv_set_option_int64(h, $0, widVal) }
+            let voRc = setOptionChecked("vo", "gpu-next")
+            let apiRc = setOptionChecked("gpu-api", "vulkan")
+            let ctxRc = setOptionChecked("gpu-context", "macvk")
+            if widRc < 0 || voRc < 0 || apiRc < 0 || ctxRc < 0 {
+                saker_mpv_terminate_destroy(h)
+                self.handle = nil
+                throw NSError(
+                    domain: "SakerMPV",
+                    code: Int(min(voRc, ctxRc)),
+                    userInfo: [NSLocalizedDescriptionKey: "Metal EDR gpu-next/macvk not supported by bundled libmpv"]
+                )
+            }
             setOption("macos-render-timer", "feedback")
         } else {
             setOption("vo", vo)
@@ -152,6 +161,8 @@ public final class MPVEngine {
         setOption("hwdec", SakerPreferences.shared.hwdecEnabled ? "videotoolbox" : "no")
         setOption("hwdec-codecs", "all")
         setOption("target-colorspace-hint", "yes")
+        setOption("tone-mapping", "bt.2446a")
+        setOption("hdr-compute-peak", "yes")
         setOption("keep-open", "yes")
         setOption("idle", "yes")
         setOption("osd-level", "0")
@@ -220,10 +231,20 @@ public final class MPVEngine {
     public func destroyHandle() {
         lifecycleLock.lock()
         let h = handle
+        let wasStarted = eventLoopStarted
         handle = nil
+        eventLoopStarted = false
         shuttingDown = true
         lifecycleLock.unlock()
+
         if let h {
+            // Wake `mpv_wait_event` immediately and wait for the event loop & query queue
+            // to exit BEFORE freeing the `mpv_handle` talloc pool (eliminates `ta.c` UAF!).
+            saker_mpv_wakeup(h)
+            if wasStarted {
+                _ = eventLoopDone.wait(timeout: .now() + 2.0)
+            }
+            queryQueue.sync {}
             saker_mpv_terminate_destroy(h)
         }
     }
@@ -234,13 +255,18 @@ public final class MPVEngine {
         return shuttingDown ? nil : handle
     }
 
-    private func setOption(_ name: String, _ value: String) {
-        guard let h = handle else { return }
-        _ = name.withCString { n in
+    @discardableResult
+    private func setOptionChecked(_ name: String, _ value: String) -> Int32 {
+        guard let h = handle else { return -1 }
+        return name.withCString { n in
             value.withCString { v in
                 saker_mpv_set_option_string(h, n, v)
             }
         }
+    }
+
+    private func setOption(_ name: String, _ value: String) {
+        _ = setOptionChecked(name, value)
     }
 
     private func observe(_ name: String, format: mpv_format, id: UInt64) {
@@ -547,6 +573,9 @@ public final class MPVEngine {
     // MARK: - Event Loop
 
     private func startEventLoop() {
+        lifecycleLock.lock()
+        eventLoopStarted = true
+        lifecycleLock.unlock()
         let thread = Thread { [weak self] in
             self?.runEventLoop()
         }
@@ -557,6 +586,7 @@ public final class MPVEngine {
     }
 
     private func runEventLoop() {
+        defer { eventLoopDone.signal() }
         while true {
             guard let h = currentHandle() else { break }
             guard let evPtr = saker_mpv_wait_event(h, 0.25) else { continue }

@@ -34,6 +34,10 @@ public final class InspectorPanelView: NSVisualEffectView {
     private var audioRouteStatus: String = ""
     private var videoRendererStatus: String = ""
     private var peqValueLabels: [Int: NSTextField] = [:]
+    private var speedHeaderLabel: NSTextField?
+    private var subScaleHeaderLabel: NSTextField?
+    private var subPosHeaderLabel: NSTextField?
+    private var subDelayHeaderLabel: NSTextField?
 
     private let segControl = NSSegmentedControl(
         labels: [L10n.tr("字幕", "Subtitles"), L10n.tr("音视频", "Audio & Video"), L10n.tr("列表", "Playlist")],
@@ -156,6 +160,10 @@ public final class InspectorPanelView: NSVisualEffectView {
 
     private func rebuildContent() {
         peqValueLabels.removeAll()
+        speedHeaderLabel = nil
+        subScaleHeaderLabel = nil
+        subPosHeaderLabel = nil
+        subDelayHeaderLabel = nil
         for v in contentStack.arrangedSubviews {
             contentStack.removeArrangedSubview(v)
             v.removeFromSuperview()
@@ -193,7 +201,9 @@ public final class InspectorPanelView: NSVisualEffectView {
         autoBtn.state = prefs.subAutoFit ? .on : .off
         contentStack.addArrangedSubview(autoBtn)
 
-        contentStack.addArrangedSubview(sectionHeader(String(format: L10n.tr("字幕大小 (%.2f×)", "Subtitle Size (%.2f×)"), prefs.subScale)))
+        let scaleHdr = sectionHeader(String(format: L10n.tr("字幕大小 (%.2f×)", "Subtitle Size (%.2f×)"), prefs.subScale))
+        subScaleHeaderLabel = scaleHdr
+        contentStack.addArrangedSubview(scaleHdr)
         let sizeRow = NSStackView(views: [
             makeMiniBtn("-", tag: -1, action: #selector(handleSubScaleStep(_:))),
             makeMiniBtn(L10n.tr("小", "S"), tag: 66, action: #selector(handleSubScalePreset(_:))),
@@ -205,7 +215,9 @@ public final class InspectorPanelView: NSVisualEffectView {
         sizeRow.spacing = 6
         contentStack.addArrangedSubview(sizeRow)
 
-        contentStack.addArrangedSubview(sectionHeader("\(L10n.tr("字幕位置", "Subtitle Position")) (\(prefs.subPos)%)"))
+        let posHdr = sectionHeader("\(L10n.tr("字幕位置", "Subtitle Position")) (\(prefs.subPos)%)")
+        subPosHeaderLabel = posHdr
+        contentStack.addArrangedSubview(posHdr)
         let posRow = NSStackView(views: [
             makeMiniBtn("↑", tag: -2, action: #selector(handleSubPosStep(_:))),
             makeMiniBtn("100%", tag: 100, action: #selector(handleSubPosPreset(_:))),
@@ -216,7 +228,9 @@ public final class InspectorPanelView: NSVisualEffectView {
         posRow.spacing = 6
         contentStack.addArrangedSubview(posRow)
 
-        contentStack.addArrangedSubview(sectionHeader(String(format: L10n.tr("字幕延迟 (%+.1fs)", "Subtitle Delay (%+.1fs)"), latestState.subDelay)))
+        let delayHdr = sectionHeader(String(format: L10n.tr("字幕延迟 (%+.1fs)", "Subtitle Delay (%+.1fs)"), latestState.subDelay))
+        subDelayHeaderLabel = delayHdr
+        contentStack.addArrangedSubview(delayHdr)
         let delayRow = NSStackView(views: [
             makeMiniBtn("-0.1s", tag: -1, action: #selector(handleSubDelay(_:))),
             makeMiniBtn("0.0s", tag: 0, action: #selector(handleSubDelay(_:))),
@@ -243,7 +257,9 @@ public final class InspectorPanelView: NSVisualEffectView {
     private func buildAVTab() {
         let prefs = SakerPreferences.shared
 
-        contentStack.addArrangedSubview(sectionHeader(String(format: L10n.tr("播放倍速 (%.2f×)", "Playback Speed (%.2f×)"), latestState.speed)))
+        let spdHdr = sectionHeader(String(format: L10n.tr("播放倍速 (%.2f×)", "Playback Speed (%.2f×)"), latestState.speed))
+        speedHeaderLabel = spdHdr
+        contentStack.addArrangedSubview(spdHdr)
         let speeds: [(String, Int)] = [("0.5×", 50), ("0.75×", 75), ("1.0×", 100), ("1.25×", 125), ("1.5×", 150), ("2.0×", 200)]
         let speedRow = NSStackView(views: speeds.map { makeMiniBtn($0.0, tag: $0.1, action: #selector(handleSpeed(_:))) })
         speedRow.orientation = .horizontal
@@ -429,33 +445,49 @@ public final class InspectorPanelView: NSVisualEffectView {
 
     @objc private func handleTabChange() { setTab(segControl.selectedSegment) }
     @objc private func handleClose() { onClose?() }
-    @objc private func handleAutoFitToggle(_ sender: NSButton) { onToggleAutoSubFit?(sender.state == .on); rebuildContent() }
+    @objc private func handleAutoFitToggle(_ sender: NSButton) { onToggleAutoSubFit?(sender.state == .on) }
     @objc private func handleSubScaleStep(_ sender: NSButton) {
-        let next = SakerPreferences.shared.subScale + (sender.tag > 0 ? 0.06 : -0.06)
+        let next = min(max(SakerPreferences.shared.subScale + (sender.tag > 0 ? 0.06 : -0.06), 0.45), 2.0)
+        SakerPreferences.shared.subScale = next
+        subScaleHeaderLabel?.stringValue = String(format: L10n.tr("字幕大小 (%.2f×)", "Subtitle Size (%.2f×)"), next)
         onSetSubScale?(next)
-        rebuildContent()
     }
     @objc private func handleSubScalePreset(_ sender: NSButton) {
-        onSetSubScale?(Double(sender.tag) / 100.0)
-        rebuildContent()
+        let next = Double(sender.tag) / 100.0
+        SakerPreferences.shared.subScale = next
+        subScaleHeaderLabel?.stringValue = String(format: L10n.tr("字幕大小 (%.2f×)", "Subtitle Size (%.2f×)"), next)
+        onSetSubScale?(next)
     }
     @objc private func handleSubPosStep(_ sender: NSButton) {
-        onSetSubPos?(SakerPreferences.shared.subPos + sender.tag)
-        rebuildContent()
+        let next = min(max(SakerPreferences.shared.subPos + sender.tag, 50), 135)
+        SakerPreferences.shared.subPos = next
+        subPosHeaderLabel?.stringValue = "\(L10n.tr("字幕位置", "Subtitle Position")) (\(next)%)"
+        onSetSubPos?(next)
     }
     @objc private func handleSubPosPreset(_ sender: NSButton) {
+        SakerPreferences.shared.subPos = sender.tag
+        subPosHeaderLabel?.stringValue = "\(L10n.tr("字幕位置", "Subtitle Position")) (\(sender.tag)%)"
         onSetSubPos?(sender.tag)
-        rebuildContent()
     }
-    @objc private func handleBlackBarSnap() { onSnapSubBlackBar?(); rebuildContent() }
+    @objc private func handleBlackBarSnap() {
+        onSnapSubBlackBar?()
+        subPosHeaderLabel?.stringValue = "\(L10n.tr("字幕位置", "Subtitle Position")) (\(SakerPreferences.shared.subPos)%)"
+    }
     @objc private func handleSubDelay(_ sender: NSButton) {
-        onAdjustSubDelay?(sender.tag == 0 ? 0.0 : (latestState.subDelay + Double(sender.tag) * 0.1))
-        rebuildContent()
+        let next = sender.tag == 0 ? 0.0 : (latestState.subDelay + Double(sender.tag) * 0.1)
+        latestState.subDelay = next
+        subDelayHeaderLabel?.stringValue = String(format: L10n.tr("字幕延迟 (%+.1fs)", "Subtitle Delay (%+.1fs)"), next)
+        onAdjustSubDelay?(next)
     }
     @objc private func handleLoadExtSub() { onLoadExternalSub?() }
     @objc private func handleSelectSub(_ sender: NSButton) { onSelectSubTrack?(Int64(sender.tag)) }
     @objc private func handleSelectAudio(_ sender: NSButton) { onSelectAudioTrack?(Int64(sender.tag)) }
-    @objc private func handleSpeed(_ sender: NSButton) { onSetSpeed?(Double(sender.tag) / 100.0); rebuildContent() }
+    @objc private func handleSpeed(_ sender: NSButton) {
+        let spd = Double(sender.tag) / 100.0
+        latestState.speed = spd
+        speedHeaderLabel?.stringValue = String(format: L10n.tr("播放倍速 (%.2f×)", "Playback Speed (%.2f×)"), spd)
+        onSetSpeed?(spd)
+    }
     @objc private func handleHwdec(_ sender: NSButton) { onToggleHwdec?(sender.state == .on) }
     @objc private func handleDeband(_ sender: NSButton) { onToggleDeband?(sender.state == .on) }
     @objc private func handleMetalToggle(_ sender: NSButton) {
