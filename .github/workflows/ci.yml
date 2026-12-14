@@ -124,7 +124,7 @@ jobs:
           set +e
           set -o pipefail
           chmod +x scripts/build-macos.sh
-          ./scripts/build-macos.sh 1.5.0 2>&1 | tee /tmp/build_macos.log
+          ./scripts/build-macos.sh 1.5.1 2>&1 | tee /tmp/build_macos.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             tail -n 30 /tmp/build_macos.log | while IFS= read -r line; do
@@ -133,11 +133,11 @@ jobs:
             exit "$rc"
           fi
           file dist/Saker.app/Contents/MacOS/Saker
-          ls -lh dist/Saker-1.5.0-macos-arm64.dmg
+          ls -lh dist/Saker-1.5.1-macos-arm64.dmg
 
       - name: Post-Build DMG & Pure-Rust Static Linkage Verification Gate
         run: |
-          MOUNT_DIR="$(hdiutil attach dist/Saker-1.5.0-macos-arm64.dmg -nobrowse | awk '/\/Volumes\// {print substr($0, index($0, "/Volumes/"))}')"
+          MOUNT_DIR="$(hdiutil attach dist/Saker-1.5.1-macos-arm64.dmg -nobrowse | awk '/\/Volumes\// {print substr($0, index($0, "/Volumes/"))}')"
           echo "Mounted DMG at: $MOUNT_DIR"
           test -x "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker"
           test -f "$MOUNT_DIR/Saker.app/Contents/Resources/Saker.icns"
@@ -165,5 +165,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Saker-macos-native-arm64-dmg
-          path: dist/Saker-1.5.0-macos-arm64.dmg
+          path: dist/Saker-1.5.1-macos-arm64.dmg
           retention-days: 30

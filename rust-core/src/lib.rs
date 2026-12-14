@@ -83,7 +83,7 @@ fn copy_c_buf(src: &str, dst: &mut [u8]) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn saker_core_version() -> *const c_char {
-    c"Saker Pure-Rust ARM64 NEON Core 1.5.0".as_ptr()
+    c"Saker Pure-Rust ARM64 NEON Core 1.5.1".as_ptr()
 }
 
 /// Returns `true` if `path` is supported by Saker's Pure-Rust Hi-Fi audio engine.

@@ -1,6 +1,6 @@
 [package]
 name = "saker_core"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 description = "Saker Pure-Rust ARM64 NEON Hi-Fi Audio, DSD256, HDR10+/DoVi RPU & Cinema Core (staticlib for native macOS AppKit)"
 license = "GPL-3.0"
