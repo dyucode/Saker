@@ -1230,12 +1230,17 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
 
     public func mpvEngineDidLoadFile(_ engine: MPVEngine, state: PlaybackState) {
         let saved = HistoryStore.shared.inheritedPreferences(for: state.filePath)
-        engine.setSubDelay(saved?.subtitleDelay ?? 0)
+        let isSameFile = (saved?.path == state.filePath)
         if let id = SakerMediaRules.resolveTrackID(in: state.tracks, kind: "audio", savedKey: saved?.audioKey) {
             engine.selectAudioTrack(id)
         }
         if let id = SakerMediaRules.resolveTrackID(in: state.tracks, kind: "sub", savedKey: saved?.subtitleKey) {
             engine.selectSubtitleTrack(id)
+            engine.setSubDelay(id > 0 ? (saved?.subtitleDelay ?? 0) : 0)
+        } else if isSameFile && saved?.subtitleKey == nil {
+            engine.setSubDelay(saved?.subtitleDelay ?? 0)
+        } else {
+            engine.setSubDelay(0)
         }
         audioStageView.isHidden = !state.isAudioOnly
         if state.isAudioOnly {

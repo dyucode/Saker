@@ -120,7 +120,6 @@ public enum SakerMediaRules {
     public static func isCommentaryTrack(_ label: String) -> Bool {
         let low = label.lowercased()
         return low.contains("commentary")
-            || low.contains("director")
             || low.contains("audio description")
             || low.contains("descriptive")
             || low.contains("visually impaired")
@@ -128,6 +127,25 @@ public enum SakerMediaRules {
             || label.contains("导评")
             || label.contains("解说")
             || label.contains("旁白")
+    }
+
+    private static func hasAsciiToken(_ lower: String, _ targets: Set<String>) -> Bool {
+        lower.split { !$0.isLetter && !$0.isNumber }.contains { targets.contains(String($0)) }
+    }
+
+    public static func isSimplifiedSubVariant(_ label: String) -> Bool {
+        let low = label.lowercased()
+        return low.contains("zh-cn") || low.contains("zh_cn")
+            || hasAsciiToken(low, ["chs", "hans", "sc", "gb"])
+            || label.contains("简")
+    }
+
+    public static func isTraditionalSubVariant(_ label: String) -> Bool {
+        let low = label.lowercased()
+        return low.contains("zh-tw") || low.contains("zh_tw")
+            || low.contains("zh-hk") || low.contains("zh_hk")
+            || hasAsciiToken(low, ["cht", "hant", "tc", "big5"])
+            || label.contains("繁")
     }
 
     public static func trackLanguageFamily(_ label: String) -> String? {
@@ -213,23 +231,29 @@ public enum SakerMediaRules {
         let readableSaved = key.replacingOccurrences(of: "\u{1f}", with: " ")
         guard let targetLang = trackLanguageFamily(readableSaved) else { return nil }
         let wantCommentary = isCommentaryTrack(readableSaved)
-        let wantSC = readableSaved.lowercased().contains("chs") || readableSaved.contains("简")
-        let wantTC = readableSaved.lowercased().contains("cht") || readableSaved.contains("繁")
+        let wantSC = isSimplifiedSubVariant(readableSaved)
+        let wantTC = isTraditionalSubVariant(readableSaved)
 
         let candidates = tracks.filter { t in
             guard t.kind == kind else { return false }
             let text = "\(t.lang) \(t.title) \(t.codec)"
             return trackLanguageFamily(text) == targetLang && isCommentaryTrack(text) == wantCommentary
         }
-        if candidates.count == 1 {
-            return candidates.first?.id
+        if candidates.count == 1, let only = candidates.first {
+            let onlyText = "\(only.lang) \(only.title)"
+            if targetLang == "zh"
+                && ((wantSC && isTraditionalSubVariant(onlyText))
+                    || (wantTC && isSimplifiedSubVariant(onlyText))) {
+                return nil
+            }
+            return only.id
         }
         if candidates.count > 1 && targetLang == "zh" {
             if wantSC {
-                let sc = candidates.filter { "\($0.lang) \($0.title)".lowercased().contains("chs") || $0.title.contains("简") }
+                let sc = candidates.filter { isSimplifiedSubVariant("\($0.lang) \($0.title)") }
                 if sc.count == 1 { return sc.first?.id }
             } else if wantTC {
-                let tc = candidates.filter { "\($0.lang) \($0.title)".lowercased().contains("cht") || $0.title.contains("繁") }
+                let tc = candidates.filter { isTraditionalSubVariant("\($0.lang) \($0.title)") }
                 if tc.count == 1 { return tc.first?.id }
             }
         }

@@ -386,6 +386,15 @@ final class SakerMacTests: XCTestCase {
         XCTAssertEqual(SakerMediaRules.resolveTrackID(in: ep2Tracks, kind: "sub", savedKey: savedSubKey), 11)
         XCTAssertEqual(SakerMediaRules.resolveTrackID(in: ep2Tracks, kind: "sub", savedKey: ""), -1)
 
+        // Guard against Codex-flagged edge cases
+        XCTAssertNil(SakerMediaRules.extractSeriesKey("/Volumes/NAS/Movies/Dune.1920x1080.BluRay.mkv"))
+        XCTAssertNil(SakerMediaRules.extractSeriesKey("/Volumes/NAS/Movies/Dune.3840x2160.HDR.mkv"))
+        XCTAssertFalse(SakerMediaRules.isCommentaryTrack("eng Director's Cut TrueHD"))
+        XCTAssertFalse(SakerMediaRules.isSimplifiedSubVariant("English (Script) Disc 1"))
+        XCTAssertFalse(SakerMediaRules.isTraditionalSubVariant("English (Pitch) Match"))
+        let tcOnly = [MediaTrack(id: 20, kind: "sub", title: "繁體中文 CHT", lang: "chi", codec: "srt", selected: false)]
+        XCTAssertNil(SakerMediaRules.resolveTrackID(in: tcOnly, kind: "sub", savedKey: savedSubKey))
+
         // 20-round full JSON restart persistence check
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
