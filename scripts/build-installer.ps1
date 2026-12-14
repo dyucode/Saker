@@ -35,10 +35,10 @@ try {
     $cargoTarget = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "" }
     $baseFlags = if ($env:RUSTFLAGS) {
         $env:RUSTFLAGS
-    } elseif ($Arch -eq "arm64") {
-        ""
     } else {
-        "-Ctarget-cpu=x86-64-v3"
+        # Universal x86-64 / ARM64 baseline (prevents 0xC000001D Illegal Instruction on non-AVX2 CPUs;
+        # hot DSP loops use runtime AVX2/FMA & NEON SIMD feature dispatch).
+        ""
     }
 
     if ($Arch -eq "arm64") {

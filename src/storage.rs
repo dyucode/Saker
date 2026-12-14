@@ -589,7 +589,13 @@ pub fn find_inherited_choices(
             h.choices != PlaybackChoices::default()
                 && extract_series_key(&h.path).as_deref() == Some(key.as_str())
         })
-        .map(|h| h.choices.clone())
+        .map(|h| {
+            let mut inherited = h.choices.clone();
+            if inherited.subtitle.is_none() {
+                inherited.delay_ms = 0;
+            }
+            inherited
+        })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -850,23 +856,40 @@ pub fn load_config() -> SakerConfig {
     load_config_from_disk()
 }
 
+/// Writes `content` to a sibling `.tmp` file first and atomically replaces `target` so crashes
+/// or concurrent shutdowns never truncate `config.json` or `history.json` to an empty file.
+fn atomic_write_text(target: &Path, content: &str) {
+    let tmp = target.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, content).is_ok() {
+        if std::fs::rename(&tmp, target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 pub fn save_config(cfg: &SakerConfig) {
     let dir = data_dir();
     if std::fs::create_dir_all(&dir).is_ok()
         && let Ok(json) = serde_json::to_string_pretty(cfg)
     {
-        let _ = std::fs::write(dir.join("config.json"), json);
+        atomic_write_text(&dir.join("config.json"), &json);
     }
 }
 
 fn load_history_from_disk() -> Vec<WatchHistoryEntry> {
     let path = data_dir().join("history.json");
-    let mut entries = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| {
-            serde_json::from_str::<Vec<WatchHistoryEntry>>(raw.trim_start_matches('\u{feff}')).ok()
-        })
-        .unwrap_or_default();
+    let mut entries = {
+        let _lock = HISTORY_WRITE.lock();
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| {
+                serde_json::from_str::<Vec<WatchHistoryEntry>>(raw.trim_start_matches('\u{feff}'))
+                    .ok()
+            })
+            .unwrap_or_default()
+    };
 
     let mut healed = false;
     for entry in &mut entries {
@@ -916,7 +939,7 @@ fn write_history(entries: &[WatchHistoryEntry], ticket: u64) {
     if std::fs::create_dir_all(&dir).is_ok()
         && let Ok(json) = serde_json::to_string_pretty(entries)
     {
-        let _ = std::fs::write(dir.join("history.json"), json);
+        atomic_write_text(&dir.join("history.json"), &json);
     }
 }
 

@@ -200,17 +200,7 @@ impl RustAudioEngine {
         };
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "flac"
-                | "mp3"
-                | "wav"
-                | "m4a"
-                | "aac"
-                | "ogg"
-                | "alac"
-                | "aiff"
-                | "aif"
-                | "dsf"
-                | "dff"
+            "flac" | "mp3" | "wav" | "m4a" | "aac" | "alac" | "aiff" | "aif" | "dsf" | "dff"
         )
     }
 

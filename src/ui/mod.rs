@@ -884,37 +884,36 @@ impl PlayerView {
                         }
 
                         let old_gen = view.snapshot.cold_gen;
-                        if hot_has_media != view.snapshot.has_media {
+                        // Unconditionally consume RustVideo -> Mpv fallback even if failure happened
+                        // before the first UI snapshot sync (prevents silent black screen on fast fail).
+                        if !hot_has_media && let Some(fb_path) = eng.take_mpv_fallback_path() {
+                            let resume = lookup_resume_position(&view.history, &fb_path);
+                            if let Some(mpv_backend) =
+                                view.ensure_engine_for_path_inner(&fb_path, true)
+                            {
+                                if let Some(host) = view.video_host() {
+                                    host.set_visible(true);
+                                }
+                                mpv_backend.load_file(&fb_path, resume);
+                                let _ = mpv_backend.sync_snapshot(&mut view.snapshot);
+                            }
+                        } else if hot_has_media != view.snapshot.has_media {
                             if let Some(host) = view.video_host() {
                                 host.set_visible(hot_has_media && !hot_audio);
                             }
                             let _ = eng.sync_snapshot(&mut view.snapshot);
                             view.apply_seek_settle_guard();
                             if !hot_has_media {
-                                if let Some(fb_path) = eng.take_mpv_fallback_path() {
-                                    // Exotic / software-only video codec inside MP4/MKV: fall back seamlessly to MpvEngine!
-                                    let resume = lookup_resume_position(&view.history, &fb_path);
-                                    if let Some(mpv_backend) =
-                                        view.ensure_engine_for_path_inner(&fb_path, true)
-                                    {
-                                        if let Some(host) = view.video_host() {
-                                            host.set_visible(true);
-                                        }
-                                        mpv_backend.load_file(&fb_path, resume);
-                                        let _ = mpv_backend.sync_snapshot(&mut view.snapshot);
-                                    }
-                                } else {
-                                    // Stream/codec load failure recovery: return cleanly to Welcome instead of black screen!
-                                    view.switch_window_mode(WindowMode::Welcome, true, cx);
-                                    if !view.snapshot.last_error.is_empty() {
-                                        let prefix = view
-                                            .config
-                                            .lang()
-                                            .tr("无法播放该媒体", "Failed to play media");
-                                        let err_msg =
-                                            format!("{prefix} ({})", view.snapshot.last_error);
-                                        view.show_osd(icons::CLOSE, err_msg, cx);
-                                    }
+                                // Stream/codec load failure recovery: return cleanly to Welcome instead of black screen!
+                                view.switch_window_mode(WindowMode::Welcome, true, cx);
+                                if !view.snapshot.last_error.is_empty() {
+                                    let prefix = view
+                                        .config
+                                        .lang()
+                                        .tr("无法播放该媒体", "Failed to play media");
+                                    let err_msg =
+                                        format!("{prefix} ({})", view.snapshot.last_error);
+                                    view.show_osd(icons::CLOSE, err_msg, cx);
                                 }
                             } else if !hot_audio {
                                 view.set_chapters(eng.query_chapters());
