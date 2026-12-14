@@ -5765,8 +5765,8 @@ mod tests {
 
     #[test]
     fn test_seek_settle_guard_prevents_backward_keyframe_snap() -> Result<(), &'static str> {
-        if APP_VERSION != "1.5.0" {
-            return Err("Expected Saker release version to be 1.5.0");
+        if APP_VERSION != "1.5.1" {
+            return Err("Expected Saker release version to be 1.5.1");
         }
         let t0 = Instant::now();
         let mut guard = Some((84.2_f64, t0));

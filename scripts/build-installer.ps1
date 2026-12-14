@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "1.3.0",
+    [string]$Version = "1.5.1",
     [ValidateSet("x64", "arm64")]
     [string]$Arch = "x64",
     [switch]$Pgo,

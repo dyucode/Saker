@@ -1,6 +1,6 @@
 #define MyAppName "Saker"
 #ifndef MyAppVersion
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.5.1"
 #endif
 #ifndef MyAppArch
 #define MyAppArch "x64"
