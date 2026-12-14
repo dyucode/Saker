@@ -172,13 +172,23 @@ pub fn pick_best_hardware_rate(
     if target * 2.0 <= 384_000.0 && supports(target * 2.0) {
         return (target * 2.0).round() as u32;
     }
-    if target * 0.5 >= 44_100.0 && supports(target * 0.5) {
-        return (target * 0.5).round() as u32;
-    }
-    for &std_rate in &[192_000.0_f64, 96_000.0, 48_000.0, 44_100.0] {
+    // Prefer the lowest supported hardware rate >= source rate so ultrasonic bandwidth is preserved.
+    for &std_rate in &[
+        44_100.0_f64,
+        48_000.0,
+        88_200.0,
+        96_000.0,
+        176_400.0,
+        192_000.0,
+        352_800.0,
+        384_000.0,
+    ] {
         if std_rate >= target && supports(std_rate) {
             return std_rate as u32;
         }
+    }
+    if target * 0.5 >= 44_100.0 && supports(target * 0.5) {
+        return (target * 0.5).round() as u32;
     }
     fallback_rate.clamp(8_000, 384_000)
 }
