@@ -183,7 +183,7 @@ pub fn pick_best_hardware_rate(
     fallback_rate.clamp(8_000, 384_000)
 }
 
-/// RAII CoreAudio HAL session that switches the default output device's hardware sample rate
+/// RAII `CoreAudio` HAL session that switches the default output device's hardware sample rate
 /// and optionally acquires exclusive Hog Mode (`kAudioDevicePropertyHogMode`), restoring both
 /// automatically on `Drop`.
 struct CoreAudioHalGuard {
@@ -496,7 +496,7 @@ pub struct CoreAudioSink {
     queue: AudioQueueRef,
     shared: Arc<CoreAudioShared>,
     user_data_raw: *const CoreAudioShared,
-    _hal_guard: Option<CoreAudioHalGuard>,
+    hal_guard: Option<CoreAudioHalGuard>,
     pub device_rate: u32,
     pub source_rate_bound: u32,
     pub exclusive_active: bool,
@@ -524,7 +524,7 @@ impl CoreAudioSink {
             let hog_on = hal.hog_acquired;
             if let Some(mut sink) = Self::open_exact_rate(hw_rate, sample_rate) {
                 sink.exclusive_active = hog_on || (hw_rate == sample_rate);
-                sink._hal_guard = Some(hal);
+                sink.hal_guard = Some(hal);
                 return Some(sink);
             }
             // Some USB/BT devices reject AudioQueue while Hog Mode is held; release Hog
@@ -533,7 +533,7 @@ impl CoreAudioSink {
                 hal.release_hog_only();
                 if let Some(mut sink) = Self::open_exact_rate(hw_rate, sample_rate) {
                     sink.exclusive_active = hw_rate == sample_rate;
-                    sink._hal_guard = Some(hal);
+                    sink.hal_guard = Some(hal);
                     return Some(sink);
                 }
             }
@@ -627,7 +627,7 @@ impl CoreAudioSink {
             queue,
             shared,
             user_data_raw,
-            _hal_guard: None,
+            hal_guard: None,
             device_rate: rate,
             source_rate_bound,
             exclusive_active: false,
@@ -670,6 +670,7 @@ impl Drop for CoreAudioSink {
             let _ = AudioQueueDispose(self.queue, 1);
             drop(Arc::from_raw(self.user_data_raw));
         }
+        drop(self.hal_guard.take());
     }
 }
 

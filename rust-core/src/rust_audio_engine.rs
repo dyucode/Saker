@@ -597,7 +597,7 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
                         #[cfg(target_os = "macos")]
                         {
                             // Drop old sink first so CoreAudio HAL releases previous Hog/rate lock cleanly.
-                            sink = None;
+                            drop(sink.take());
                             sink = CoreAudioSink::open(source_rate, want_excl);
                             device_rate = sink.as_ref().map_or(48_000, |s| s.device_rate);
                             exclusive_active = sink.as_ref().is_some_and(|s| s.exclusive_active);
@@ -630,7 +630,7 @@ fn run_audio_worker(shared: &Arc<SharedState>) {
                         let want_excl = shared.exclusive.load(Ordering::Acquire);
                         #[cfg(target_os = "macos")]
                         {
-                            sink = None;
+                            drop(sink.take());
                             sink = CoreAudioSink::open(source_rate, want_excl);
                             device_rate = sink.as_ref().map_or(48_000, |s| s.device_rate);
                             exclusive_active = sink.as_ref().is_some_and(|s| s.exclusive_active);
