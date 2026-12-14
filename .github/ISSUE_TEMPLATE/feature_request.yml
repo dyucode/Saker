@@ -1,0 +1,18 @@
+name: Suggest an improvement · 体验建议
+description: What would make Saker easier to use? 可直接用中文填写。
+title: "[Idea] "
+body:
+  - type: textarea
+    id: use
+    attributes:
+      label: What were you trying to do? · 当时你想完成什么？
+      placeholder: I watch bilingual films on a small screen and often switch between two subtitle tracks.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What should happen instead? · 理想中应该怎样操作？
+      description: Describe one example. Include your platform if relevant.
+    validations:
+      required: true
