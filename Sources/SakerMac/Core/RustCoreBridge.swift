@@ -27,6 +27,7 @@ public struct RustPeqState: Equatable {
 
 public struct CueTrackItem: Identifiable, Equatable {
     public let id: UInt32
+    public var number: UInt32 { id }
     public let title: String
     public let performer: String
     public let startSeconds: Double
