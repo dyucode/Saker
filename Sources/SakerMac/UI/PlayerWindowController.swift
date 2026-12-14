@@ -1229,17 +1229,12 @@ public final class PlayerWindowController: NSWindowController, NSWindowDelegate,
     // MARK: - MPVEngineDelegate
 
     public func mpvEngineDidLoadFile(_ engine: MPVEngine, state: PlaybackState) {
-        let saved = HistoryStore.shared.items.first(where: { $0.path == state.filePath })
-        func uniqueID(_ kind: String, _ key: String?) -> Int64? {
-            guard let key, !key.isEmpty else { return nil }
-            let matches = state.tracks.filter { $0.kind == kind && $0.resumeKey == key }
-            return matches.count == 1 ? matches.first?.id : nil
-        }
+        let saved = HistoryStore.shared.inheritedPreferences(for: state.filePath)
         engine.setSubDelay(saved?.subtitleDelay ?? 0)
-        if let id = uniqueID("audio", saved?.audioKey) { engine.selectAudioTrack(id) }
-        if saved?.subtitleKey == "" {
-            engine.selectSubtitleTrack(-1)
-        } else if let id = uniqueID("sub", saved?.subtitleKey) {
+        if let id = SakerMediaRules.resolveTrackID(in: state.tracks, kind: "audio", savedKey: saved?.audioKey) {
+            engine.selectAudioTrack(id)
+        }
+        if let id = SakerMediaRules.resolveTrackID(in: state.tracks, kind: "sub", savedKey: saved?.subtitleKey) {
             engine.selectSubtitleTrack(id)
         }
         audioStageView.isHidden = !state.isAudioOnly

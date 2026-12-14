@@ -357,4 +357,55 @@ final class SakerMacTests: XCTestCase {
         XCTAssertFalse(best.rendererLabel.isEmpty)
         best.destroyHandle()
     }
+
+    func testCrossEpisodeSeriesInheritanceAndCommentaryAvoidance() throws {
+        let ep1 = "/Volumes/NAS/Series/Shogun/Shogun.S01E01.2160p.mkv"
+        let ep2 = "/Volumes/NAS/Series/Shogun/Shogun.S01E02.2160p.mkv"
+        let movie = "/Volumes/NAS/Movies/Inception.2010.2160p.mkv"
+
+        XCTAssertNotNil(SakerMediaRules.extractSeriesKey(ep1))
+        XCTAssertEqual(SakerMediaRules.extractSeriesKey(ep1), SakerMediaRules.extractSeriesKey(ep2))
+        XCTAssertNil(SakerMediaRules.extractSeriesKey(movie))
+
+        let cn1 = "/Volumes/NAS/Anime/进击的巨人/进击的巨人 第01集.mkv"
+        let cn2 = "/Volumes/NAS/Anime/进击的巨人/进击的巨人 第02集.mkv"
+        XCTAssertNotNil(SakerMediaRules.extractSeriesKey(cn1))
+        XCTAssertEqual(SakerMediaRules.extractSeriesKey(cn1), SakerMediaRules.extractSeriesKey(cn2))
+
+        let ep2Tracks = [
+            MediaTrack(id: 1, kind: "audio", title: "Dub", lang: "eng", codec: "eac3", selected: true),
+            MediaTrack(id: 2, kind: "audio", title: "Director Commentary", lang: "jpn", codec: "aac", selected: false),
+            MediaTrack(id: 3, kind: "audio", title: "Stereo", lang: "jpn", codec: "eac3", selected: false),
+            MediaTrack(id: 10, kind: "sub", title: "繁體中文", lang: "chi", codec: "srt", selected: false),
+            MediaTrack(id: 11, kind: "sub", title: "简体中文", lang: "chi", codec: "srt", selected: false)
+        ]
+
+        let savedAudioKey = "jpn\u{1f}Main\u{1f}flac"
+        let savedSubKey = "chi\u{1f}简体中文\u{1f}ass"
+        XCTAssertEqual(SakerMediaRules.resolveTrackID(in: ep2Tracks, kind: "audio", savedKey: savedAudioKey), 3)
+        XCTAssertEqual(SakerMediaRules.resolveTrackID(in: ep2Tracks, kind: "sub", savedKey: savedSubKey), 11)
+        XCTAssertEqual(SakerMediaRules.resolveTrackID(in: ep2Tracks, kind: "sub", savedKey: ""), -1)
+
+        // 20-round full JSON restart persistence check
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for round in 1...20 {
+            let item = HistoryItem(
+                path: ep1,
+                title: "Shogun S01E01",
+                position: Double(round) * 42.5,
+                duration: 3600.0,
+                lastOpened: Date(),
+                isAudio: false,
+                audioKey: savedAudioKey,
+                subtitleKey: savedSubKey,
+                subtitleDelay: Double(round) * -0.1
+            )
+            let data = try encoder.encode([item])
+            let decoded = try decoder.decode([HistoryItem].self, from: data)
+            XCTAssertEqual(decoded.first?.position ?? 0, item.position, accuracy: 1e-6)
+            XCTAssertEqual(decoded.first?.audioKey, savedAudioKey)
+            XCTAssertEqual(decoded.first?.subtitleDelay ?? 0, item.subtitleDelay ?? 0, accuracy: 1e-6)
+        }
+    }
 }

@@ -116,6 +116,125 @@ public enum SakerMediaRules {
         }
         return String(format: "%02d:%02d", m, s)
     }
+
+    public static func isCommentaryTrack(_ label: String) -> Bool {
+        let low = label.lowercased()
+        return low.contains("commentary")
+            || low.contains("director")
+            || low.contains("audio description")
+            || low.contains("descriptive")
+            || low.contains("visually impaired")
+            || label.contains("评论")
+            || label.contains("导评")
+            || label.contains("解说")
+            || label.contains("旁白")
+    }
+
+    public static func trackLanguageFamily(_ label: String) -> String? {
+        if label.contains("中文") || label.contains("简体") || label.contains("繁體")
+            || label.contains("繁体") || label.contains("国语") || label.contains("粤语")
+            || label.contains("中字") {
+            return "zh"
+        }
+        if label.contains("日语") || label.contains("日文") || label.contains("日本語") { return "ja" }
+        if label.contains("英语") || label.contains("英文") { return "en" }
+        if label.contains("韩语") || label.contains("韩文") || label.contains("한국어") { return "ko" }
+
+        let tokens = label.lowercased().split { !$0.isLetter && !$0.isNumber }
+        for tok in tokens {
+            switch String(tok) {
+            case "zh", "chi", "zho", "chs", "cht", "hans", "hant", "chinese", "mandarin", "cantonese":
+                return "zh"
+            case "ja", "jpn", "jp", "japanese":
+                return "ja"
+            case "en", "eng", "english":
+                return "en"
+            case "ko", "kor", "korean":
+                return "ko"
+            case "fr", "fre", "fra", "french":
+                return "fr"
+            case "de", "ger", "deu", "german":
+                return "de"
+            case "es", "spa", "spanish":
+                return "es"
+            default:
+                break
+            }
+        }
+        return nil
+    }
+
+    /// Extracts a normalized `(parent_dir::series_title)` key for episodic TV/anime filenames
+    /// (`S01E02`, `01x02`, `EP02`, `E02`, `第02集/话`, ` - 02`). Returns `nil` for standalone movies.
+    public static func extractSeriesKey(_ path: String) -> String? {
+        let url = URL(fileURLWithPath: path)
+        let stem = url.deletingPathExtension().lastPathComponent
+        let patterns = [
+            #"(?i)(?:^|[^a-z0-9])s\d{1,2}e\d{1,3}(?:[^a-z0-9]|$)"#,
+            #"(?i)(?:^|[^a-z0-9])ep?\d{2,3}(?:[^a-z0-9]|$)"#,
+            #"(?i)(?:^|[^a-z0-9])\d{1,2}x\d{2,3}(?:[^a-z0-9]|$)"#,
+            #"第\d{1,3}[集话話期回]"#,
+            #" - \d{2,3}(?:[^0-9]|$)"#
+        ]
+        var prefix: String?
+        for pat in patterns {
+            if let range = stem.range(of: pat, options: .regularExpression) {
+                prefix = String(stem[..<range.lowerBound])
+                break
+            }
+        }
+        guard let rawPrefix = prefix else { return nil }
+        let normalized = rawPrefix
+            .lowercased()
+            .map { ($0.isLetter || $0.isNumber) ? $0 : " " }
+        let cleanTitle = String(normalized)
+            .split(separator: " ")
+            .joined(separator: " ")
+        guard !cleanTitle.isEmpty else { return nil }
+        let parent = url.deletingLastPathComponent().path.lowercased()
+        return "\(parent)::\(cleanTitle)"
+    }
+
+    /// Resolves a saved track `resumeKey` across reloads or subsequent episodes in the same series.
+    /// 1. Exact unique `resumeKey` match takes top priority (duplicate ambiguous keys return `nil`).
+    /// 2. Falls back to language-family match while strictly avoiding commentary/AD tracks.
+    public static func resolveTrackID(in tracks: [MediaTrack], kind: String, savedKey: String?) -> Int64? {
+        guard let key = savedKey else { return nil }
+        if kind == "sub" && key.isEmpty {
+            return tracks.contains(where: { $0.kind == "sub" }) ? -1 : nil
+        }
+        guard !key.isEmpty else { return nil }
+
+        let exact = tracks.filter { $0.kind == kind && $0.resumeKey == key }
+        if !exact.isEmpty {
+            return exact.count == 1 ? exact.first?.id : nil
+        }
+
+        let readableSaved = key.replacingOccurrences(of: "\u{1f}", with: " ")
+        guard let targetLang = trackLanguageFamily(readableSaved) else { return nil }
+        let wantCommentary = isCommentaryTrack(readableSaved)
+        let wantSC = readableSaved.lowercased().contains("chs") || readableSaved.contains("简")
+        let wantTC = readableSaved.lowercased().contains("cht") || readableSaved.contains("繁")
+
+        let candidates = tracks.filter { t in
+            guard t.kind == kind else { return false }
+            let text = "\(t.lang) \(t.title) \(t.codec)"
+            return trackLanguageFamily(text) == targetLang && isCommentaryTrack(text) == wantCommentary
+        }
+        if candidates.count == 1 {
+            return candidates.first?.id
+        }
+        if candidates.count > 1 && targetLang == "zh" {
+            if wantSC {
+                let sc = candidates.filter { "\($0.lang) \($0.title)".lowercased().contains("chs") || $0.title.contains("简") }
+                if sc.count == 1 { return sc.first?.id }
+            } else if wantTC {
+                let tc = candidates.filter { "\($0.lang) \($0.title)".lowercased().contains("cht") || $0.title.contains("繁") }
+                if tc.count == 1 { return tc.first?.id }
+            }
+        }
+        return nil
+    }
 }
 
 public final class SakerPreferences {
@@ -223,6 +342,19 @@ public final class HistoryStore {
             return nil
         }
         return item.position
+    }
+
+    /// Returns exact per-file saved track preferences if present, otherwise inherits from the most
+    /// recent episode in the same TV/anime series (`SakerMediaRules.extractSeriesKey`).
+    public func inheritedPreferences(for path: String) -> HistoryItem? {
+        if let exact = items.first(where: { $0.path == path }) {
+            return exact
+        }
+        guard let key = SakerMediaRules.extractSeriesKey(path) else { return nil }
+        return items.first { item in
+            (item.audioKey != nil || item.subtitleKey != nil || (item.subtitleDelay ?? 0) != 0)
+                && SakerMediaRules.extractSeriesKey(item.path) == key
+        }
     }
 
     public func clearAll() {
