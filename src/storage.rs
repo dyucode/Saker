@@ -308,10 +308,271 @@ impl PlaybackChoices {
         if kind == "sub" && label.is_empty() && tracks.iter().any(|t| t.kind == "sub") {
             return Some(-1);
         }
-        let mut candidates = tracks.iter().filter(|t| t.kind == kind && t.label == label);
-        let id = candidates.next()?.id;
-        candidates.next().is_none().then_some(id)
+        let mut exact = tracks.iter().filter(|t| t.kind == kind && t.label == label);
+        if let Some(first) = exact.next() {
+            return exact.next().is_none().then_some(first.id);
+        }
+
+        // Smart cross-episode language-family fallback (handles reordered tracks / differing codec tags
+        // across episodes while strictly avoiding commentary / audio-description tracks).
+        let target_lang = extract_track_lang_family(label)?;
+        let want_commentary = is_commentary_track_label(label);
+        let want_sc = is_simplified_sub_variant(label);
+        let want_tc = is_traditional_sub_variant(label);
+
+        let matching: Vec<&crate::player::MediaTrack> = tracks
+            .iter()
+            .filter(|t| {
+                t.kind == kind
+                    && extract_track_lang_family(&t.label) == Some(target_lang)
+                    && is_commentary_track_label(&t.label) == want_commentary
+            })
+            .collect();
+
+        if matching.len() == 1 {
+            return Some(matching[0].id);
+        }
+        if matching.len() > 1 && target_lang == "zh" {
+            if want_sc {
+                let sc: Vec<&&crate::player::MediaTrack> = matching
+                    .iter()
+                    .filter(|t| is_simplified_sub_variant(&t.label))
+                    .collect();
+                if sc.len() == 1 {
+                    return Some(sc[0].id);
+                }
+            } else if want_tc {
+                let tc: Vec<&&crate::player::MediaTrack> = matching
+                    .iter()
+                    .filter(|t| is_traditional_sub_variant(&t.label))
+                    .collect();
+                if tc.len() == 1 {
+                    return Some(tc[0].id);
+                }
+            }
+        }
+        None
     }
+}
+
+/// Detects commentary / director / descriptive audio tracks so cross-episode matching never
+/// accidentally selects a commentary track over the main dialogue track.
+#[must_use]
+pub fn is_commentary_track_label(label: &str) -> bool {
+    let low = label.to_ascii_lowercase();
+    low.contains("commentary")
+        || low.contains("director")
+        || low.contains("audio description")
+        || low.contains("descriptive")
+        || low.contains("visually impaired")
+        || label.contains("评论")
+        || label.contains("导评")
+        || label.contains("解说")
+        || label.contains("旁白")
+}
+
+fn is_simplified_sub_variant(label: &str) -> bool {
+    let low = label.to_ascii_lowercase();
+    low.contains("chs")
+        || low.contains("hans")
+        || low.contains("zh-cn")
+        || low.contains("sc")
+        || label.contains("简")
+}
+
+fn is_traditional_sub_variant(label: &str) -> bool {
+    let low = label.to_ascii_lowercase();
+    low.contains("cht")
+        || low.contains("hant")
+        || low.contains("zh-tw")
+        || low.contains("zh-hk")
+        || low.contains("tc")
+        || label.contains("繁")
+}
+
+/// Extracts a normalized ISO language family (`"ja"`, `"zh"`, `"en"`, `"ko"`, `"fr"`, `"de"`, `"es"`)
+/// from a track label (e.g. `"jpn · Main · AAC"`, `"简体中文 · ASS"`, `"English (ENG)"`).
+#[must_use]
+pub fn extract_track_lang_family(label: &str) -> Option<&'static str> {
+    if label.contains("中文")
+        || label.contains("简体")
+        || label.contains("繁體")
+        || label.contains("繁体")
+        || label.contains("国语")
+        || label.contains("粤语")
+        || label.contains("中字")
+    {
+        return Some("zh");
+    }
+    if label.contains("日语") || label.contains("日文") || label.contains("日本語") {
+        return Some("ja");
+    }
+    if label.contains("英语") || label.contains("英文") {
+        return Some("en");
+    }
+    if label.contains("韩语") || label.contains("韩文") || label.contains("한국어") {
+        return Some("ko");
+    }
+
+    let lower = label.to_ascii_lowercase();
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        match tok {
+            "zh" | "chi" | "zho" | "chs" | "cht" | "hans" | "hant" | "chinese" | "mandarin"
+            | "cantonese" => return Some("zh"),
+            "ja" | "jpn" | "jp" | "japanese" => return Some("ja"),
+            "en" | "eng" | "english" => return Some("en"),
+            "ko" | "kor" | "korean" => return Some("ko"),
+            "fr" | "fre" | "fra" | "french" => return Some("fr"),
+            "de" | "ger" | "deu" | "german" => return Some("de"),
+            "es" | "spa" | "spanish" => return Some("es"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extracts a normalized `(parent_dir + series_title)` key when `path` looks like an episodic TV/anime
+/// file (`S01E02`, `01x02`, `EP02`, `E02`, `第02集/话`, `[02]`, ` - 02`). Returns `None` for standalone
+/// movies so unrelated films in the same folder never cross-inherit track selections.
+#[must_use]
+pub fn extract_series_key(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    let stem = p.file_stem()?.to_str()?;
+    let prefix = strip_episode_marker_prefix(stem)?;
+    let normalized_title: String = prefix
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized_title.is_empty() {
+        return None;
+    }
+    let parent = p
+        .parent()
+        .and_then(|d| d.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Some(format!("{parent}::{normalized_title}"))
+}
+
+fn strip_episode_marker_prefix(stem: &str) -> Option<&str> {
+    let bytes = stem.as_bytes();
+    // 1. S01E02 / s1e2 / E02 / EP02 / 01x02
+    for i in 0..bytes.len() {
+        let prev_sep = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if !prev_sep {
+            continue;
+        }
+        let b = bytes[i].to_ascii_lowercase();
+        // SxxEyy
+        if b == b's' {
+            let mut j = i + 1;
+            let s_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > s_start && j < bytes.len() && bytes[j].eq_ignore_ascii_case(&b'e') {
+                j += 1;
+                let e_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > e_start {
+                    return Some(&stem[..i]);
+                }
+            }
+        }
+        // EPxx or Exx (followed by 2+ digits)
+        if b == b'e' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j].eq_ignore_ascii_case(&b'p') {
+                j += 1;
+            }
+            let d_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let next_sep = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+            if j >= d_start + 2 && next_sep {
+                return Some(&stem[..i]);
+            }
+        }
+        // 01x02
+        if bytes[i].is_ascii_digit() {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i && j < bytes.len() && bytes[j].eq_ignore_ascii_case(&b'x') {
+                j += 1;
+                let e_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let next_sep = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+                if j > e_start && next_sep {
+                    return Some(&stem[..i]);
+                }
+            }
+        }
+    }
+
+    // 2. Chinese episodic markers: `第01集`, `第02话`, `第03話`, `第04期`
+    if let Some(pos) = stem.find('第') {
+        let rest = &stem[pos + '第'.len_utf8()..];
+        let mut chars = rest.chars();
+        let mut saw_digit = false;
+        for ch in chars.by_ref() {
+            if ch.is_ascii_digit() {
+                saw_digit = true;
+            } else if saw_digit && matches!(ch, '集' | '话' | '話' | '期' | '回') {
+                return Some(&stem[..pos]);
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 3. Fansub bracketed episode `[02]` or ` - 02`
+    if let Some(pos) = stem.find(" - ") {
+        let after = stem[pos + 3..].trim_start();
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if (2..=3).contains(&digits) {
+            return Some(&stem[..pos]);
+        }
+    }
+    None
+}
+
+/// Resolves playback track/subtitle/delay preferences for `media_path`:
+/// 1. Exact per-file history match (`WatchHistoryEntry::path`) takes top priority.
+/// 2. Otherwise inherits from the most recent episode in the same TV/anime series (`extract_series_key`).
+#[must_use]
+pub fn find_inherited_choices(
+    history: &[WatchHistoryEntry],
+    media_path: &str,
+) -> Option<PlaybackChoices> {
+    if let Some(exact) = history.iter().find(|h| {
+        h.path.eq_ignore_ascii_case(media_path) && h.choices != PlaybackChoices::default()
+    }) {
+        return Some(exact.choices.clone());
+    }
+    let key = extract_series_key(media_path)?;
+    history
+        .iter()
+        .find(|h| {
+            h.choices != PlaybackChoices::default()
+                && extract_series_key(&h.path).as_deref() == Some(key.as_str())
+        })
+        .map(|h| h.choices.clone())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -910,6 +1171,132 @@ mod choice_tests {
             PlaybackChoices::resolve(&tracks, "sub", "removed.srt"),
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cross_episode_series_inheritance_and_commentary_avoidance() -> Result<(), &'static str> {
+        let ep1 = r"\\192.168.0.99\Series\Shogun\Shogun.S01E01.2160p.HDR.mkv";
+        let ep2 = r"\\192.168.0.99\Series\Shogun\Shogun.S01E02.2160p.HDR.mkv";
+        let movie = r"\\192.168.0.99\Movies\Inception.2010.2160p.mkv";
+
+        if extract_series_key(ep1) != extract_series_key(ep2) || extract_series_key(ep1).is_none() {
+            return Err("Expected S01E01 and S01E02 to share the same series key");
+        }
+        if extract_series_key(movie).is_some() {
+            return Err("Standalone movie must not produce an episodic series key");
+        }
+
+        // Chinese episodic naming: 第01集 -> 第02集
+        let cn1 = r"D:\Anime\进击的巨人\进击的巨人 第01集.mkv";
+        let cn2 = r"D:\Anime\进击的巨人\进击的巨人 第02集.mkv";
+        if extract_series_key(cn1) != extract_series_key(cn2) || extract_series_key(cn1).is_none() {
+            return Err("Expected Chinese episodic files to share the same series key");
+        }
+
+        let history = vec![WatchHistoryEntry {
+            path: ep1.to_string(),
+            title: "Shogun S01E01".to_string(),
+            position_secs: 1800.0,
+            duration_secs: 3600.0,
+            choices: PlaybackChoices {
+                audio: Some("jpn · Main · FLAC".to_string()),
+                subtitle: Some("简体中文 · ASS".to_string()),
+                delay_ms: -250,
+            },
+        }];
+
+        let inherited = find_inherited_choices(&history, ep2)
+            .ok_or("Episode 2 should inherit preferences from Episode 1")?;
+        if inherited.delay_ms != -250 {
+            return Err("Subtitle delay was not inherited across episodes");
+        }
+
+        // Episode 2 has reordered tracks, different codec label, AND a Japanese commentary trap!
+        let ep2_tracks = vec![
+            MediaTrack {
+                id: 1,
+                kind: "audio".into(),
+                label: "eng · Dub · EAC3".into(),
+                selected: true,
+            },
+            MediaTrack {
+                id: 2,
+                kind: "audio".into(),
+                label: "jpn · Director Commentary · AAC".into(),
+                selected: false,
+            },
+            MediaTrack {
+                id: 3,
+                kind: "audio".into(),
+                label: "jpn · Stereo · EAC3".into(),
+                selected: false,
+            },
+            MediaTrack {
+                id: 10,
+                kind: "sub".into(),
+                label: "繁體中文 · SRT".into(),
+                selected: false,
+            },
+            MediaTrack {
+                id: 11,
+                kind: "sub".into(),
+                label: "简体中文 · SRT".into(),
+                selected: false,
+            },
+        ];
+
+        let audio_id = inherited
+            .audio
+            .as_deref()
+            .and_then(|l| PlaybackChoices::resolve(&ep2_tracks, "audio", l));
+        let sub_id = inherited
+            .subtitle
+            .as_deref()
+            .and_then(|l| PlaybackChoices::resolve(&ep2_tracks, "sub", l));
+        if audio_id != Some(3) {
+            return Err(
+                "Cross-episode audio resolution must pick Japanese main track and avoid commentary",
+            );
+        }
+        if sub_id != Some(11) {
+            return Err(
+                "Cross-episode subtitle resolution must prefer Simplified Chinese over Traditional",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn twenty_round_full_restart_history_persistence() -> Result<(), String> {
+        let mut history: Vec<WatchHistoryEntry> = Vec::new();
+        for round in 1..=20_u32 {
+            let pos = f64::from(round) * 42.5;
+            let delay = i64::from(round) * -50;
+            history.retain(|h| h.path != r"D:\Shows\Shogun.S01E01.mkv");
+            history.insert(
+                0,
+                WatchHistoryEntry {
+                    path: r"D:\Shows\Shogun.S01E01.mkv".to_string(),
+                    title: "Shogun S01E01".to_string(),
+                    position_secs: pos,
+                    duration_secs: 3600.0,
+                    choices: PlaybackChoices {
+                        audio: Some("jpn · Main".to_string()),
+                        subtitle: Some("简体中文".to_string()),
+                        delay_ms: delay,
+                    },
+                },
+            );
+            let json = serde_json::to_string(&history).map_err(|e| e.to_string())?;
+            let reloaded: Vec<WatchHistoryEntry> =
+                serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            let first = reloaded.first().ok_or("missing reloaded history entry")?;
+            if (first.position_secs - pos).abs() > 1e-6 || first.choices.delay_ms != delay {
+                return Err(format!("Round {round} restart persistence mismatch"));
+            }
+            history = reloaded;
+        }
         Ok(())
     }
 }

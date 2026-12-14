@@ -1766,21 +1766,17 @@ impl PlayerView {
 
         self.last_default_audio_endpoint =
             crate::video_host::query_default_audio_render_endpoint_id();
-        self.pending_restore = self
-            .history
-            .iter()
-            .find(|h| {
-                !audio_only
-                    && h.path.eq_ignore_ascii_case(media_path)
-                    && h.choices != PlaybackChoices::default()
-            })
-            .map(|h| {
+        self.pending_restore = if audio_only {
+            None
+        } else {
+            crate::storage::find_inherited_choices(&self.history, media_path).map(|choices| {
                 (
                     media_path.to_string(),
-                    h.choices.clone(),
+                    choices,
                     Instant::now() + Duration::from_secs(8),
                 )
-            });
+            })
+        };
         let restore_subtitle = self
             .pending_restore
             .as_ref()
