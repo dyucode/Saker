@@ -26,29 +26,27 @@
 
 ---
 
-## 界面实拍
+## 界面展示
 
-打开本地 4K/8K 电影、NAS 共享片源或 FLAC/DSD 无损专辑，Saker 会在无打扰的 **暗房影院模式** 与 **Apple Music 风格无损音乐暗房** 之间自动切换。
+打开本地 4K/8K 电影、NAS 共享片源或 FLAC/DSD 无损专辑，Saker 会在无边框 **8K HDR 暗房影院** 与 **Apple Music 风格无损音乐暗房** 之间自动切换。
+
+<div align="center">
+  <a href="../assets/readme/showcase-cinema-8k.png"><img src="../assets/readme/showcase-cinema-8k.png" width="100%" alt="Saker 8K HDR 暗房影院 — 透明通栏进度条、纯白硬件激活 HDR10/Dolby Atmos 徽标与黑边自适应字幕"/></a>
+  <br/>
+  <sub><b>8K HDR 暗房影院</b> — 贯穿全屏的透明通栏进度条 · 硬件激活纯白 HDR10 / Dolby Atmos 徽标 · 黑边自适应双语字幕</sub>
+</div>
+
+<br/>
 
 <table align="center">
   <tr>
     <td width="50%" align="center">
-      <a href="../assets/readme/card-cinema-hdr.png"><img src="../assets/readme/card-cinema-hdr.png" width="100%" alt="Saker 4K/8K HDR 影院模式与极客统计面板"/></a>
-      <br/><sub><b>4K/8K HDR 影院模式 + 实时极客统计（I 键）</b></sub>
+      <a href="../assets/readme/showcase-music-hifi.png"><img src="../assets/readme/showcase-music-hifi.png" width="100%" alt="Saker 纯 Rust 发烧音乐暗房 — WASAPI 独占、10 段 PEQ 与同步歌词"/></a>
+      <br/><sub><b>纯 Rust 无损音乐暗房</b> · FLAC / DSD / 10 段 PEQ / 同步歌词</sub>
     </td>
     <td width="50%" align="center">
-      <a href="../assets/readme/card-music-stage.png"><img src="../assets/readme/card-music-stage.png" width="100%" alt="Saker 纯 Rust 发烧音乐界面"/></a>
-      <br/><sub><b>纯 Rust 无损音乐暗房（FLAC / DSD / PEQ）</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <a href="../assets/readme/card-welcome.png"><img src="../assets/readme/card-welcome.png" width="100%" alt="Saker 极轻欢迎页"/></a>
-      <br/><sub><b>极轻启动欢迎页（待机 &lt;25 MB）</b></sub>
-    </td>
-    <td width="50%" align="center">
-      <a href="../assets/readme/card-preferences.png"><img src="../assets/readme/card-preferences.png" width="100%" alt="Saker 分层偏好设置"/></a>
-      <br/><sub><b>清晰分层偏好设置</b></sub>
+      <a href="../assets/readme/showcase-preferences.png"><img src="../assets/readme/showcase-preferences.png" width="100%" alt="Saker 分层偏好设置 — 8K HDR、全景声直通与跨集智能记忆"/></a>
+      <br/><sub><b>清晰分层偏好设置</b> · 纯 Rust D3D11 / 全景声直通 / 跨集智能记忆</sub>
     </td>
   </tr>
 </table>

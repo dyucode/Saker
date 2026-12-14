@@ -28,27 +28,25 @@
 
 ## Visual Showcase
 
-Open a local 4K/8K movie, a mounted NAS share, or a lossless FLAC/DSD album — Saker adapts automatically between a distraction-free **Darkroom Cinema** view and an **Apple Music-inspired Hi-Fi Stage**.
+Open a local 4K/8K movie, a mounted NAS share, or a lossless FLAC/DSD album — Saker adapts automatically between a frameless **8K HDR Darkroom Cinema** view and an **Apple Music-inspired Hi-Fi Stage**.
+
+<div align="center">
+  <a href="assets/readme/showcase-cinema-8k.png"><img src="assets/readme/showcase-cinema-8k.png" width="100%" alt="Saker 8K HDR Cinema Mode — Edge-to-Edge Transparent OSC, Active White HDR10/Dolby Atmos Badges & Smart Black-Bar Subtitles"/></a>
+  <br/>
+  <sub><b>8K HDR Darkroom Cinema</b> — Edge-to-edge transparent progress bar · Clean white hardware-active HDR10 / Dolby Atmos badges · Smart black-bar subtitle auto-fit</sub>
+</div>
+
+<br/>
 
 <table align="center">
   <tr>
     <td width="50%" align="center">
-      <a href="assets/readme/card-cinema-hdr.png"><img src="assets/readme/card-cinema-hdr.png" width="100%" alt="Saker 4K/8K HDR Cinema Mode with Stats for Nerds"/></a>
-      <br/><sub><b>4K/8K HDR Cinema + Live Telemetry (I)</b></sub>
+      <a href="assets/readme/showcase-music-hifi.png"><img src="assets/readme/showcase-music-hifi.png" width="100%" alt="Saker Pure-Rust Hi-Fi Music Stage with WASAPI Exclusive, 10-Band PEQ & Synced Lyrics"/></a>
+      <br/><sub><b>Pure-Rust Hi-Fi Music Stage</b> · FLAC / DSD / 10-Band PEQ / Synced LRC</sub>
     </td>
     <td width="50%" align="center">
-      <a href="assets/readme/card-music-stage.png"><img src="assets/readme/card-music-stage.png" width="100%" alt="Saker Pure-Rust Hi-Fi Music Stage with Synced Lyrics"/></a>
-      <br/><sub><b>Pure-Rust Hi-Fi Music Stage (FLAC / DSD / PEQ)</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <a href="assets/readme/card-welcome.png"><img src="assets/readme/card-welcome.png" width="100%" alt="Saker Lightweight Welcome Launcher"/></a>
-      <br/><sub><b>Instant Darkroom Launcher (&lt;25 MB Idle)</b></sub>
-    </td>
-    <td width="50%" align="center">
-      <a href="assets/readme/card-preferences.png"><img src="assets/readme/card-preferences.png" width="100%" alt="Saker Clean Hierarchical Preferences"/></a>
-      <br/><sub><b>Clean Hierarchical Preferences</b></sub>
+      <a href="assets/readme/showcase-preferences.png"><img src="assets/readme/showcase-preferences.png" width="100%" alt="Saker Hierarchical Preferences for 8K HDR, Dolby Atmos Passthrough & Cross-Episode Memory"/></a>
+      <br/><sub><b>Hierarchical Preferences</b> · Pure-Rust D3D11 / Atmos / Cross-Episode Memory</sub>
     </td>
   </tr>
 </table>
