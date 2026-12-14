@@ -88,7 +88,7 @@ pub struct HotPlaybackState {
     pub display_resample: AtomicBool,
     pub current_ao_is_null: AtomicBool,
     pub audio_hotplug_gen: AtomicU64,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "windows"))]
     pub settled_pts: AtomicU64,
     pub cold_gen: AtomicU64,
     pub eof_count: AtomicU64,
@@ -126,7 +126,7 @@ impl HotPlaybackState {
             display_resample: AtomicBool::new(cfg.display_resample),
             current_ao_is_null: AtomicBool::new(false),
             audio_hotplug_gen: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "windows"))]
             settled_pts: AtomicU64::new(0),
             cold_gen: AtomicU64::new(1),
             eof_count: AtomicU64::new(0),
