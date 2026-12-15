@@ -20,8 +20,6 @@
 <a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="../assets/readme/cta-msstore-zh.svg" height="46" alt="从 Microsoft Store 商店下载"/></a>
 &nbsp;&nbsp;
 <a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe"><img src="../assets/readme/cta-installer.svg" height="46" alt="下载 Windows x64 安装包"/></a>
-&nbsp;&nbsp;
-<a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Portable-1.5.1-x64.zip"><img src="../assets/readme/cta-portable.svg" height="46" alt="下载便携版 ZIP"/></a>
 
 [全部版本与校验](https://github.com/dyucode/Saker/releases/latest) · [English README](../README.md) · [播放验收矩阵](PLAYBACK-QA.md) · [路线图](ROADMAP.md) · [Apple Silicon 开发分支](https://github.com/dyucode/Saker/tree/macos-native)
 
