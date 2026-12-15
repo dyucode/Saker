@@ -9,32 +9,120 @@ use std::thread;
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
-        CreateFileW, FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+        CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FlushFileBuffers, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     },
     System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+        PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
     },
     UI::WindowsAndMessaging::AllowSetForegroundWindow,
 };
 
 #[cfg(target_os = "windows")]
-const PIPE_NAME: &str = "\\\\.\\pipe\\SakerSingleInstanceV1_0_0_r2\0";
+const PIPE_NAME: &str = "\\\\.\\pipe\\SakerSingleInstanceV2\0";
+#[cfg(target_os = "windows")]
+const MAX_IPC_PAYLOAD_BYTES: usize = 65_536;
+#[cfg(target_os = "windows")]
+const IPC_ACK_BYTE: u8 = 0x06;
+#[cfg(target_os = "windows")]
+const IPC_ACK_TIMEOUT_MS: u64 = 1500;
+
+#[cfg(target_os = "windows")]
+fn write_all_pipe(handle: HANDLE, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        let mut written: u32 = 0;
+        let chunk = data.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `handle` is an open Win32 pipe handle and `data` is valid for `chunk` bytes.
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                data.as_ptr(),
+                chunk,
+                &raw mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || written == 0 {
+            return false;
+        }
+        data = &data[written as usize..];
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn read_exact_pipe(handle: HANDLE, mut buf: &mut [u8]) -> bool {
+    while !buf.is_empty() {
+        let mut read_bytes: u32 = 0;
+        let chunk = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `handle` is an open Win32 pipe handle and `buf` is valid for `chunk` bytes.
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                buf.as_mut_ptr(),
+                chunk,
+                &raw mut read_bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || read_bytes == 0 {
+            return false;
+        }
+        buf = &mut buf[read_bytes as usize..];
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn read_ack_bounded(handle: HANDLE, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let mut avail: u32 = 0;
+        // SAFETY: `handle` is an open Win32 pipe handle; non-blocking peek checks pending ACK bytes.
+        let peek_ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &raw mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if peek_ok == 0 {
+            return false;
+        }
+        if avail >= 1 {
+            let mut ack = [0u8; 1];
+            return read_exact_pipe(handle, &mut ack) && ack[0] == IPC_ACK_BYTE;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 
 /// Attempts to forward `arg` to an already-running Saker instance.
-/// Returns `true` if a running instance accepted the handoff (caller should exit immediately).
+/// Returns `true` ONLY if a running instance received the full length-prefixed payload and replied ACK
+/// within `IPC_ACK_TIMEOUT_MS`.
 #[must_use]
 pub fn try_forward_to_running_instance(arg: Option<&str>) -> bool {
     #[cfg(target_os = "windows")]
     {
+        let payload = arg.unwrap_or("").as_bytes();
+        if payload.len() > MAX_IPC_PAYLOAD_BYTES {
+            return false;
+        }
         let pipe_w: Vec<u16> = PIPE_NAME.encode_utf16().collect();
         // SAFETY: `pipe_w` is NUL-terminated UTF-16; CreateFileW returns INVALID_HANDLE_VALUE if no server exists.
         let handle = unsafe {
             CreateFileW(
                 pipe_w.as_ptr(),
-                FILE_GENERIC_WRITE,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -45,23 +133,23 @@ pub fn try_forward_to_running_instance(arg: Option<&str>) -> bool {
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             return false;
         }
-        let payload = arg.unwrap_or("").as_bytes();
-        let mut written: u32 = 0;
-        // SAFETY: `handle` is a valid open write pipe handle; `payload` is valid for `payload.len()` bytes.
-        // Grant foreground activation permission (`ASFW_ANY = u32::MAX`) to the already-running Saker
-        // process so Explorer double-clicks bring Saker cleanly to the front instead of behind Explorer.
+        // SAFETY: Grant foreground activation permission (`ASFW_ANY = u32::MAX`) to the running Saker instance.
         unsafe {
             let _ = AllowSetForegroundWindow(u32::MAX);
-            let _ = WriteFile(
-                handle,
-                payload.as_ptr(),
-                payload.len() as u32,
-                &raw mut written,
-                std::ptr::null_mut(),
-            );
+        }
+        let len_hdr = (payload.len() as u32).to_le_bytes();
+        let delivered = write_all_pipe(handle, &len_hdr) && write_all_pipe(handle, payload) && {
+            // SAFETY: `handle` is a valid connected duplex pipe handle.
+            unsafe {
+                let _ = FlushFileBuffers(handle);
+            }
+            read_ack_bounded(handle, std::time::Duration::from_millis(IPC_ACK_TIMEOUT_MS))
+        };
+        // SAFETY: Close the client pipe handle cleanly on both success and failure.
+        unsafe {
             CloseHandle(handle);
         }
-        true
+        delivered
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -80,11 +168,11 @@ pub fn spawn_listener(tx: Sender<String>) {
             .spawn(move || {
                 let pipe_w: Vec<u16> = PIPE_NAME.encode_utf16().collect();
                 loop {
-                    // SAFETY: `pipe_w` is NUL-terminated UTF-16; standard inbound byte pipe creation.
+                    // SAFETY: `pipe_w` is NUL-terminated UTF-16; standard duplex byte pipe creation.
                     let pipe = unsafe {
                         CreateNamedPipeW(
                             pipe_w.as_ptr(),
-                            PIPE_ACCESS_INBOUND,
+                            PIPE_ACCESS_DUPLEX,
                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                             4,
                             4096,
@@ -101,18 +189,35 @@ pub fn spawn_listener(tx: Sender<String>) {
                     // SAFETY: `pipe` is a valid named pipe handle created above.
                     let _ = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
 
-                    let mut buf = [0u8; 4096];
-                    let mut read_bytes: u32 = 0;
-                    // SAFETY: `buf` is valid for `buf.len()` bytes and `pipe` is connected.
-                    let ok = unsafe {
-                        ReadFile(
-                            pipe,
-                            buf.as_mut_ptr(),
-                            buf.len() as u32,
-                            &raw mut read_bytes,
-                            std::ptr::null_mut(),
-                        )
+                    let mut len_hdr = [0u8; 4];
+                    let received = if read_exact_pipe(pipe, &mut len_hdr) {
+                        let msg_len = u32::from_le_bytes(len_hdr) as usize;
+                        if msg_len <= MAX_IPC_PAYLOAD_BYTES {
+                            let mut payload = vec![0u8; msg_len];
+                            if read_exact_pipe(pipe, &mut payload) {
+                                Some(String::from_utf8_lossy(&payload).trim().to_string())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     };
+
+                    let mut should_break = false;
+                    if let Some(msg) = received {
+                        if tx.send_blocking(msg).is_ok() {
+                            let _ = write_all_pipe(pipe, &[IPC_ACK_BYTE]);
+                            // SAFETY: Flush ACK before disconnecting client.
+                            unsafe {
+                                let _ = FlushFileBuffers(pipe);
+                            }
+                        } else {
+                            should_break = true;
+                        }
+                    }
 
                     // SAFETY: Disconnect and close the pipe instance cleanly before looping.
                     unsafe {
@@ -120,13 +225,8 @@ pub fn spawn_listener(tx: Sender<String>) {
                         CloseHandle(pipe);
                     }
 
-                    if ok != 0 {
-                        let msg = String::from_utf8_lossy(&buf[..read_bytes as usize])
-                            .trim()
-                            .to_string();
-                        if tx.send_blocking(msg).is_err() {
-                            break;
-                        }
+                    if should_break {
+                        break;
                     }
                 }
             });

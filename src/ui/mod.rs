@@ -290,6 +290,23 @@ struct SharedEngineHandles {
     engine: Arc<Mutex<Option<MediaBackend>>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EffectiveSubtitleLayout {
+    pub(super) scale: f32,
+    pub(super) pos: i32,
+    pub(super) margin_y: i64,
+}
+
+impl Default for EffectiveSubtitleLayout {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            pos: 100,
+            margin_y: 8,
+        }
+    }
+}
+
 pub struct PlayerView {
     win_handle: AnyWindowHandle,
     gpui_hwnd: Option<isize>,
@@ -330,6 +347,15 @@ pub struct PlayerView {
     // Interactive chrome & modal states
     show_chrome: bool,
     last_sub_margin_lifted: bool,
+    pub(super) effective_sub_layout: EffectiveSubtitleLayout,
+    last_sub_fit_key: (u32, u32, u32, u32, bool),
+    /// Retired `NativeVideoHost` instances kept strictly on the GPUI UI thread until their old
+    /// `RustVideoEngine` Presenter confirms swapchain release (Win32 `DestroyWindow` thread rule!).
+    retired_hosts: Vec<(
+        Arc<crate::rust_video::RustVideoEngine>,
+        Arc<NativeVideoHost>,
+    )>,
+    pending_host_sync: Arc<AtomicBool>,
     show_stats: bool,
     is_pip: bool,
     drawer_open: bool,
@@ -493,6 +519,11 @@ impl PlayerView {
             Some(_) => WindowMode::Video,
         };
 
+        let init_sub_layout = EffectiveSubtitleLayout {
+            scale: config.sub_scale,
+            pos: config.sub_pos,
+            margin_y: 8,
+        };
         let mut view = Self {
             win_handle,
             gpui_hwnd,
@@ -531,6 +562,10 @@ impl PlayerView {
             window_mode: initial_mode,
             show_chrome: true,
             last_sub_margin_lifted: false,
+            effective_sub_layout: init_sub_layout,
+            last_sub_fit_key: (0, 0, 0, 0, false),
+            retired_hosts: Vec::new(),
+            pending_host_sync: Arc::new(AtomicBool::new(false)),
             show_stats: false,
             is_pip: false,
             drawer_open: false,
@@ -775,6 +810,19 @@ impl PlayerView {
                 }
                 let _ = update_view_safe(loop_win, &this, cx, |view, cx| {
                     let mut changed = false;
+                    // Reclaim any retired video hosts strictly on this GPUI UI thread even when
+                    // no active engine is present (e.g. Welcome / failed fallback / paused).
+                    if !view.retired_hosts.is_empty() {
+                        view.retired_hosts
+                            .retain(|(old_eng, _)| !old_eng.is_presenter_released());
+                    }
+                    // Run `host.sync_now()` strictly on the UI thread after background display/HDR switch
+                    // so `saker-disp-sync` NEVER holds a strong `Arc<NativeVideoHost>` off-thread!
+                    if view.pending_host_sync.swap(false, Ordering::AcqRel)
+                        && let Some(host) = view.video_host()
+                    {
+                        host.sync_now();
+                    }
 
                     if let Some(eng) = view.engine() {
                         let hot_has_media = eng.hot().has_media.load(Ordering::Relaxed);
@@ -886,15 +934,30 @@ impl PlayerView {
                         let old_gen = view.snapshot.cold_gen;
                         // Unconditionally consume RustVideo -> Mpv fallback even if failure happened
                         // before the first UI snapshot sync (prevents silent black screen on fast fail).
-                        if !hot_has_media && let Some(fb_path) = eng.take_mpv_fallback_path() {
-                            let resume = lookup_resume_position(&view.history, &fb_path);
+                        if !hot_has_media && let Some(fb) = eng.take_mpv_fallback_request() {
+                            // Respect the exact recovery position from the failed session (including 0.0s
+                            // if the user started from the beginning) instead of re-applying stale history!
+                            let resume = if fb.position > 0.5 {
+                                Some(fb.position)
+                            } else {
+                                None
+                            };
+                            drop(eng);
                             if let Some(mpv_backend) =
-                                view.ensure_engine_for_path_inner(&fb_path, true)
+                                view.ensure_engine_for_path_inner(&fb.path, true)
                             {
                                 if let Some(host) = view.video_host() {
                                     host.set_visible(true);
                                 }
-                                mpv_backend.load_file(&fb_path, resume);
+                                mpv_backend.load_file(&fb.path, resume);
+                                if fb.paused {
+                                    mpv_backend.toggle_pause();
+                                }
+                                // Sync EOF/gapless baselines to the newly created fallback backend
+                                // so `0 != prev_eof_count` can never falsely skip to the next episode!
+                                view.last_eof_count =
+                                    mpv_backend.hot().eof_count.load(Ordering::Acquire);
+                                view.last_gapless_count = mpv_backend.gapless_transition_count();
                                 let _ = mpv_backend.sync_snapshot(&mut view.snapshot);
                             }
                         } else if hot_has_media != view.snapshot.has_media {
@@ -1261,11 +1324,23 @@ impl PlayerView {
             // Drop old backend BEFORE creating a new swapchain on `host.wid()` (DXGI 1-swapchain-per-HWND rule!)
             existing.stop_for_exit();
             *self.handles.engine.lock() = None;
-            if let MediaBackend::RustVideo(mut arc_v) = existing {
-                if let Some(v) = Arc::get_mut(&mut arc_v) {
-                    v.release_swapchain_bounded();
+            if let MediaBackend::RustVideo(arc_v) = existing {
+                let released = arc_v.shutdown_and_wait_for_presenter();
+                if released {
+                    drop(arc_v);
+                } else {
+                    // Old presenter still holds its DXGI swapchain after timeout: detach subclass
+                    // and hide strictly on THIS GPUI UI thread, then retain `(arc_v, old_host)` on
+                    // the UI thread until `is_presenter_released()` flips true (Win32 `DestroyWindow`
+                    // must NEVER be called from a background thread!).
+                    if let Some(old_host) = self.handles.video_host.lock().take() {
+                        old_host.detach_subclass_on_ui_thread();
+                        old_host.set_visible(false);
+                        self.retired_hosts.push((arc_v, old_host));
+                    } else {
+                        drop(arc_v);
+                    }
                 }
-                drop(arc_v);
             } else {
                 drop(existing);
             }
@@ -1332,26 +1407,64 @@ impl PlayerView {
         }
     }
 
+    #[must_use]
+    pub(super) fn effective_sub_layout(&self) -> EffectiveSubtitleLayout {
+        if self.config.sub_auto_fit {
+            self.effective_sub_layout
+        } else {
+            EffectiveSubtitleLayout {
+                scale: self.config.sub_scale,
+                pos: self.config.sub_pos,
+                margin_y: 8,
+            }
+        }
+    }
+
     /// Lifts subtitles above the floating Video OSC when visible, and settles them cleanly when hidden.
-    /// When `sub_auto_fit` is enabled, automatically sizes & positions subtitles so 2 lines sit
-    /// cleanly inside the bottom black letterbox bar without overlapping the video picture.
+    /// When `sub_auto_fit` is enabled, automatically sizes & positions subtitles using the real
+    /// video host viewport without overwriting the user's persisted manual subtitle settings.
     pub(super) fn apply_auto_subtitle_fit(&mut self) {
-        if !self.config.sub_auto_fit || !self.snapshot.has_media || self.snapshot.is_audio_only {
+        if !self.snapshot.has_media || self.snapshot.is_audio_only {
+            return;
+        }
+        if !self.config.sub_auto_fit {
+            let manual = self.effective_sub_layout();
+            self.effective_sub_layout = manual;
+            self.last_sub_fit_key = (0, 0, 0, 0, false);
+            if let Some(eng) = self.engine() {
+                eng.set_sub_scale(manual.scale);
+                eng.set_sub_pos(manual.pos);
+                if !self.last_sub_margin_lifted {
+                    eng.set_sub_margin_y(manual.margin_y);
+                }
+            }
             return;
         }
         let is_bitmap = self
             .engine()
             .is_some_and(|eng| eng.active_subtitle_is_bitmap());
+        let (win_w, win_h) = self
+            .video_host()
+            .map_or((1920.0, 1080.0), |host| host.client_size());
         let (scale, pos, margin_y) = crate::player::compute_auto_letterbox_subtitle(
-            1920.0,
-            1080.0,
+            win_w,
+            win_h,
             self.snapshot.video_width,
             self.snapshot.video_height,
             is_bitmap,
         );
-        self.config.sub_scale = scale;
-        self.config.sub_pos = pos;
-        save_config(&self.config);
+        self.effective_sub_layout = EffectiveSubtitleLayout {
+            scale,
+            pos,
+            margin_y,
+        };
+        self.last_sub_fit_key = (
+            win_w.round() as u32,
+            win_h.round() as u32,
+            self.snapshot.video_width,
+            self.snapshot.video_height,
+            is_bitmap,
+        );
         if let Some(eng) = self.engine() {
             eng.set_sub_scale(scale);
             eng.set_sub_pos(pos);
@@ -1363,14 +1476,33 @@ impl PlayerView {
 
     fn sync_subtitle_margin(&mut self) {
         if self.snapshot.has_media && !self.snapshot.is_audio_only {
+            if self.config.sub_auto_fit {
+                let is_bitmap = self
+                    .engine()
+                    .is_some_and(|eng| eng.active_subtitle_is_bitmap());
+                let (win_w, win_h) = self
+                    .video_host()
+                    .map_or((1920.0, 1080.0), |host| host.client_size());
+                let cur_key = (
+                    win_w.round() as u32,
+                    win_h.round() as u32,
+                    self.snapshot.video_width,
+                    self.snapshot.video_height,
+                    is_bitmap,
+                );
+                if cur_key != self.last_sub_fit_key {
+                    self.apply_auto_subtitle_fit();
+                }
+            }
             let lifted = self.show_chrome
                 || self.snapshot.is_paused
                 || self.drawer_open
                 || self.active_popover != ActivePopover::None;
             if lifted != self.last_sub_margin_lifted {
                 self.last_sub_margin_lifted = lifted;
+                let settled_margin = self.effective_sub_layout().margin_y;
                 if let Some(eng) = self.engine() {
-                    eng.set_sub_margin_y(if lifted { 108 } else { 8 });
+                    eng.set_sub_margin_y(if lifted { 108 } else { settled_margin });
                 }
             }
         }
@@ -1541,9 +1673,11 @@ impl PlayerView {
         };
 
         // Run display mode / HDR switching OFF the GPUI render frame so `WM_DISPLAYCHANGE` never
-        // stalls or blacks out the mid-frame swapchain, then immediately re-sync `video_hwnd` + repaint!
+        // stalls or blacks out the mid-frame swapchain, then signal the UI thread to `host.sync_now()`
+        // so `Arc<NativeVideoHost>` is NEVER owned or dropped on a background thread!
         let ctrl = self.display_ctrl.clone();
-        let host = self.video_host();
+        let sync_flag = self.pending_host_sync.clone();
+        let wake_tx = self.wake_tx.clone();
         let eng = self.engine();
         let _ = std::thread::Builder::new()
             .name("saker-disp-sync".into())
@@ -1555,9 +1689,8 @@ impl PlayerView {
                 if hdr_changed || rr_changed {
                     std::thread::sleep(Duration::from_millis(80));
                 }
-                if let Some(h) = host {
-                    h.sync_now();
-                }
+                sync_flag.store(true, Ordering::Release);
+                let _ = wake_tx.try_send(WakeSignal::StateChanged);
                 if let Some(e) = eng {
                     e.force_repaint();
                 }
@@ -3786,12 +3919,11 @@ impl PlayerView {
             }
             "up" if alt => {
                 if self.snapshot.has_media && !self.snapshot.is_audio_only {
+                    self.config.sub_auto_fit = false;
                     let next = (self.config.sub_scale + 0.10).clamp(0.50, 2.00);
                     self.config.sub_scale = (next * 100.0).round() / 100.0;
                     save_config(&self.config);
-                    if let Some(eng) = self.engine() {
-                        eng.set_sub_scale(self.config.sub_scale);
-                    }
+                    self.apply_auto_subtitle_fit();
                     self.show_osd(
                         icons::SUBTITLES,
                         format!(
@@ -3806,12 +3938,11 @@ impl PlayerView {
             }
             "down" if alt => {
                 if self.snapshot.has_media && !self.snapshot.is_audio_only {
+                    self.config.sub_auto_fit = false;
                     let next = (self.config.sub_scale - 0.10).clamp(0.50, 2.00);
                     self.config.sub_scale = (next * 100.0).round() / 100.0;
                     save_config(&self.config);
-                    if let Some(eng) = self.engine() {
-                        eng.set_sub_scale(self.config.sub_scale);
-                    }
+                    self.apply_auto_subtitle_fit();
                     self.show_osd(
                         icons::SUBTITLES,
                         format!(

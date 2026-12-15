@@ -176,7 +176,43 @@ struct RustSubtitleTrack {
     is_embedded: bool,
     mkv_track_num: u64,
     cues: Vec<SubtitleCue>,
+    prefix_max_end: Vec<f64>,
     cue_keys: HashSet<(u64, i64, u64)>,
+}
+
+impl RustSubtitleTrack {
+    fn build_prefix_max_end(cues: &[SubtitleCue]) -> Vec<f64> {
+        let mut prefix = Vec::with_capacity(cues.len());
+        let mut cur_max = f64::NEG_INFINITY;
+        for c in cues {
+            if c.end_secs > cur_max {
+                cur_max = c.end_secs;
+            }
+            prefix.push(cur_max);
+        }
+        prefix
+    }
+
+    fn insert_cue_sorted(&mut self, cue: SubtitleCue) {
+        let ins = self
+            .cues
+            .partition_point(|c| c.start_secs <= cue.start_secs);
+        self.cues.insert(ins, cue);
+        let prev_max = if ins > 0 {
+            self.prefix_max_end[ins - 1]
+        } else {
+            f64::NEG_INFINITY
+        };
+        let mut running = prev_max.max(self.cues[ins].end_secs);
+        self.prefix_max_end.insert(ins, running);
+        for i in (ins + 1)..self.prefix_max_end.len() {
+            if self.prefix_max_end[i] >= running {
+                break;
+            }
+            running = running.max(self.cues[i].end_secs);
+            self.prefix_max_end[i] = running;
+        }
+    }
 }
 
 /// Returns `true` if `path` is natively rendered by `saker-subtitle` + `saker-pgs`
@@ -1452,14 +1488,22 @@ impl SubtitleStoreInner {
         if track.cues.is_empty() || !effective_pts.is_finite() {
             return Vec::new();
         }
-        // Binary search to first cue whose `start_secs > effective_pts`, then walk back up to 24 cues
-        // (handles overlapping bilingual/top-lyrics + bottom-dialogue cues in O(log N)!)
+        // Binary search to first cue whose `start_secs > effective_pts`, then walk backward
+        // using `prefix_max_end` so long-running overlapping cues (e.g., 60s top captions across
+        // 50+ short dialogues) are never prematurely dropped while keeping O(log N + K) speed.
         let upper = track
             .cues
             .partition_point(|c| c.start_secs <= effective_pts);
-        let lower = upper.saturating_sub(24);
         let mut out = Vec::new();
-        for c in &track.cues[lower..upper] {
+        let mut i = upper;
+        while i > 0 {
+            i -= 1;
+            if let Some(&max_end) = track.prefix_max_end.get(i)
+                && max_end < effective_pts
+            {
+                break;
+            }
+            let c = &track.cues[i];
             if c.start_secs <= effective_pts && effective_pts <= c.end_secs {
                 out.push(ActiveSubtitleCue {
                     text: c.text.clone(),
@@ -1471,6 +1515,7 @@ impl SubtitleStoreInner {
                 });
             }
         }
+        out.reverse();
         out
     }
 
@@ -1696,12 +1741,14 @@ impl RustSubtitleManager {
 
         let id = g.next_id;
         g.next_id += 1;
+        let prefix_max_end = RustSubtitleTrack::build_prefix_max_end(&cues);
         g.tracks.push(RustSubtitleTrack {
             id,
             label,
             is_embedded: false,
             mkv_track_num: 0,
             cues,
+            prefix_max_end,
             cue_keys: HashSet::new(),
         });
         if select || g.selected_track_id.is_none() {
@@ -1717,6 +1764,24 @@ impl RustSubtitleManager {
         }
         let _ = self.wake_tx.try_send(WakeSignal::StateChanged);
         Ok(id)
+    }
+
+    /// Returns `true` if the currently selected native subtitle track is a bitmap track (e.g. `.sup` / PGS).
+    #[must_use]
+    pub fn active_subtitle_is_bitmap(&self) -> bool {
+        let g = self.inner.lock();
+        let Some(sel_id) = g.selected_track_id else {
+            return false;
+        };
+        if g.active_cues.iter().any(|c| c.bitmap.is_some()) {
+            return true;
+        }
+        g.tracks.iter().find(|t| t.id == sel_id).is_some_and(|t| {
+            let low = t.label.to_ascii_lowercase();
+            low.contains(".sup")
+                || low.contains("pgs")
+                || t.cues.iter().take(4).any(|c| c.bitmap.is_some())
+        })
     }
 
     pub fn select_track(&self, id: i64) {
@@ -1893,6 +1958,7 @@ fn run_mkv_subtitle_streamer(
                 is_embedded: true,
                 mkv_track_num: tm.track_number,
                 cues: Vec::new(),
+                prefix_max_end: Vec::new(),
                 cue_keys: HashSet::new(),
             });
         }
@@ -2006,9 +2072,7 @@ fn run_mkv_subtitle_streamer(
                                 fnv1a_hash_str(&cue.text),
                             );
                             if tr.cue_keys.insert(key) {
-                                let ins =
-                                    tr.cues.partition_point(|c| c.start_secs <= cue.start_secs);
-                                tr.cues.insert(ins, cue);
+                                tr.insert_cue_sorted(cue);
                             }
                         }
                     }
@@ -2149,6 +2213,50 @@ Dialogue: 0,0:00:12.00,0:00:13.00,Default,,0,0,0,,{\p1}m 0 0 l 100 0 100 100
             if cues.is_empty() {
                 return Err("expected extracted ASS cues from NAS E04.mkv Clusters");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_prefix_max_end_keeps_long_caption_across_30_short_cues() -> Result<(), &'static str> {
+        let mut store = SubtitleStoreInner::new();
+        let mut cues = vec![SubtitleCue {
+            start_secs: 1.0,
+            end_secs: 65.0,
+            text: "Top persistent sign".into(),
+            align: SubtitleAlign::TopCenter,
+            color_rgb: None,
+            bold: false,
+            italic: false,
+            bitmap: None,
+        }];
+        for i in 0..32 {
+            let s = 2.0 + (i as f64) * 1.5;
+            cues.push(SubtitleCue {
+                start_secs: s,
+                end_secs: s + 1.0,
+                text: format!("Line {i}"),
+                align: SubtitleAlign::BottomCenter,
+                color_rgb: None,
+                bold: false,
+                italic: false,
+                bitmap: None,
+            });
+        }
+        let prefix_max_end = RustSubtitleTrack::build_prefix_max_end(&cues);
+        store.tracks.push(RustSubtitleTrack {
+            id: 1,
+            label: "Test".into(),
+            is_embedded: false,
+            mkv_track_num: 0,
+            cues,
+            prefix_max_end,
+            cue_keys: HashSet::new(),
+        });
+        store.selected_track_id = Some(1);
+        let active = store.compute_active_cues(50.5);
+        if !active.iter().any(|c| c.text == "Top persistent sign") {
+            return Err("long-running top caption was prematurely dropped after 30+ short cues");
         }
         Ok(())
     }

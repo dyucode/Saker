@@ -378,16 +378,16 @@ impl PlayerView {
         let vp = window.viewport_size();
         let win_h = f32::from(vp.height).max(240.0);
         let win_w = f32::from(vp.width).max(320.0);
-        let base_font_px =
-            (win_h * 0.033 * self.config.sub_scale.clamp(0.45, 2.0)).clamp(12.0, 54.0);
+        let sub_layout = self.effective_sub_layout();
+        let base_font_px = (win_h * 0.033 * sub_layout.scale.clamp(0.45, 2.0)).clamp(12.0, 54.0);
         let base_bottom_margin = if show_video_chrome {
             if self.is_pip { 98.0 } else { 108.0 }
         } else if self.is_pip {
             10.0
         } else {
-            8.0
+            (sub_layout.margin_y as f32).clamp(6.0, 48.0)
         };
-        let sub_pos_offset = ((100 - self.config.sub_pos.clamp(50, 135)) as f32) * (win_h * 0.008);
+        let sub_pos_offset = ((100 - sub_layout.pos.clamp(50, 135)) as f32) * (win_h * 0.008);
         let min_margin = if show_video_chrome {
             base_bottom_margin
         } else {
@@ -550,15 +550,23 @@ impl PlayerView {
             })
             // Native Pure-Rust Blu-ray HDMV PGS Bitmap Subtitle Layer (zero-swizzle BGRA8 RenderImage)
             .when(!self.sub_layout_cache.bitmaps.is_empty(), |mut root| {
+                let user_sub_scale = sub_layout.scale.clamp(0.45, 1.50);
                 for bmp in &self.sub_layout_cache.bitmaps {
                     let vw = f32::from(bmp.video_w.max(1));
                     let vh = f32::from(bmp.video_h.max(1));
-                    let scale = (win_w / vw).min(win_h / vh);
-                    let left = (win_w - vw * scale) * 0.5 + f32::from(bmp.x) * scale;
-                    let raw_top =
-                        (win_h - vh * scale) * 0.5 + f32::from(bmp.y) * scale - sub_pos_offset;
-                    let bw = f32::from(bmp.width) * scale;
-                    let bh = f32::from(bmp.height) * scale;
+                    let base_scale = (win_w / vw).min(win_h / vh);
+                    let orig_bw = f32::from(bmp.width) * base_scale;
+                    let orig_bh = f32::from(bmp.height) * base_scale;
+                    let bw = orig_bw * user_sub_scale;
+                    let bh = orig_bh * user_sub_scale;
+                    let anchor_cx = (win_w - vw * base_scale) * 0.5
+                        + f32::from(bmp.x) * base_scale
+                        + orig_bw * 0.5;
+                    let left = (anchor_cx - bw * 0.5).clamp(4.0, (win_w - bw - 4.0).max(4.0));
+                    let raw_top = (win_h - vh * base_scale) * 0.5
+                        + f32::from(bmp.y) * base_scale
+                        + (orig_bh - bh) * 0.5
+                        - sub_pos_offset;
                     let top = raw_top.clamp(8.0, (win_h - bh - min_margin).max(8.0));
                     root = root.child(
                         div()
@@ -1039,9 +1047,7 @@ impl PlayerView {
                                 cx.listener(|this, _, _, cx| {
                                     let next = !this.config.sub_auto_fit;
                                     this.config.sub_auto_fit = next;
-                                    if next {
-                                        this.apply_auto_subtitle_fit();
-                                    }
+                                    this.apply_auto_subtitle_fit();
                                     save_config(&this.config);
                                     let msg = if next {
                                         this.config

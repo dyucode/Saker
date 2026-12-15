@@ -79,6 +79,22 @@ impl<T, const N: usize> SpscRing<T, N> {
         }
     }
 
+    /// Heap-allocates an empty `SpscRing` directly without placing the large buffer array on the
+    /// thread stack (prevents stack overflow on 1 MiB Windows thread stacks).
+    #[must_use]
+    pub fn new_boxed() -> Box<Self> {
+        let _ = Self::MASK;
+        let mut uninit = Box::<Self>::new_uninit();
+        let ptr = uninit.as_mut_ptr();
+        // SAFETY: `ptr` points to freshly heap-allocated `Self`; `head` and `tail` are initialized,
+        // and `buffer` contains `UnsafeCell<MaybeUninit<T>>` whose elements are only read after write.
+        unsafe {
+            std::ptr::addr_of_mut!((*ptr).head).write(CachePadded::new(AtomicUsize::new(0)));
+            std::ptr::addr_of_mut!((*ptr).tail).write(CachePadded::new(AtomicUsize::new(0)));
+            uninit.assume_init()
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
@@ -163,6 +179,40 @@ impl<T, const N: usize> SpscRing<T, N> {
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
         Some(val)
     }
+
+    /// Peeks the oldest element and dequeues it ONLY if `pred(&val)` returns `true`.
+    /// When `pred` returns `false`, the element stays untouched at the head of the ring.
+    ///
+    /// Contract: Must be called by at most one consumer thread concurrently.
+    #[inline]
+    pub fn try_pop_if(&self, pred: impl FnOnce(&T) -> bool) -> Option<T> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let slot_idx = tail & Self::MASK;
+        // SAFETY: `tail != head` with `Acquire` on `head` guarantees `buffer[slot_idx]` holds
+        // an initialized `T`, and only the single consumer thread accesses `tail`.
+        unsafe {
+            let slot_ref = (*self.buffer[slot_idx].get()).assume_init_ref();
+            if !pred(slot_ref) {
+                return None;
+            }
+            let val = (*self.buffer[slot_idx].get()).assume_init_read();
+            self.tail.store(tail.wrapping_add(1), Ordering::Release);
+            Some(val)
+        }
+    }
+}
+
+/// Returns `true` if `frame_epoch` is strictly ahead of `target_epoch` in modular `u32` order
+/// (i.e., a pre-buffered frame belonging to an upcoming unpublished epoch).
+#[inline]
+#[must_use]
+pub const fn is_epoch_newer(frame_epoch: u32, target_epoch: u32) -> bool {
+    let diff = frame_epoch.wrapping_sub(target_epoch);
+    diff != 0 && diff < 0x8000_0000
 }
 
 impl<T, const N: usize> Drop for SpscRing<T, N> {

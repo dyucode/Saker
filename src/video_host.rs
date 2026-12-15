@@ -630,7 +630,9 @@ pub struct NativeVideoHost {
     #[cfg(target_os = "windows")]
     state: Arc<SharedHostState>,
     #[cfg(target_os = "windows")]
-    state_raw: *const SharedHostState,
+    state_raw: std::sync::atomic::AtomicPtr<SharedHostState>,
+    #[cfg(target_os = "windows")]
+    subclass_detached: AtomicBool,
     #[cfg(not(target_os = "windows"))]
     ns_view: i64,
 }
@@ -722,7 +724,11 @@ impl NativeVideoHost {
             return Err("SetWindowSubclass failed on GPUI window".into());
         }
 
-        Ok(Self { state, state_raw })
+        Ok(Self {
+            state,
+            state_raw: std::sync::atomic::AtomicPtr::new(state_raw.cast_mut()),
+            subclass_detached: AtomicBool::new(false),
+        })
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -745,6 +751,37 @@ impl NativeVideoHost {
         }
     }
 
+    /// Queries the live client area `(width, height)` in physical pixels of the video host HWND.
+    #[must_use]
+    pub fn client_size(&self) -> (f32, f32) {
+        #[cfg(target_os = "windows")]
+        {
+            let mut rc = windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            // SAFETY: `self.state.video_hwnd` is owned by this process and valid until `Drop`.
+            let ok = unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(
+                    self.state.video_hwnd,
+                    &raw mut rc,
+                )
+            };
+            if ok != 0 {
+                let w = (rc.right - rc.left).max(1) as f32;
+                let h = (rc.bottom - rc.top).max(1) as f32;
+                return (w, h);
+            }
+            (1920.0, 1080.0)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (1920.0, 1080.0)
+        }
+    }
+
     pub fn set_visible(&self, show: bool) {
         #[cfg(target_os = "windows")]
         {
@@ -757,6 +794,34 @@ impl NativeVideoHost {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = show;
+        }
+    }
+
+    /// Removes the Win32 resize subclass hook strictly on the UI thread that owns `gpui_hwnd`,
+    /// reclaiming `state_raw` ONLY when `RemoveWindowSubclass` reports success (zero dangling `ref_data`!).
+    pub fn detach_subclass_on_ui_thread(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.subclass_detached.swap(true, Ordering::AcqRel) {
+                // SAFETY: Called on the GPUI UI thread that created `gpui_hwnd`.
+                let removed = unsafe {
+                    RemoveWindowSubclass(
+                        self.state.gpui_hwnd,
+                        Some(gpui_resize_subclass_proc),
+                        SUBCLASS_ID,
+                    )
+                };
+                if removed != 0 {
+                    let raw = self.state_raw.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                    if !raw.is_null() {
+                        // SAFETY: Subclass is removed, so `gpui_resize_subclass_proc` will never
+                        // dereference `raw` again; reclaim the `Arc` reference count.
+                        unsafe {
+                            let _ = Arc::from_raw(raw.cast_const());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -864,22 +929,17 @@ impl NativeVideoHost {
 impl Drop for NativeVideoHost {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
-        // SAFETY: Deterministic teardown: unhook subclass, destroy child video plane, drop DComp underlay, reclaim raw `Arc`.
-        unsafe {
-            let _ = RemoveWindowSubclass(
-                self.state.gpui_hwnd,
-                Some(gpui_resize_subclass_proc),
-                SUBCLASS_ID,
-            );
-            if !self.state.video_hwnd.is_null() {
-                DestroyWindow(self.state.video_hwnd);
+        {
+            self.detach_subclass_on_ui_thread();
+            // SAFETY: Always dropped on the GPUI UI thread that created `video_hwnd`.
+            // `state_raw` is ONLY reclaimed inside `detach_subclass_on_ui_thread` when
+            // `RemoveWindowSubclass` succeeded, preventing dangling `ref_data` access.
+            unsafe {
+                if !self.state.video_hwnd.is_null() {
+                    DestroyWindow(self.state.video_hwnd);
+                }
+                let _ = self.state.underlay.lock().take();
             }
-            let _ = self.state.underlay.lock().take();
-            if !self.state_raw.is_null() {
-                let _ = Arc::from_raw(self.state_raw);
-                self.state_raw = std::ptr::null();
-            }
-            set_display_keep_awake(false);
         }
     }
 }

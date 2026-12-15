@@ -143,6 +143,70 @@ impl MasterAudioClock {
         let dt_s = ((dt_ns as f64) * 1e-9).min(0.10);
         base + dt_s * speed
     }
+
+    /// Hands off timing to the free-running video clock when an audio track reaches EOF
+    /// earlier than the video stream, preserving the last valid audio timestamp as anchor.
+    #[inline]
+    pub(crate) fn handoff_on_audio_eof(&self, anchor_secs: f64, epoch: u32) {
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        let now_ns = self.mono_ns();
+        self.anchored_pts_bits
+            .store(anchor_secs.max(0.0).to_bits(), Ordering::Release);
+        self.anchored_mono_ns.store(now_ns, Ordering::Release);
+        self.hw_active.store(false, Ordering::Release);
+    }
+}
+
+/// Per-session isolated audio producer/consumer handoff bundle.
+/// Each video load session allocates its own `AudioFeed` so a slow-reaped NAS producer
+/// waking up after 250ms can NEVER write concurrently into the next session's SPSC ring.
+pub(crate) struct AudioFeed {
+    pub(crate) pcm_ring: Box<SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>>,
+    pub(crate) active_epoch: AtomicU32,
+    pub(crate) sample_rate: AtomicU32,
+    pub(crate) channels: AtomicU32,
+    pub(crate) decoder_eof: AtomicBool,
+    /// While `true`, producer is pre-buffering a new epoch; WASAPI outputs silence and
+    /// MUST NOT pop from `pcm_ring`, preventing unpublished pre-buffered PCM from being discarded!
+    pub(crate) preparing: AtomicBool,
+}
+
+impl AudioFeed {
+    #[must_use]
+    pub(crate) fn new(sample_rate: u32, channels: u32, initial_epoch: u32, eof: bool) -> Self {
+        Self {
+            pcm_ring: SpscRing::new_boxed(),
+            active_epoch: AtomicU32::new(initial_epoch),
+            sample_rate: AtomicU32::new(sample_rate),
+            channels: AtomicU32::new(channels),
+            decoder_eof: AtomicBool::new(eof),
+            preparing: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Pops the next audio frame matching `active_epoch`, discarding strictly older stale frames
+/// while NEVER popping or discarding pre-buffered frames from a newer unpublished epoch!
+#[inline]
+pub(crate) fn pop_active_audio_frame(
+    pcm_ring: &SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>,
+    active_epoch: &AtomicU32,
+    feed_preparing: Option<&AtomicBool>,
+) -> Option<TaggedAudioFrame> {
+    if feed_preparing.is_some_and(|p| p.load(Ordering::Acquire)) {
+        return None;
+    }
+    let target_ep = active_epoch.load(Ordering::Acquire);
+    while let Some(f) =
+        pcm_ring.try_pop_if(|cand| !crate::ring_buffer::is_epoch_newer(cand.epoch, target_ep))
+    {
+        if f.epoch == target_ep {
+            return Some(f);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default)]
@@ -228,7 +292,8 @@ impl RustAudioEngine {
         ));
         let gapless_next: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let gapless_transition_count = Arc::new(AtomicU64::new(0));
-        let pcm_ring = Arc::new(SpscRing::<TaggedAudioFrame, AUDIO_RING_CAP>::new());
+        let pcm_ring: Arc<SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>> =
+            Arc::from(SpscRing::new_boxed());
 
         // Thread 1: Pure-Rust Symphonia Demux + Decode Worker
         let d_hot = hot.clone();
@@ -407,9 +472,8 @@ impl RustAudioEngine {
 
     pub fn seek_fast(&self, seconds: f64) {
         let clamped = seconds.max(0.0);
-        self.hot
-            .position_bits
-            .store(clamped.to_bits(), Ordering::Relaxed);
+        // Do NOT overwrite `hot.position_bits` before `decode_worker_loop` confirms the seek
+        // succeeded — keeps `hot.position()` strictly confirmed and prevents M16 rollback races!
         self.hot.eof_reached.store(false, Ordering::Relaxed);
         self.decoder_eof.store(false, Ordering::Release);
         self.seek_mailbox.post(clamped, false);
@@ -420,9 +484,6 @@ impl RustAudioEngine {
 
     pub fn seek_exact(&self, seconds: f64) {
         let clamped = seconds.max(0.0);
-        self.hot
-            .position_bits
-            .store(clamped.to_bits(), Ordering::Relaxed);
         self.hot.eof_reached.store(false, Ordering::Relaxed);
         self.decoder_eof.store(false, Ordering::Release);
         self.seek_mailbox.post(clamped, true);
@@ -647,51 +708,69 @@ fn collect_tags_from_rev(rev: &MetadataRevision, out: &mut ExtractedTags) {
 }
 
 /// Seeks `format` using fast `Coarse` packet jump (with `Accurate` fallback) and returns
-/// `(sub_packet_skip_frames, exact_landed_secs)` so the decode worker trims leading coarse-packet
+/// `Ok((sub_packet_skip_frames, exact_landed_secs))` so the decode worker trims leading coarse-packet
 /// samples in memory (`< 0.05 ms`, `0` syscalls) for `< 0.02 ms` sample-accurate seek landing!
+/// Returns `Err` if the container cannot seek, and NEVER fabricates the requested `secs` on failure.
 pub(crate) fn seek_format_time(
     format: &mut dyn symphonia::core::formats::FormatReader,
     secs: f64,
     track_id: u32,
     time_base: Option<TimeBase>,
     sample_rate: u32,
-) -> (usize, f64) {
+) -> Result<(usize, f64), &'static str> {
     let t = Time::new(secs.trunc() as u64, secs.fract());
-    let res = format
-        .seek(
-            SeekMode::Coarse,
-            SeekTo::Time {
-                time: t,
-                track_id: Some(track_id),
-            },
-        )
-        .or_else(|_| {
-            format.seek(
+    let calc_actual = |actual_ts: u64| -> f64 {
+        if let Some(tb) = time_base {
+            let lt = tb.calc_time(actual_ts);
+            lt.seconds as f64 + lt.frac
+        } else {
+            actual_ts as f64 / f64::from(sample_rate.max(8_000))
+        }
+    };
+
+    let mut used_accurate = false;
+    let mut seeked = if let Ok(s) = format.seek(
+        SeekMode::Coarse,
+        SeekTo::Time {
+            time: t,
+            track_id: Some(track_id),
+        },
+    ) {
+        s
+    } else {
+        used_accurate = true;
+        format
+            .seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
                     time: t,
                     track_id: Some(track_id),
                 },
             )
-        });
+            .map_err(|_| "Seek failed")?
+    };
 
-    let Ok(seeked) = res else {
-        return (0, secs);
-    };
-    let actual_secs = if let Some(tb) = time_base {
-        let lt = tb.calc_time(seeked.actual_ts);
-        lt.seconds as f64 + lt.frac
-    } else {
-        seeked.actual_ts as f64 / f64::from(sample_rate.max(8_000))
-    };
+    let mut actual_secs = calc_actual(seeked.actual_ts);
+    if !used_accurate
+        && (actual_secs - secs).abs() > 2.0
+        && let Ok(acc) = format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: t,
+                track_id: Some(track_id),
+            },
+        )
+    {
+        seeked = acc;
+        actual_secs = calc_actual(seeked.actual_ts);
+    }
+
     if secs > actual_secs && (secs - actual_secs) <= 0.75 {
         let skip = ((secs - actual_secs) * f64::from(sample_rate)).round() as usize;
         let landed = actual_secs + (skip as f64 / f64::from(sample_rate));
-        (skip, landed)
-    } else if (actual_secs - secs).abs() <= 2.0 {
-        (0, actual_secs)
+        Ok((skip, landed))
     } else {
-        (0, secs)
+        Ok((0, actual_secs))
     }
 }
 
@@ -824,6 +903,11 @@ fn decode_worker_loop(
         }
 
         let open_result = open_symphonia_stream(&req.path);
+        // Re-check load generation AFTER blocking file open so a stale/slow NAS open
+        // can never clobber a newly selected track's state!
+        if req.gen_id != load_gen.load(Ordering::Acquire) {
+            continue;
+        }
         let (
             mut format,
             mut decoder,
@@ -837,14 +921,19 @@ fn decode_worker_loop(
         ) = match open_result {
             Ok(ok) => ok,
             Err(err_msg) => {
-                hot.has_media.store(false, Ordering::Release);
-                cold.lock().last_error = SharedString::from(err_msg);
-                hot.cold_gen.fetch_add(1, Ordering::Release);
-                let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                if req.gen_id == load_gen.load(Ordering::Acquire) {
+                    hot.has_media.store(false, Ordering::Release);
+                    cold.lock().last_error = SharedString::from(err_msg);
+                    hot.cold_gen.fetch_add(1, Ordering::Release);
+                    let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                }
                 continue;
             }
         };
 
+        if req.gen_id != load_gen.load(Ordering::Acquire) {
+            continue;
+        }
         dsp.set_track_replay_gain(rg_tags);
         active_sample_rate.store(sample_rate, Ordering::Release);
         active_channels.store(channels, Ordering::Release);
@@ -853,6 +942,9 @@ fn decode_worker_loop(
             .store(duration_secs.to_bits(), Ordering::Relaxed);
         {
             let mut c = cold.lock();
+            if req.gen_id != load_gen.load(Ordering::Acquire) {
+                continue;
+            }
             if !meta_update.title.is_empty() {
                 c.title = meta_update.title;
             }
@@ -868,17 +960,24 @@ fn decode_worker_loop(
         let _ = wake_tx.try_send(WakeSignal::StateChanged);
 
         let mut skip_frames_rem = 0_usize;
+        let mut last_confirmed_pos = 0.0_f64;
         if let Some(start_s) = req.start_secs {
-            let (skip, landed) = seek_format_time(
+            if let Ok((skip, landed)) = seek_format_time(
                 &mut *format,
                 start_s.max(0.0),
                 track_id,
                 time_base,
                 sample_rate,
-            );
-            skip_frames_rem = skip;
-            hot.position_bits.store(landed.to_bits(), Ordering::Relaxed);
-            decoder.reset();
+            ) {
+                skip_frames_rem = skip;
+                last_confirmed_pos = landed;
+                hot.position_bits.store(landed.to_bits(), Ordering::Relaxed);
+                decoder.reset();
+            } else {
+                // Seek unsupported or failed: stay honest at 0.0s instead of corrupting history!
+                hot.position_bits
+                    .store(0.0_f64.to_bits(), Ordering::Relaxed);
+            }
         }
 
         let mut cur_epoch = active_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -894,20 +993,33 @@ fn decode_worker_loop(
                 } else {
                     target_secs.max(0.0)
                 };
-                let (skip, landed) =
-                    seek_format_time(&mut *format, clamped, track_id, time_base, sample_rate);
-                skip_frames_rem = skip;
-                hot.position_bits.store(landed.to_bits(), Ordering::Relaxed);
-                decoder.reset();
-                decoder_eof.store(false, Ordering::Release);
-                cur_epoch = cur_epoch.wrapping_add(1);
-                if cur_epoch == active_epoch.load(Ordering::Acquire) {
+                if let Ok((skip, landed)) =
+                    seek_format_time(&mut *format, clamped, track_id, time_base, sample_rate)
+                {
+                    skip_frames_rem = skip;
+                    last_confirmed_pos = landed;
+                    hot.position_bits.store(landed.to_bits(), Ordering::Relaxed);
+                    decoder.reset();
+                    decoder_eof.store(false, Ordering::Release);
                     cur_epoch = cur_epoch.wrapping_add(1);
+                    if cur_epoch == active_epoch.load(Ordering::Acquire) {
+                        cur_epoch = cur_epoch.wrapping_add(1);
+                    }
+                    // Defer publishing `active_epoch` until the first post-seek trimmed frame is queued
+                    // into `pcm_ring` (< 1 ms), guaranteeing ZERO WASAPI underrun silence gap!
+                    pending_epoch_publish = true;
+                } else {
+                    // Restore last confirmed playback position instead of leaving the failed seek target!
+                    hot.position_bits
+                        .store(last_confirmed_pos.to_bits(), Ordering::Release);
+                    cold.lock().last_error = SharedString::new_static("Seek unavailable");
+                    hot.cold_gen.fetch_add(1, Ordering::Release);
+                    let _ = wake_tx.try_send(WakeSignal::StateChanged);
                 }
-                // Defer publishing `active_epoch` until the first post-seek trimmed frame is queued
-                // into `pcm_ring` (< 1 ms), guaranteeing ZERO WASAPI underrun silence gap!
-                pending_epoch_publish = true;
                 continue;
+            }
+            if !seek_mailbox.has_newer(last_seek_seq) {
+                last_confirmed_pos = hot.position();
             }
 
             if decoder_eof.load(Ordering::Acquire) {
@@ -947,42 +1059,55 @@ fn decode_worker_loop(
                     // the exact same sample rate, hot-swap the decoder inline while keeping
                     // `cur_epoch` and `pcm_ring` completely unbroken (ZERO silence gap)!
                     let next_opt = gapless_next.lock().take();
-                    if let Some(next_path) = next_opt
-                        && let Ok((n_fmt, n_dec, n_tid, n_tb, n_sr, n_ch, n_dur, n_meta, n_rg)) =
-                            open_symphonia_stream(&next_path)
-                        && n_sr == sample_rate
-                    {
-                        format = n_fmt;
-                        decoder = n_dec;
-                        track_id = n_tid;
-                        time_base = n_tb;
-                        channels = n_ch;
-                        duration_secs = n_dur;
-                        skip_frames_rem = 0;
-                        dsp.set_track_replay_gain(n_rg);
-                        active_channels.store(channels, Ordering::Release);
-                        hot.duration_bits
-                            .store(duration_secs.to_bits(), Ordering::Relaxed);
-                        hot.position_bits
-                            .store(0.0_f64.to_bits(), Ordering::Relaxed);
-                        {
-                            let mut c = cold.lock();
-                            c.file_path = n_meta.file_path;
-                            c.title = n_meta.title;
-                            c.artist = n_meta.artist;
-                            c.album = n_meta.album;
-                            c.audio_codec = n_meta.audio_codec;
-                            c.audio_format = n_meta.audio_format;
-                            c.embedded_lyrics = n_meta.embedded_lyrics;
-                            c.audio_channels = channels;
-                            c.audio_bitrate_kbps = n_meta.audio_bitrate_kbps;
+                    if let Some(next_path) = next_opt {
+                        let gapless_open = open_symphonia_stream(&next_path);
+                        // Re-verify load generation AFTER blocking gapless open so a stale NAS
+                        // open can never overwrite a newly chosen track or set its `decoder_eof`!
+                        if req.gen_id != load_gen.load(Ordering::Acquire) {
+                            break;
                         }
-                        hot.cold_gen.fetch_add(1, Ordering::Release);
-                        gapless_transition_count.fetch_add(1, Ordering::Release);
-                        let _ = wake_tx.try_send(WakeSignal::StateChanged);
-                        continue;
+                        if let Ok((n_fmt, n_dec, n_tid, n_tb, n_sr, n_ch, n_dur, n_meta, n_rg)) =
+                            gapless_open
+                            && n_sr == sample_rate
+                        {
+                            format = n_fmt;
+                            decoder = n_dec;
+                            track_id = n_tid;
+                            time_base = n_tb;
+                            channels = n_ch;
+                            duration_secs = n_dur;
+                            skip_frames_rem = 0;
+                            last_confirmed_pos = 0.0;
+                            dsp.set_track_replay_gain(n_rg);
+                            active_channels.store(channels, Ordering::Release);
+                            hot.duration_bits
+                                .store(duration_secs.to_bits(), Ordering::Relaxed);
+                            hot.position_bits
+                                .store(0.0_f64.to_bits(), Ordering::Relaxed);
+                            {
+                                let mut c = cold.lock();
+                                if req.gen_id != load_gen.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                c.file_path = n_meta.file_path;
+                                c.title = n_meta.title;
+                                c.artist = n_meta.artist;
+                                c.album = n_meta.album;
+                                c.audio_codec = n_meta.audio_codec;
+                                c.audio_format = n_meta.audio_format;
+                                c.embedded_lyrics = n_meta.embedded_lyrics;
+                                c.audio_channels = channels;
+                                c.audio_bitrate_kbps = n_meta.audio_bitrate_kbps;
+                            }
+                            hot.cold_gen.fetch_add(1, Ordering::Release);
+                            gapless_transition_count.fetch_add(1, Ordering::Release);
+                            let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                            continue;
+                        }
                     }
-                    decoder_eof.store(true, Ordering::Release);
+                    if req.gen_id == load_gen.load(Ordering::Acquire) {
+                        decoder_eof.store(true, Ordering::Release);
+                    }
                     continue;
                 }
                 Err(SymphoniaError::ResetRequired) => {
@@ -1186,13 +1311,20 @@ fn run_dsd_decode_loop(
     wake_tx: &Sender<WakeSignal>,
     last_seek_seq: &mut u32,
 ) {
-    let mut dsd = match crate::rust_dsd::DsdStreamDecoder::open(&req.path) {
+    let dsd_open = crate::rust_dsd::DsdStreamDecoder::open(&req.path);
+    // Re-verify load generation AFTER blocking DSD open!
+    if req.gen_id != load_gen.load(Ordering::Acquire) {
+        return;
+    }
+    let mut dsd = match dsd_open {
         Ok(d) => d,
         Err(err_msg) => {
-            hot.has_media.store(false, Ordering::Release);
-            cold.lock().last_error = SharedString::from(err_msg);
-            hot.cold_gen.fetch_add(1, Ordering::Release);
-            let _ = wake_tx.try_send(WakeSignal::StateChanged);
+            if req.gen_id == load_gen.load(Ordering::Acquire) {
+                hot.has_media.store(false, Ordering::Release);
+                cold.lock().last_error = SharedString::from(err_msg);
+                hot.cold_gen.fetch_add(1, Ordering::Release);
+                let _ = wake_tx.try_send(WakeSignal::StateChanged);
+            }
             return;
         }
     };
@@ -1202,6 +1334,9 @@ fn run_dsd_decode_loop(
     let duration_secs = dsd.header.duration_secs;
     let bitrate_kbps = f64::from(dsd.header.dsd_sample_rate) * f64::from(channels) / 1000.0;
 
+    if req.gen_id != load_gen.load(Ordering::Acquire) {
+        return;
+    }
     dsp.set_track_replay_gain(crate::audio_dsp::ReplayGainTags::default());
     active_sample_rate.store(sample_rate, Ordering::Release);
     active_channels.store(channels, Ordering::Release);
@@ -1210,6 +1345,9 @@ fn run_dsd_decode_loop(
         .store(duration_secs.to_bits(), Ordering::Relaxed);
     {
         let mut c = cold.lock();
+        if req.gen_id != load_gen.load(Ordering::Acquire) {
+            return;
+        }
         c.audio_codec = SharedString::new_static(dsd.header.label);
         c.audio_format = SharedString::new_static("dsd1→f32");
         c.embedded_lyrics.clear();
@@ -1309,6 +1447,7 @@ struct WasapiSession {
     buffer_frames: u32,
     device_rate: u32,
     source_rate_bound: u32,
+    source_channels_bound: u32,
     channels: u32,
     exclusive: bool,
     requested_exclusive: bool,
@@ -1497,6 +1636,7 @@ fn open_wasapi_session(
                             buffer_frames,
                             device_rate: sample_rate,
                             source_rate_bound: sample_rate,
+                            source_channels_bound: u32::from(ch),
                             channels: u32::from(ch),
                             exclusive: true,
                             requested_exclusive: want_exclusive,
@@ -1565,6 +1705,7 @@ fn open_wasapi_session(
                             buffer_frames,
                             device_rate: mix_rate,
                             source_rate_bound: 0,
+                            source_channels_bound: 0,
                             channels: mix_ch,
                             exclusive: false,
                             requested_exclusive: want_exclusive,
@@ -1643,6 +1784,7 @@ fn open_wasapi_session(
                 buffer_frames,
                 device_rate: sample_rate,
                 source_rate_bound: sample_rate,
+                source_channels_bound: u32::from(ch),
                 channels: u32::from(ch),
                 exclusive: excl,
                 requested_exclusive: want_exclusive,
@@ -2260,8 +2402,12 @@ fn wasapi_render_loop(
         None,
         true,
         Some(dsp),
+        None,
     );
 }
+
+pub(crate) type AudioFeedSlot = Arc<Mutex<Arc<AudioFeed>>>;
+pub(crate) type AudioFeedSwapRef<'a> = (&'a Arc<AtomicU64>, &'a AudioFeedSlot);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wasapi_render_loop_shared<F>(
@@ -2279,10 +2425,16 @@ pub(crate) fn wasapi_render_loop_shared<F>(
     master_clock: Option<&MasterAudioClock>,
     drives_position_and_eof: bool,
     shared_dsp: Option<&Arc<crate::audio_dsp::SharedAudioDsp>>,
+    feed_swap: Option<AudioFeedSwapRef<'_>>,
 ) where
     F: FnMut(SharedString),
 {
-    let mut seen_epoch = active_epoch.load(Ordering::Acquire);
+    let mut seen_feed_gen = feed_swap.map_or(0, |(g, _)| g.load(Ordering::Acquire));
+    let mut active_feed: Option<Arc<AudioFeed>> = feed_swap.map(|(_, slot)| slot.lock().clone());
+    let mut seen_epoch = active_feed.as_ref().map_or_else(
+        || active_epoch.load(Ordering::Acquire),
+        |f| f.active_epoch.load(Ordering::Acquire),
+    );
     let mut seen_reload = ao_reload_gen.load(Ordering::Acquire);
     #[cfg(target_os = "windows")]
     let com_initialized = {
@@ -2312,8 +2464,44 @@ pub(crate) fn wasapi_render_loop_shared<F>(
     let mut retry_at = Instant::now();
     #[cfg(target_os = "windows")]
     let mut last_dma = Instant::now();
+    #[cfg(target_os = "windows")]
+    let mut last_real_audio_dev_frame: u64 = 0;
+    #[cfg(target_os = "windows")]
+    let mut eof_drain_deadline: Option<Instant> = None;
 
     while !shutdown.load(Ordering::Acquire) {
+        if let Some((swap_gen, swap_slot)) = feed_swap {
+            let fg = swap_gen.load(Ordering::Acquire);
+            if fg != seen_feed_gen {
+                seen_feed_gen = fg;
+                active_feed = Some(swap_slot.lock().clone());
+                seen_epoch = u32::MAX;
+                resampler.reset();
+                wsola.reset();
+                peq.reset();
+                crossfeed.reset();
+                epoch_source_secs = 0.0;
+                last_popped_pts_secs = -1.0;
+                fade_in_rem = 128;
+            }
+        }
+        let active_epoch: &AtomicU32 = active_feed
+            .as_ref()
+            .map_or(active_epoch.as_ref(), |f| &f.active_epoch);
+        let active_sample_rate: &AtomicU32 = active_feed
+            .as_ref()
+            .map_or(active_sample_rate.as_ref(), |f| &f.sample_rate);
+        let active_channels: &AtomicU32 = active_feed
+            .as_ref()
+            .map_or(active_channels.as_ref(), |f| &f.channels);
+        let decoder_eof: &AtomicBool = active_feed
+            .as_ref()
+            .map_or(decoder_eof.as_ref(), |f| &f.decoder_eof);
+        let pcm_ring: &SpscRing<TaggedAudioFrame, AUDIO_RING_CAP> = active_feed
+            .as_ref()
+            .map_or(pcm_ring.as_ref(), |f| &f.pcm_ring);
+        let feed_preparing_ref: Option<&AtomicBool> = active_feed.as_ref().map(|f| &f.preparing);
+
         let cur_ep = active_epoch.load(Ordering::Acquire);
         if cur_ep != seen_epoch {
             seen_epoch = cur_ep;
@@ -2395,6 +2583,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 || (session.is_none() && Instant::now() >= retry_at)
                 || session.as_ref().is_some_and(|s| {
                     (s.source_rate_bound != 0 && s.source_rate_bound != want_rate)
+                        || (s.source_channels_bound != 0 && s.source_channels_bound != want_ch)
                         || s.requested_exclusive != want_excl
                 });
             if need_reopen {
@@ -2452,21 +2641,19 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             fade_in_rem = fade_in_rem.max(64);
         }
 
-        // Skips any stale pre-seek frames in < 5 µs, stopping at Frame 0 of the active epoch!
+        // Uses `pop_active_audio_frame` which checks `preparing` LIVE (never cached across the
+        // 40ms DMA wait!) AND refuses to pop frames whose epoch is ahead of `active_epoch`!
         let latest_pts_cell = std::cell::Cell::new(last_popped_pts_secs);
         let popped_epoch_cell = std::cell::Cell::new(seen_epoch);
         let pop_source_frame = |out: &mut [f32; 2]| -> bool {
-            let target_ep = active_epoch.load(Ordering::Acquire);
-            while let Some(f) = pcm_ring.try_pop() {
-                if f.epoch == target_ep {
-                    popped_epoch_cell.set(target_ep);
-                    if f.pts_secs >= 0.0 {
-                        latest_pts_cell.set(f.pts_secs);
-                    }
-                    out[0] = f.l;
-                    out[1] = f.r;
-                    return true;
+            if let Some(f) = pop_active_audio_frame(pcm_ring, active_epoch, feed_preparing_ref) {
+                popped_epoch_cell.set(f.epoch);
+                if f.pts_secs >= 0.0 {
+                    latest_pts_cell.set(f.pts_secs);
                 }
+                out[0] = f.l;
+                out[1] = f.r;
+                return true;
             }
             false
         };
@@ -2495,7 +2682,11 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             let mut hit_underrun = false;
             let source_advance_per_out = speed * (f64::from(want_rate) / f64::from(dev_rate));
 
-            if paused {
+            if feed_preparing {
+                // Producer is actively pre-buffering the next epoch: output silence WITHOUT
+                // popping from `pcm_ring` so pre-buffered frames stay intact!
+                slice.fill(0.0);
+            } else if paused {
                 if !resampler.is_primed_for_pause() {
                     let _ = resampler.prime_one(&pop_source_frame);
                 }
@@ -2662,7 +2853,12 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             let mut hit_underrun = false;
             let source_advance_per_out = speed * (f64::from(want_rate) / f64::from(dev_rate));
 
-            if paused {
+            let is_preparing_now = feed_preparing_ref.is_some_and(|p| p.load(Ordering::Acquire));
+            if is_preparing_now {
+                // Producer is actively pre-buffering the next epoch: output silence WITHOUT
+                // popping from `pcm_ring` so pre-buffered frames stay intact!
+                slice.fill(0.0);
+            } else if paused {
                 // Drain any stale pre-seek epochs while paused and latch Frame 0 of the active epoch
                 // so resuming after multiple paused seeks starts instantaneously with zero backlog!
                 if !resampler.is_primed_for_pause() {
@@ -2676,26 +2872,19 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 && fade_in_rem == 0
                 && !resampler.is_primed_for_pause()
             {
-                // P1 #3 Bit-Exact Zero-Resampling Bulk Fast Path:
-                // 1 single `active_epoch.load`, 0 closures, 0 Lagrange math, AVX2 bulk gain (or 0-op at 100%)!
-                let target_ep = active_epoch.load(Ordering::Acquire);
+                // P1 #3 Bit-Exact Zero-Resampling Bulk Fast Path with epoch-safe `pop_active_audio_frame`!
                 let mut written_frames = 0_usize;
                 for frame_idx in 0..(avail as usize) {
-                    let mut got = None;
-                    while let Some(f) = pcm_ring.try_pop() {
-                        if f.epoch == target_ep {
-                            popped_epoch_cell.set(target_ep);
-                            if f.pts_secs >= 0.0 {
-                                latest_pts_cell.set(f.pts_secs);
-                            }
-                            got = Some([f.l, f.r]);
-                            break;
-                        }
-                    }
                     let base = frame_idx * 2;
-                    if let Some([l, r]) = got {
-                        slice[base] = l;
-                        slice[base + 1] = r;
+                    if let Some(f) =
+                        pop_active_audio_frame(pcm_ring, active_epoch, feed_preparing_ref)
+                    {
+                        popped_epoch_cell.set(f.epoch);
+                        if f.pts_secs >= 0.0 {
+                            latest_pts_cell.set(f.pts_secs);
+                        }
+                        slice[base] = f.l;
+                        slice[base + 1] = f.r;
                         written_frames += 1;
                     } else {
                         hit_underrun = true;
@@ -2786,6 +2975,10 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             }
 
             if played_source_frames > 0.0 {
+                last_real_audio_dev_frame = sess
+                    .total_written_dev_frames
+                    .saturating_sub(u64::from(avail.saturating_sub(written_dev_frames)));
+                eof_drain_deadline = None;
                 let delta_s = played_source_frames / f64::from(want_rate);
                 epoch_source_secs += delta_s;
                 if let Some(clk) = master_clock {
@@ -2823,6 +3016,49 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                     clk.epoch_base_secs() + epoch_source_secs
                 };
                 clk.publish_heard_pts(paused_pts, seen_epoch);
+            } else if !drives_position_and_eof
+                && !paused
+                && !is_preparing_now
+                && decoder_eof.load(Ordering::Acquire)
+                && pcm_ring.is_empty()
+                && let Some(clk) = master_clock
+                && clk.hw_active.load(Ordering::Acquire)
+            {
+                // Audio track ended earlier than the video stream: compare the hardware audio
+                // clock against `last_real_audio_dev_frame` (ignoring subsequent silence writes!)
+                // with a bounded one-shot drain deadline fallback so handover ALWAYS completes
+                // even at 2x speed or with non-zero shared-mode padding!
+                let buf_drain_s =
+                    (f64::from(sess.buffer_frames) / f64::from(dev_rate)).clamp(0.02, 0.25);
+                let deadline = *eof_drain_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs_f64(buf_drain_s));
+                let hw_drained = if let Some(ref hw_clk) = sess.audio_clock
+                    && sess.clock_freq > 0
+                {
+                    let mut hw_pos = 0_u64;
+                    let mut hw_qpc = 0_u64;
+                    // SAFETY: Standard read-only `IAudioClock::GetPosition` query.
+                    if unsafe { hw_clk.GetPosition(&raw mut hw_pos, Some(&raw mut hw_qpc)) }.is_ok()
+                    {
+                        let hw_played_frames =
+                            ((hw_pos as f64 / sess.clock_freq as f64) * f64::from(dev_rate)) as u64;
+                        hw_played_frames.saturating_add(u64::from(dev_rate / 100))
+                            >= last_real_audio_dev_frame
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if hw_drained || Instant::now() >= deadline {
+                    let anchor = if last_popped_pts_secs >= 0.0 {
+                        last_popped_pts_secs
+                    } else {
+                        clk.current_secs(speed, false)
+                    };
+                    clk.handoff_on_audio_eof(anchor, seen_epoch);
+                    eof_drain_deadline = None;
+                }
             }
 
             if drives_position_and_eof
@@ -3362,6 +3598,105 @@ mod tests {
             if (a - b).abs() > 1e-6 {
                 return Err("SIMD bulk audio gain diverged from scalar");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_master_clock_handoff_on_audio_eof() -> Result<(), &'static str> {
+        let clk = MasterAudioClock::new();
+        clk.reset_to_epoch(50.0, 7);
+        clk.publish_heard_pts(55.0, 7);
+        if !clk.hw_active.load(Ordering::Acquire) {
+            return Err("MasterAudioClock should be hw_active after publish_heard_pts");
+        }
+        // Stale epoch handoff must be ignored
+        clk.handoff_on_audio_eof(12.0, 6);
+        if !clk.hw_active.load(Ordering::Acquire) {
+            return Err("Stale epoch handoff must not deactivate active clock");
+        }
+        // Matching epoch handoff releases hw_active and preserves anchor
+        clk.handoff_on_audio_eof(55.25, 7);
+        if clk.hw_active.load(Ordering::Acquire) {
+            return Err("Audio EOF handoff must release hw_active so video continues to EOF");
+        }
+        if (clk.current_secs(1.0, true) - 55.25).abs() > 1e-3 {
+            return Err("Audio EOF handoff must preserve last valid audio anchor");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_unpublished_audio_epoch_preserves_pcm() -> Result<(), &'static str> {
+        // Calls the REAL production `pop_active_audio_frame` function!
+        // 1. Stale epoch-0 frames are discarded while `active_epoch == 1` (silent barrier).
+        // 2. Pre-buffered epoch-2 frames are NEVER popped or discarded EVEN IF `preparing`
+        //    is false (simulating the mid-DMA-wait B7-A race)!
+        let feed = AudioFeed::new(48_000, 2, 1, false);
+        for _ in 0..8 {
+            let _ = feed.pcm_ring.try_push(TaggedAudioFrame {
+                pts_secs: 0.1,
+                epoch: 0,
+                l: 0.1,
+                r: 0.1,
+            });
+        }
+        for i in 0..4_800_u32 {
+            let _ = feed.pcm_ring.try_push(TaggedAudioFrame {
+                pts_secs: f64::from(i) / 48_000.0,
+                epoch: 2,
+                l: 0.25,
+                r: -0.25,
+            });
+        }
+        // Even with `preparing = false`, `pop_active_audio_frame` discards the 8 stale epoch-0
+        // frames and stops cleanly at the first unpublished epoch-2 frame!
+        for _ in 0..10 {
+            if pop_active_audio_frame(&feed.pcm_ring, &feed.active_epoch, Some(&feed.preparing))
+                .is_some()
+            {
+                return Err("Must not consume unpublished epoch-2 frames while active_epoch == 1");
+            }
+        }
+        if feed.pcm_ring.len() != 4_800 {
+            return Err("Unpublished epoch-2 PCM frames were prematurely discarded");
+        }
+        // Publish epoch 2 -> all 4800 frames are consumed cleanly by production function!
+        feed.active_epoch.store(2, Ordering::Release);
+        let mut popped = 0_usize;
+        while let Some(f) =
+            pop_active_audio_frame(&feed.pcm_ring, &feed.active_epoch, Some(&feed.preparing))
+        {
+            if f.epoch == 2 {
+                popped += 1;
+            }
+        }
+        if popped != 4_800 {
+            return Err("Expected all 4800 pre-buffered frames after publish");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_audio_engine_small_stack_creation() -> Result<(), &'static str> {
+        // Verifies N4 using the REAL `RustAudioEngine::new` constructor on a 512 KiB stack!
+        let handle = thread::Builder::new()
+            .name("saker-small-stack-test".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let (tx, _rx) = async_channel::bounded(8);
+                let cfg = SakerConfig::default();
+                let eng = RustAudioEngine::new(tx, &cfg);
+                let ok = !eng.hot.has_media.load(Ordering::Acquire);
+                eng.stop_for_exit();
+                ok
+            })
+            .map_err(|_| "failed to spawn small-stack test thread")?;
+        let ok = handle
+            .join()
+            .map_err(|_| "RustAudioEngine::new overflowed 512 KiB stack")?;
+        if !ok {
+            return Err("Fresh RustAudioEngine must start with has_media = false");
         }
         Ok(())
     }

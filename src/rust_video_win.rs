@@ -30,7 +30,7 @@ use crate::player::{
 };
 use crate::ring_buffer::SpscRing;
 use crate::rust_audio::{
-    AUDIO_RING_CAP, MasterAudioClock, TaggedAudioFrame, wasapi_render_loop_shared,
+    AUDIO_RING_CAP, AudioFeed, MasterAudioClock, TaggedAudioFrame, wasapi_render_loop_shared,
 };
 use crate::rust_demux::RustDemuxer;
 use crate::rust_subtitle::{ActiveSubtitleCue, RustSubtitleManager, is_native_text_subtitle_path};
@@ -306,6 +306,16 @@ enum VideoStepCmd {
 
 type AbLoopSlot = Arc<Mutex<Option<(f64, Option<f64>)>>>;
 
+/// Structured handoff request when `RustVideoEngine` needs to fall back to `MpvEngine`.
+/// Carries `generation` so a stale async open/error from an old file can never hijack a newer file.
+#[derive(Clone, Debug)]
+pub struct MpvFallbackRequest {
+    pub generation: u64,
+    pub path: String,
+    pub position: f64,
+    pub paused: bool,
+}
+
 /// 100% Pure-Rust Instant-Open Hardware Video Playback Engine (`saker-hwdec` + D3D11 Flip + WASAPI).
 pub struct RustVideoEngine {
     pub hot: Arc<HotPlaybackState>,
@@ -316,12 +326,12 @@ pub struct RustVideoEngine {
     video_seek_mailbox: Arc<LockFreeSeekMailbox>,
     step_cmd: Arc<Mutex<Option<VideoStepCmd>>>,
     screenshot_result: Arc<Mutex<Option<Result<String, String>>>>,
-    active_epoch: Arc<AtomicU32>,
+    audio_feed_slot: Arc<Mutex<Arc<AudioFeed>>>,
     ao_reload_gen: Arc<AtomicU64>,
     rendered_frames: Arc<AtomicI64>,
     dropped_frames: Arc<AtomicI64>,
     av_sync_bits: Arc<AtomicU64>,
-    needs_mpv_fallback: Arc<AtomicBool>,
+    mpv_fallback_req: Arc<Mutex<Option<MpvFallbackRequest>>>,
     subtitles: Arc<RustSubtitleManager>,
     audio_delay_ms: Arc<AtomicI64>,
     aspect_mode: Arc<AtomicU32>,
@@ -330,9 +340,10 @@ pub struct RustVideoEngine {
     force_repaint_gen: Arc<AtomicU64>,
     metrics: Mutex<ProcessMetricsSampler>,
     prod_thread_slot: Arc<Mutex<Option<Thread>>>,
-    video_thread_handle: Option<Thread>,
-    video_thread: Option<JoinHandle<()>>,
-    render_audio_thread: Option<JoinHandle<()>>,
+    presenter_released: Arc<AtomicBool>,
+    video_thread_handle: Mutex<Option<Thread>>,
+    video_thread: Mutex<Option<JoinHandle<()>>>,
+    render_audio_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl RustVideoEngine {
@@ -379,14 +390,12 @@ impl RustVideoEngine {
     }
 
     #[must_use]
-    pub fn take_mpv_fallback_path(&self) -> Option<String> {
-        if self.needs_mpv_fallback.swap(false, Ordering::AcqRel) {
-            let p = self.cold.lock().file_path.to_string();
-            if !p.is_empty() {
-                return Some(p);
-            }
+    pub fn take_mpv_fallback_request(&self) -> Option<MpvFallbackRequest> {
+        let req = self.mpv_fallback_req.lock().take()?;
+        if req.generation != self.load_gen.load(Ordering::Acquire) || req.path.is_empty() {
+            return None;
         }
-        None
+        Some(req)
     }
 
     #[must_use]
@@ -404,17 +413,21 @@ impl RustVideoEngine {
         let video_seek_mailbox = Arc::new(LockFreeSeekMailbox::new());
         let step_cmd = Arc::new(Mutex::new(None));
         let screenshot_result = Arc::new(Mutex::new(None));
-        let active_epoch = Arc::new(AtomicU32::new(1));
+        let initial_feed = Arc::new(AudioFeed::new(48_000, 2, 1, true));
+        let audio_feed_gen = Arc::new(AtomicU64::new(0));
+        let audio_feed_slot = Arc::new(Mutex::new(initial_feed));
         let ao_reload_gen = Arc::new(AtomicU64::new(0));
-        let active_sample_rate = Arc::new(AtomicU32::new(48_000));
-        let active_channels = Arc::new(AtomicU32::new(2));
-        let audio_eof = Arc::new(AtomicBool::new(false));
-        let pcm_ring = Arc::new(SpscRing::<TaggedAudioFrame, AUDIO_RING_CAP>::new());
+        let active_epoch_fallback = Arc::new(AtomicU32::new(1));
+        let active_sample_rate_fallback = Arc::new(AtomicU32::new(48_000));
+        let active_channels_fallback = Arc::new(AtomicU32::new(2));
+        let audio_eof_fallback = Arc::new(AtomicBool::new(true));
+        let pcm_ring_fallback: Arc<SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>> =
+            Arc::from(SpscRing::new_boxed());
         let master_clock = Arc::new(MasterAudioClock::new());
         let rendered_frames = Arc::new(AtomicI64::new(0));
         let dropped_frames = Arc::new(AtomicI64::new(0));
         let av_sync_bits = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
-        let needs_mpv_fallback = Arc::new(AtomicBool::new(false));
+        let mpv_fallback_req = Arc::new(Mutex::new(None));
         let subtitles = Arc::new(RustSubtitleManager::new(wake_tx.clone()));
         let audio_delay_ms = Arc::new(AtomicI64::new(0));
         let aspect_mode = Arc::new(AtomicU32::new(0));
@@ -422,6 +435,7 @@ impl RustVideoEngine {
         let ab_loop = Arc::new(Mutex::new(None));
         let force_repaint_gen = Arc::new(AtomicU64::new(0));
         let prod_thread_slot: Arc<Mutex<Option<Thread>>> = Arc::new(Mutex::new(None));
+        let presenter_released = Arc::new(AtomicBool::new(false));
 
         // Thread 1: Lock-Free VSync Optical Flip Presenter (`saker-vpres`) — spawns a scoped
         // high-priority Hardware Demux/NVDEC/Audio Producer (`saker-vprod`) per active stream!
@@ -433,16 +447,13 @@ impl RustVideoEngine {
         let v_seek = video_seek_mailbox.clone();
         let v_step = step_cmd.clone();
         let v_shot = screenshot_result.clone();
-        let v_epoch = active_epoch.clone();
-        let v_rate = active_sample_rate.clone();
-        let v_ch = active_channels.clone();
-        let v_aeof = audio_eof.clone();
-        let v_ring = pcm_ring.clone();
+        let v_feed_gen = audio_feed_gen.clone();
+        let v_feed_slot = audio_feed_slot.clone();
         let v_clock = master_clock.clone();
         let v_rendered = rendered_frames.clone();
         let v_dropped = dropped_frames.clone();
         let v_avsync = av_sync_bits.clone();
-        let v_fallback = needs_mpv_fallback.clone();
+        let v_fallback = mpv_fallback_req.clone();
         let v_subs = subtitles.clone();
         let v_aud_delay = audio_delay_ms.clone();
         let v_aspect = aspect_mode.clone();
@@ -450,6 +461,7 @@ impl RustVideoEngine {
         let v_ab = ab_loop.clone();
         let v_repaint = force_repaint_gen.clone();
         let v_prod_slot = prod_thread_slot.clone();
+        let v_pres_rel = presenter_released.clone();
         let v_wake = wake_tx.clone();
         let video_thread = thread::Builder::new()
             .name("saker-rust-vpres".into())
@@ -465,11 +477,8 @@ impl RustVideoEngine {
                     &v_seek,
                     &v_step,
                     &v_shot,
-                    &v_epoch,
-                    &v_rate,
-                    &v_ch,
-                    &v_aeof,
-                    &v_ring,
+                    &v_feed_gen,
+                    &v_feed_slot,
                     &v_clock,
                     &v_rendered,
                     &v_dropped,
@@ -482,6 +491,7 @@ impl RustVideoEngine {
                     &v_ab,
                     &v_repaint,
                     &v_prod_slot,
+                    &v_pres_rel,
                     &v_wake,
                 );
             })
@@ -489,13 +499,14 @@ impl RustVideoEngine {
         let video_thread_handle = video_thread.as_ref().map(|t| t.thread().clone());
 
         // Thread 2: Shared Native Zero-APO Win32 WASAPI Render Thread (`MMCSS Pro Audio` + 6-pt Lagrange + WSOLA)
-        // NOTE: Pass `None` for `decode_th` so WASAPI NEVER unparks `saker-rust-vdec` every 10ms
-        // and disturbs sub-millisecond video frame presentation sleeps!
+        // Each video session swaps in a fresh isolated `AudioFeed` via `audio_feed_gen`/`audio_feed_slot`,
+        // eliminating cross-session SPSC concurrent-write UB even if an old NAS producer is slow to exit!
         let r_hot = hot.clone();
         let r_cold = cold.clone();
         let r_shutdown = shutdown.clone();
-        let r_epoch = active_epoch.clone();
         let r_reload = ao_reload_gen.clone();
+        let r_feed_gen = audio_feed_gen.clone();
+        let r_feed_slot = audio_feed_slot.clone();
         let render_audio_thread = thread::Builder::new()
             .name("saker-rust-vwasapi".into())
             .spawn(move || {
@@ -507,17 +518,18 @@ impl RustVideoEngine {
                     &r_hot,
                     &mut on_ao,
                     &r_shutdown,
-                    &r_epoch,
+                    &active_epoch_fallback,
                     &r_reload,
-                    &active_sample_rate,
-                    &active_channels,
-                    &audio_eof,
-                    &pcm_ring,
+                    &active_sample_rate_fallback,
+                    &active_channels_fallback,
+                    &audio_eof_fallback,
+                    &pcm_ring_fallback,
                     &wake_tx,
                     None,
                     Some(&master_clock),
                     false,
                     None,
+                    Some((&r_feed_gen, &r_feed_slot)),
                 );
             })
             .ok();
@@ -531,12 +543,12 @@ impl RustVideoEngine {
             video_seek_mailbox,
             step_cmd,
             screenshot_result,
-            active_epoch,
+            audio_feed_slot,
             ao_reload_gen,
             rendered_frames,
             dropped_frames,
             av_sync_bits,
-            needs_mpv_fallback,
+            mpv_fallback_req,
             subtitles,
             audio_delay_ms,
             aspect_mode,
@@ -545,15 +557,16 @@ impl RustVideoEngine {
             force_repaint_gen,
             metrics: Mutex::new(ProcessMetricsSampler::new()),
             prod_thread_slot,
-            video_thread_handle,
-            video_thread,
-            render_audio_thread,
+            presenter_released,
+            video_thread_handle: Mutex::new(video_thread_handle),
+            video_thread: Mutex::new(video_thread),
+            render_audio_thread: Mutex::new(render_audio_thread),
         }
     }
 
     #[inline]
     fn wake_video_workers(&self) {
-        if let Some(th) = &self.video_thread_handle {
+        if let Some(th) = self.video_thread_handle.lock().as_ref() {
             th.unpark();
         }
         if let Some(th) = self.prod_thread_slot.lock().as_ref() {
@@ -563,7 +576,7 @@ impl RustVideoEngine {
 
     pub fn load_file(&self, path: &str, start_secs: Option<f64>) {
         let next_gen = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.needs_mpv_fallback.store(false, Ordering::Release);
+        *self.mpv_fallback_req.lock() = None;
         self.video_seek_mailbox.reset();
         *self.step_cmd.lock() = None;
         self.rendered_frames.store(0, Ordering::Relaxed);
@@ -604,19 +617,26 @@ impl RustVideoEngine {
             start_secs: resume,
             gen_id: next_gen,
         });
-        self.active_epoch.fetch_add(1, Ordering::AcqRel);
+        self.audio_feed_slot
+            .lock()
+            .active_epoch
+            .fetch_add(1, Ordering::AcqRel);
         self.wake_video_workers();
         set_display_keep_awake(true);
     }
 
     pub fn stop_playback(&self) {
         self.load_gen.fetch_add(1, Ordering::AcqRel);
+        *self.mpv_fallback_req.lock() = None;
         self.video_seek_mailbox.reset();
         self.subtitles.clear();
         *self.video_load_req.lock() = None;
         self.hot.has_media.store(false, Ordering::SeqCst);
         self.hot.is_paused.store(true, Ordering::SeqCst);
-        self.active_epoch.fetch_add(1, Ordering::AcqRel);
+        self.audio_feed_slot
+            .lock()
+            .active_epoch
+            .fetch_add(1, Ordering::AcqRel);
         self.wake_video_workers();
         set_display_keep_awake(false);
     }
@@ -626,7 +646,10 @@ impl RustVideoEngine {
         self.load_gen.fetch_add(1, Ordering::AcqRel);
         self.subtitles.clear();
         self.hot.is_paused.store(true, Ordering::SeqCst);
-        self.active_epoch.fetch_add(1, Ordering::AcqRel);
+        self.audio_feed_slot
+            .lock()
+            .active_epoch
+            .fetch_add(1, Ordering::AcqRel);
         self.wake_video_workers();
         set_display_keep_awake(false);
     }
@@ -708,7 +731,7 @@ impl RustVideoEngine {
     pub fn toggle_hq_mode(&self) -> bool {
         let next = !self.hot.hq_mode.load(Ordering::Relaxed);
         self.hot.hq_mode.store(next, Ordering::Release);
-        if let Some(th) = &self.video_thread_handle {
+        if let Some(th) = self.video_thread_handle.lock().as_ref() {
             th.unpark();
         }
         next
@@ -798,7 +821,7 @@ impl RustVideoEngine {
     pub fn cycle_aspect_mode(&self) -> u32 {
         let next = (self.aspect_mode.load(Ordering::Acquire) + 1) % 4;
         self.aspect_mode.store(next, Ordering::Release);
-        if let Some(th) = &self.video_thread_handle {
+        if let Some(th) = self.video_thread_handle.lock().as_ref() {
             th.unpark();
         }
         next
@@ -808,7 +831,7 @@ impl RustVideoEngine {
     pub fn rotate_90_cw(&self) -> u32 {
         let next = (self.rotation_quadrant.load(Ordering::Acquire) + 1) % 4;
         self.rotation_quadrant.store(next, Ordering::Release);
-        if let Some(th) = &self.video_thread_handle {
+        if let Some(th) = self.video_thread_handle.lock().as_ref() {
             th.unpark();
         }
         next * 90
@@ -836,7 +859,7 @@ impl RustVideoEngine {
     /// post-mode-switch black screens even while paused!).
     pub fn force_repaint(&self) {
         self.force_repaint_gen.fetch_add(1, Ordering::AcqRel);
-        if let Some(th) = &self.video_thread_handle {
+        if let Some(th) = self.video_thread_handle.lock().as_ref() {
             th.unpark();
         }
     }
@@ -856,7 +879,7 @@ impl RustVideoEngine {
                 .any(|t| t.kind == "audio" && t.id == id && !t.selected)
         {
             *self.step_cmd.lock() = Some(VideoStepCmd::SelectAudioStream(sidx));
-            if let Some(th) = &self.video_thread_handle {
+            if let Some(th) = self.video_thread_handle.lock().as_ref() {
                 th.unpark();
             }
         }
@@ -888,7 +911,7 @@ impl RustVideoEngine {
         self.hot.is_paused.store(true, Ordering::Release);
         if forward {
             *self.step_cmd.lock() = Some(VideoStepCmd::NextFrame);
-            if let Some(th) = &self.video_thread_handle {
+            if let Some(th) = self.video_thread_handle.lock().as_ref() {
                 th.unpark();
             }
         } else {
@@ -901,7 +924,7 @@ impl RustVideoEngine {
     pub fn screenshot(&self, lang: UiLang) -> String {
         *self.screenshot_result.lock() = None;
         *self.step_cmd.lock() = Some(VideoStepCmd::Screenshot);
-        if let Some(th) = &self.video_thread_handle {
+        if let Some(th) = self.video_thread_handle.lock().as_ref() {
             th.unpark();
         }
         let t0 = Instant::now();
@@ -999,41 +1022,58 @@ impl RustVideoEngine {
         snap.cache_ahead_secs = 2.0;
     }
 
-    /// Synchronously stops and releases the swapchain on `video_hwnd` within a bounded `250 ms`
-    /// budget before attaching a different engine (`MpvEngine`) to the same `video_hwnd`.
-    pub fn release_swapchain_bounded(&mut self) {
+    #[must_use]
+    pub fn active_subtitle_is_bitmap(&self) -> bool {
+        self.subtitles.active_subtitle_is_bitmap()
+    }
+
+    #[must_use]
+    pub fn is_presenter_released(&self) -> bool {
+        self.presenter_released.load(Ordering::Acquire)
+    }
+
+    /// Synchronously stops and waits for the D3D11 Presenter & swapchain on `video_hwnd` to be
+    /// released within a bounded `400 ms` budget — callable via `&self` even when UI holds `Arc` clones!
+    pub fn shutdown_and_wait_for_presenter(&self) -> bool {
         self.stop_for_exit();
-        if let Some(th) = self.video_thread_handle.take() {
+        if let Some(th) = self.video_thread_handle.lock().take() {
             th.unpark();
         }
-        if let Some(v_join) = self.video_thread.take() {
+        let v_join = self.video_thread.lock().take();
+        if let Some(vj) = v_join {
             let t0 = Instant::now();
-            while !v_join.is_finished() && t0.elapsed() < Duration::from_millis(250) {
+            while !vj.is_finished()
+                && !self.presenter_released.load(Ordering::Acquire)
+                && t0.elapsed() < Duration::from_millis(400)
+            {
                 thread::sleep(Duration::from_millis(4));
             }
-            if v_join.is_finished() {
-                let _ = v_join.join();
-            } else {
-                let _ = thread::Builder::new()
-                    .name("saker-vdec-reap".into())
-                    .spawn(move || {
-                        let _ = v_join.join();
-                    });
+            if vj.is_finished() {
+                let _ = vj.join();
+                return true;
             }
+            let released = self.presenter_released.load(Ordering::Acquire);
+            let _ = thread::Builder::new()
+                .name("saker-vdec-reap".into())
+                .spawn(move || {
+                    let _ = vj.join();
+                });
+            return released;
         }
+        self.presenter_released.load(Ordering::Acquire)
     }
 }
 
 impl Drop for RustVideoEngine {
     fn drop(&mut self) {
         self.stop_for_exit();
-        if let Some(th) = self.video_thread_handle.take() {
+        if let Some(th) = self.video_thread_handle.lock().take() {
             th.unpark();
         }
         // Detach thread joins off the Win32 UI thread so closing the window NEVER deadlocks against
         // DXGI `Present` or hangs 10s if Windows `Audiosrv` is paging a sleeping Bluetooth speaker!
-        let v_join = self.video_thread.take();
-        let a_join = self.render_audio_thread.take();
+        let v_join = self.video_thread.lock().take();
+        let a_join = self.render_audio_thread.lock().take();
         if v_join.is_some() || a_join.is_some() {
             let _ = thread::Builder::new()
                 .name("saker-rustv-teardown".into())
@@ -2583,7 +2623,7 @@ fn confirm_audio_stream(
         reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32).ok()?;
         reader.SetStreamSelection(index, true).ok()?;
         reader.SetCurrentMediaType(index, None, &ty).ok()?;
-        if !seek_mf_reader_all_hns(reader, (at * 1e7) as i64) {
+        if seek_mf_reader_all_hns(reader, (at * 1e7) as i64).is_err() {
             return None;
         }
         for _ in 0..4 {
@@ -2809,7 +2849,7 @@ fn write_bgra_as_bmp(bgra: &[u8], pitch: usize, w: usize, h: usize) -> Result<St
 }
 
 #[cfg(target_os = "windows")]
-fn seek_mf_reader_all_hns(reader: &IMFSourceReader, target_hns: i64) -> bool {
+fn seek_mf_reader_all_hns(reader: &IMFSourceReader, target_hns: i64) -> Result<(), i32> {
     // SAFETY: Uses typed `PROPVARIANT` union fields (`VT_I8` 100-ns units) to flush & seek all active streams.
     unsafe {
         let _ = reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32);
@@ -2818,7 +2858,7 @@ fn seek_mf_reader_all_hns(reader: &IMFSourceReader, target_hns: i64) -> bool {
         (*pv.Anonymous.Anonymous).Anonymous.hVal = target_hns.max(0);
         reader
             .SetCurrentPosition(&GUID::zeroed(), &raw const pv)
-            .is_ok()
+            .map_err(|e| e.code().0)
     }
 }
 
@@ -2981,7 +3021,8 @@ fn top_up_audio_ring_raw(
     target_cushion_frames: usize,
     max_reads: usize,
     defer_epoch_publish: bool,
-) {
+    cancel: &AtomicBool,
+) -> Result<(), i32> {
     const MF_SOURCE_READERF_ENDOFSTREAM_BIT: u32 = 0x0000_0002;
     let mut local_pending = if defer_epoch_publish {
         false
@@ -2989,6 +3030,9 @@ fn top_up_audio_ring_raw(
         *pending_epoch_publish
     };
 
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     drain_audio_overflow_to_ring(
         audio_overflow,
         pcm_ring,
@@ -3001,19 +3045,23 @@ fn top_up_audio_ring_raw(
     }
 
     let Some(aud_idx) = audio_stream_idx else {
-        return;
+        return Ok(());
     };
     if audio_eof.load(Ordering::Acquire) {
-        return;
+        return Ok(());
     }
 
+    let mut read_err: Option<i32> = None;
     // SAFETY: Reads audio packets strictly from `aud_idx` on `reader`;
     // interleaved video packets remain safely queued inside `IMFSourceReader`.
     unsafe {
         let mut reads_done = 0_usize;
         let mut discarded_pre_pts = 0_usize;
         loop {
-            if !audio_overflow.is_empty() || pcm_ring.len() >= target_cushion_frames {
+            if cancel.load(Ordering::Acquire)
+                || !audio_overflow.is_empty()
+                || pcm_ring.len() >= target_cushion_frames
+            {
                 break;
             }
             let mut actual_idx: u32 = aud_idx;
@@ -3021,17 +3069,19 @@ fn top_up_audio_ring_raw(
             let mut ts_hns: i64 = 0;
             let mut sample_opt: Option<IMFSample> = None;
 
-            if reader
-                .ReadSample(
-                    aud_idx,
-                    0,
-                    Some(&raw mut actual_idx),
-                    Some(&raw mut flags),
-                    Some(&raw mut ts_hns),
-                    Some(&raw mut sample_opt),
-                )
-                .is_err()
-            {
+            if let Err(e) = reader.ReadSample(
+                aud_idx,
+                0,
+                Some(&raw mut actual_idx),
+                Some(&raw mut flags),
+                Some(&raw mut ts_hns),
+                Some(&raw mut sample_opt),
+            ) {
+                read_err = Some(e.code().0);
+                break;
+            }
+            // Re-check cancellation immediately after blocking `ReadSample` returns!
+            if cancel.load(Ordering::Acquire) {
                 break;
             }
 
@@ -3078,7 +3128,14 @@ fn top_up_audio_ring_raw(
     if !defer_epoch_publish {
         *pending_epoch_publish = local_pending;
     }
+    match read_err {
+        Some(hr) => Err(hr),
+        None => Ok(()),
+    }
 }
+
+#[cfg(target_os = "windows")]
+type RawVideoSampleResult = Result<(Option<IMFSample>, i64, bool, bool), (i32, String)>;
 
 /// Reads the next hardware-decoded GPU video `IMFSample` strictly from `video_stream_idx`
 /// in full display-reordered PTS sequence.
@@ -3088,7 +3145,7 @@ fn read_next_video_sample_raw(
     video_stream_idx: u32,
     src_w: &mut u32,
     src_h: &mut u32,
-) -> Result<(Option<IMFSample>, i64, bool, bool), String> {
+) -> RawVideoSampleResult {
     const MF_SOURCE_READERF_ENDOFSTREAM_BIT: u32 = 0x0000_0002;
     const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED_BIT: u32 = 0x0000_0010;
 
@@ -3110,7 +3167,7 @@ fn read_next_video_sample_raw(
                     Some(&raw mut ts_hns),
                     Some(&raw mut sample_opt),
                 )
-                .map_err(|e| format!("ReadSample(video): {e}"))?;
+                .map_err(|e| (e.code().0, format!("ReadSample(video): {e}")))?;
 
             let is_eof = (flags & MF_SOURCE_READERF_ENDOFSTREAM_BIT) != 0;
             let mt_changed = (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED_BIT) != 0;
@@ -3148,11 +3205,32 @@ fn read_next_video_sample(
         stream.video_stream_idx,
         &mut stream.src_w,
         &mut stream.src_h,
-    )?;
+    )
+    .map_err(|(_, msg)| msg)?;
     if changed {
         stream.vpiv_cache.clear();
     }
     Ok((sample, ts, eof))
+}
+
+/// Pops the next decoded video message matching `active_video_epoch`, discarding strictly older
+/// stale frames while NEVER popping or discarding pre-buffered frames or EOF messages from an
+/// upcoming unpublished epoch!
+#[cfg(target_os = "windows")]
+#[inline]
+fn pop_active_video_msg(
+    video_ring: &SpscRing<DecodedVideoMsg, VIDEO_RING_CAP>,
+    active_video_epoch: &AtomicU32,
+) -> Option<DecodedVideoMsg> {
+    let cur_v_ep = active_video_epoch.load(Ordering::Acquire);
+    while let Some(msg) =
+        video_ring.try_pop_if(|cand| !crate::ring_buffer::is_epoch_newer(cand.epoch, cur_v_ep))
+    {
+        if msg.epoch == cur_v_ep {
+            return Some(msg);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3166,16 +3244,13 @@ fn video_decode_present_loop(
     video_seek_mailbox: &Arc<LockFreeSeekMailbox>,
     step_cmd: &Arc<Mutex<Option<VideoStepCmd>>>,
     screenshot_result: &Arc<Mutex<Option<Result<String, String>>>>,
-    active_epoch: &Arc<AtomicU32>,
-    active_sample_rate: &Arc<AtomicU32>,
-    active_channels: &Arc<AtomicU32>,
-    audio_eof: &Arc<AtomicBool>,
-    pcm_ring: &Arc<SpscRing<TaggedAudioFrame, AUDIO_RING_CAP>>,
+    audio_feed_gen: &Arc<AtomicU64>,
+    audio_feed_slot: &Arc<Mutex<Arc<AudioFeed>>>,
     master_clock: &Arc<MasterAudioClock>,
     rendered_frames: &Arc<AtomicI64>,
     dropped_frames: &Arc<AtomicI64>,
     av_sync_bits: &Arc<AtomicU64>,
-    needs_mpv_fallback: &Arc<AtomicBool>,
+    mpv_fallback_req: &Arc<Mutex<Option<MpvFallbackRequest>>>,
     subtitles: &Arc<RustSubtitleManager>,
     audio_delay_ms: &Arc<AtomicI64>,
     aspect_mode: &Arc<AtomicU32>,
@@ -3183,6 +3258,7 @@ fn video_decode_present_loop(
     ab_loop: &AbLoopSlot,
     force_repaint_gen: &Arc<AtomicU64>,
     prod_thread_slot: &Arc<Mutex<Option<Thread>>>,
+    presenter_released: &Arc<AtomicBool>,
     wake_tx: &Sender<WakeSignal>,
 ) {
     #[cfg(not(target_os = "windows"))]
@@ -3197,16 +3273,12 @@ fn video_decode_present_loop(
             video_seek_mailbox,
             step_cmd,
             screenshot_result,
-            active_epoch,
-            active_sample_rate,
-            active_channels,
-            audio_eof,
-            pcm_ring,
+            audio_feed_slot,
             master_clock,
             rendered_frames,
             dropped_frames,
             av_sync_bits,
-            needs_mpv_fallback,
+            mpv_fallback_req,
             subtitles,
             audio_delay_ms,
             aspect_mode,
@@ -3216,6 +3288,7 @@ fn video_decode_present_loop(
             prod_thread_slot,
             wake_tx,
         );
+        presenter_released.store(true, Ordering::Release);
     }
 
     #[cfg(target_os = "windows")]
@@ -3237,11 +3310,18 @@ fn video_decode_present_loop(
                 match D3d11FlipPresenter::create(video_hwnd, false) {
                     Ok(p) => presenter = Some(p),
                     Err(e) => {
-                        cold.lock().last_error = SharedString::from(e);
-                        needs_mpv_fallback.store(true, Ordering::Release);
-                        hot.has_media.store(false, Ordering::Release);
-                        hot.cold_gen.fetch_add(1, Ordering::Release);
-                        let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                        if req.gen_id == load_gen.load(Ordering::Acquire) {
+                            cold.lock().last_error = SharedString::from(e);
+                            *mpv_fallback_req.lock() = Some(MpvFallbackRequest {
+                                generation: req.gen_id,
+                                path: req.path.clone(),
+                                position: req.start_secs.unwrap_or(0.0),
+                                paused: hot.is_paused.load(Ordering::Acquire),
+                            });
+                            hot.has_media.store(false, Ordering::Release);
+                            hot.cold_gen.fetch_add(1, Ordering::Release);
+                            let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                        }
                         continue;
                     }
                 }
@@ -3257,33 +3337,56 @@ fn video_decode_present_loop(
                         (s, lbl)
                     }
                     Err(e) => {
-                        cold.lock().last_error = SharedString::from(e);
-                        needs_mpv_fallback.store(true, Ordering::Release);
-                        hot.has_media.store(false, Ordering::Release);
-                        hot.cold_gen.fetch_add(1, Ordering::Release);
-                        let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                        if req.gen_id == load_gen.load(Ordering::Acquire) {
+                            cold.lock().last_error = SharedString::from(e);
+                            *mpv_fallback_req.lock() = Some(MpvFallbackRequest {
+                                generation: req.gen_id,
+                                path: req.path.clone(),
+                                position: req.start_secs.unwrap_or(0.0),
+                                paused: hot.is_paused.load(Ordering::Acquire),
+                            });
+                            hot.has_media.store(false, Ordering::Release);
+                            hot.cold_gen.fetch_add(1, Ordering::Release);
+                            let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                        }
                         continue;
                     }
                 }
             };
+            // Re-verify load generation AFTER blocking `open_stream()` returns so a slow/stale
+            // NAS open can never clobber a newly selected video!
+            if req.gen_id != load_gen.load(Ordering::Acquire) {
+                continue;
+            }
 
             let dur_secs = stream.duration_secs.max(0.0);
             let has_audio = stream.audio_stream_idx.is_some();
+            // Allocate a fresh per-session `AudioFeed` (isolated SPSC ring, EOF & epoch).
+            // Mark `preparing = true` and defer publishing into `audio_feed_slot` until initial
+            // audio & VRAM pre-buffering completes so WASAPI NEVER discards pre-buffered frames!
+            let silent_ep = 1_u32;
+            let cur_epoch = 2_u32;
+            let session_feed = Arc::new(AudioFeed::new(
+                stream.audio_sample_rate,
+                stream.audio_channels,
+                silent_ep,
+                !has_audio,
+            ));
+            session_feed.preparing.store(true, Ordering::Release);
+            // Silence any previous session's audio immediately while we pre-buffer this session.
+            audio_feed_slot
+                .lock()
+                .active_epoch
+                .fetch_add(1, Ordering::AcqRel);
+
             master_clock.has_audio.store(has_audio, Ordering::Release);
             master_clock.hw_active.store(false, Ordering::Release);
-            audio_eof.store(!has_audio, Ordering::Release);
             if has_audio {
-                active_sample_rate.store(stream.audio_sample_rate, Ordering::Release);
-                active_channels.store(stream.audio_channels, Ordering::Release);
                 hot.audio_samplerate
                     .store(stream.audio_sample_rate, Ordering::Relaxed);
             }
 
             let start_pos = req.start_secs.unwrap_or(0.0).clamp(0.0, dur_secs.max(0.0));
-            // Reserve a silent barrier epoch first (`silent_ep`) so WASAPI silences immediately while
-            // we decode Frame 0 + pre-buffer ~100ms of `cur_epoch` audio before releasing both together!
-            let silent_ep = active_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let cur_epoch = silent_ep.wrapping_add(1);
             let mut pending_epoch_publish = has_audio;
             master_clock.reset_to_epoch(start_pos, cur_epoch);
             let mut audio_overflow: VecDeque<TaggedAudioFrame> = VecDeque::with_capacity(2048);
@@ -3336,13 +3439,20 @@ fn video_decode_present_loop(
             // 2. If auto-resuming (`start_pos > 0.05`) and IDR was ahead of `start_pos`, chase briefly
             //    (up to 45 ms budget) toward `start_pos`, then trim audio to `min_audio_pts_secs = landed_pts`
             //    so video and audio start at the EXACT same container timestamp (`0.0 ms` initial offset)!
+            let mut first_presented_pts: Option<f64> = None;
             if let Ok((Some(first_s), ts_hns, _)) = read_next_video_sample(&mut stream) {
+                if shutdown.load(Ordering::Acquire)
+                    || req.gen_id != load_gen.load(Ordering::Acquire)
+                {
+                    continue;
+                }
                 let mut landed_s = first_s;
                 let mut landed_pts = (ts_hns.max(0) as f64) * 1e-7;
                 if let Some(ref mut pres) = presenter
                     && pres.blit_and_present(hwnd_ptr, &mut stream, &landed_s, hq_now, 0)
                 {
                     rendered_frames.fetch_add(1, Ordering::Relaxed);
+                    first_presented_pts = Some(landed_pts);
                 }
 
                 if start_pos > 0.05 && landed_pts + 0.06 < start_pos {
@@ -3367,8 +3477,10 @@ fn video_decode_present_loop(
                             break;
                         }
                     }
-                    if let Some(ref mut pres) = presenter {
-                        let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &landed_s, hq_now, 0);
+                    if let Some(ref mut pres) = presenter
+                        && pres.blit_and_present(hwnd_ptr, &mut stream, &landed_s, hq_now, 0)
+                    {
+                        first_presented_pts = Some(landed_pts);
                     }
                 }
 
@@ -3377,6 +3489,9 @@ fn video_decode_present_loop(
                 hot.position_bits
                     .store(landed_pts.to_bits(), Ordering::Relaxed);
                 last_sample = Some(landed_s);
+            }
+            if shutdown.load(Ordering::Acquire) || req.gen_id != load_gen.load(Ordering::Acquire) {
+                continue;
             }
 
             // Lock-Free Producer -> Presenter Zero-Copy VRAM Ring (`6` in-flight decoded frames!)
@@ -3391,7 +3506,7 @@ fn video_decode_present_loop(
             // Pre-buffer initial ~100 ms (`4,800` frames) of trimmed audio AND pre-decode the first
             // `4` zero-copy VRAM frames BEFORE releasing `cur_epoch` to WASAPI & Presenter!
             if let Some(ref rdr) = stream.reader {
-                top_up_audio_ring_raw(
+                let _ = top_up_audio_ring_raw(
                     rdr,
                     stream.audio_stream_idx,
                     stream.audio_sample_rate,
@@ -3399,13 +3514,14 @@ fn video_decode_present_loop(
                     min_audio_pts_secs,
                     cur_epoch,
                     &mut pending_epoch_publish,
-                    active_epoch,
-                    audio_eof,
-                    pcm_ring,
+                    &session_feed.active_epoch,
+                    &session_feed.decoder_eof,
+                    &session_feed.pcm_ring,
                     &mut audio_overflow,
                     4_800,
                     24,
                     true,
+                    &prod_stop,
                 );
                 for _ in 0..4 {
                     if video_ring.len() >= MAX_PREDECODE_FRAMES {
@@ -3447,14 +3563,33 @@ fn video_decode_present_loop(
                     }
                 }
             }
-            master_clock.reset_to_epoch(last_valid_video_pts, cur_epoch);
+            // Re-check generation right before publishing `session_feed` so a slow/stale NAS
+            // initialization can NEVER overwrite a newly selected video's audio feed!
+            {
+                let mut slot = audio_feed_slot.lock();
+                if shutdown.load(Ordering::Acquire)
+                    || req.gen_id != load_gen.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                master_clock.reset_to_epoch(last_valid_video_pts, cur_epoch);
+                active_video_epoch.store(cur_epoch, Ordering::Release);
+                if has_audio {
+                    session_feed
+                        .active_epoch
+                        .store(cur_epoch, Ordering::Release);
+                    pending_epoch_publish = false;
+                }
+                session_feed.preparing.store(false, Ordering::Release);
+                *slot = session_feed.clone();
+                audio_feed_gen.fetch_add(1, Ordering::Release);
+            }
+            let last_presented_pts = Arc::new(AtomicU64::new(
+                first_presented_pts.unwrap_or(start_pos).to_bits(),
+            ));
             let mut silent_base_pts = last_valid_video_pts;
             let mut silent_wall_origin = Instant::now();
-            active_video_epoch.store(cur_epoch, Ordering::Release);
-            if has_audio {
-                active_epoch.store(cur_epoch, Ordering::Release);
-                pending_epoch_publish = false;
-            }
+            let mut was_hw_audio_active = false;
             let mut post_seek_grace_frames: u8 = 6;
             let mut start_silent_clock = false;
 
@@ -3517,11 +3652,10 @@ fn video_decode_present_loop(
                 let p_vring = video_ring.clone();
                 let p_preview = preview_slot.clone();
                 let p_vepoch = active_video_epoch.clone();
-                let p_aepoch = active_epoch.clone();
-                let p_arate = active_sample_rate.clone();
-                let p_ach = active_channels.clone();
-                let p_aeof = audio_eof.clone();
-                let p_pring = pcm_ring.clone();
+                let p_feed = session_feed.clone();
+                let p_last_presented = last_presented_pts.clone();
+                let p_fallback = mpv_fallback_req.clone();
+                let p_path = req.path.clone();
                 let p_clock = master_clock.clone();
                 let p_subs = subtitles.clone();
                 let p_aud_sw = prod_audio_switch.clone();
@@ -3547,6 +3681,10 @@ fn video_decode_present_loop(
                         let mut in_drag_scrub = false;
                         let mut last_drag_at = Instant::now();
                         let mut drag_landed_s = p_min_aud;
+                        let mut consecutive_video_errs: u32 = 0;
+                        let mut first_video_err_at: Option<Instant> = None;
+                        let mut consecutive_audio_errs: u32 = 0;
+                        let mut first_audio_err_at: Option<Instant> = None;
 
                         while !p_stop.load(Ordering::Acquire)
                             && !p_shutdown.load(Ordering::Acquire)
@@ -3555,10 +3693,10 @@ fn video_decode_present_loop(
                         {
                             drain_audio_overflow_to_ring(
                                 &mut p_overflow,
-                                &p_pring,
+                                &p_feed.pcm_ring,
                                 &mut p_pending_pub,
                                 p_cur_ep,
-                                &p_aepoch,
+                                &p_feed.active_epoch,
                             );
 
                             // 1. Hardware Seek Mailbox (`seek_fast` IDR vs Dual-Stage `seek_exact`)
@@ -3573,14 +3711,20 @@ fn video_decode_present_loop(
                                 };
 
                                 if exact {
+                                    let prev_pos_s =
+                                        f64::from_bits(p_last_presented.load(Ordering::Acquire))
+                                            .max(0.0);
                                     in_drag_scrub = false;
                                     p_veof = false;
                                     p_overflow.clear();
-                                    p_aeof.store(!p_has_audio, Ordering::Release);
+                                    p_feed.decoder_eof.store(!p_has_audio, Ordering::Release);
 
-                                    // Silent barrier epoch: instantly silences WASAPI and invalidates stale VRAM queue
+                                    // Silent barrier epoch + `preparing = true`: silences WASAPI
+                                    // immediately and prevents WASAPI from discarding newly
+                                    // pre-buffered `p_cur_ep` audio frames before publish!
                                     let silent_ep = p_cur_ep.wrapping_add(1);
-                                    p_aepoch.store(silent_ep, Ordering::Release);
+                                    p_feed.preparing.store(true, Ordering::Release);
+                                    p_feed.active_epoch.store(silent_ep, Ordering::Release);
                                     p_vepoch.store(silent_ep, Ordering::Release);
                                     // Paused playback normally retains all queued D3D surfaces.
                                     // Release them on the consumer before requesting the next GOP.
@@ -3599,7 +3743,7 @@ fn video_decode_present_loop(
                                     let target_hns = (clamped * 10_000_000.0).round() as i64;
                                     let half_frame_hns =
                                         ((0.45 / p_fps.max(24.0)) * 10_000_000.0).round() as i64;
-                                    if seek_mf_reader_all_hns(&reader, target_hns) {
+                                    if seek_mf_reader_all_hns(&reader, target_hns).is_ok() {
                                         // Long GOPs on SMB may take several hundred milliseconds. Keep
                                         // the IDR visible and let a newer seek cancel the chase on any frame.
                                         let chase_deadline =
@@ -3664,7 +3808,7 @@ fn video_decode_present_loop(
                                         p_min_aud = landed_s;
 
                                         // Fast-drain all pre-`landed_s` audio packets (up to 512) & pre-fill 100 ms audio
-                                        top_up_audio_ring_raw(
+                                        let _ = top_up_audio_ring_raw(
                                             &reader,
                                             p_aud_idx,
                                             p_aud_rate,
@@ -3672,13 +3816,14 @@ fn video_decode_present_loop(
                                             p_min_aud,
                                             p_cur_ep,
                                             &mut p_pending_pub,
-                                            &p_aepoch,
-                                            &p_aeof,
-                                            &p_pring,
+                                            &p_feed.active_epoch,
+                                            &p_feed.decoder_eof,
+                                            &p_feed.pcm_ring,
                                             &mut p_overflow,
                                             4_800,
                                             24,
                                             true,
+                                            &p_stop,
                                         );
 
                                         // Pre-decode 4 zero-copy VRAM frames BEFORE releasing `p_cur_ep` so
@@ -3735,18 +3880,61 @@ fn video_decode_present_loop(
                                         p_clock.reset_to_epoch(landed_s, p_cur_ep);
                                         p_vepoch.store(p_cur_ep, Ordering::Release);
                                         if p_has_audio {
-                                            p_aepoch.store(p_cur_ep, Ordering::Release);
+                                            p_feed.active_epoch.store(p_cur_ep, Ordering::Release);
                                             p_pending_pub = false;
                                         }
+                                        p_feed.preparing.store(false, Ordering::Release);
                                         p_subs.notify_seek(landed_s);
                                         p_pres_th.unpark();
+                                    } else {
+                                        // MF exact seek failed (e.g. broken index / SMB glitch):
+                                        // NEVER leave `p_vepoch` stuck on `silent_ep`! Restore the
+                                        // real last-presented PTS (`prev_pos_s`) — NOT the failed target!
+                                        let prev_hns = (prev_pos_s * 10_000_000.0).round() as i64;
+                                        if seek_mf_reader_all_hns(&reader, prev_hns).is_ok() {
+                                            p_min_aud = prev_pos_s;
+                                            p_hot
+                                                .position_bits
+                                                .store(prev_pos_s.to_bits(), Ordering::Release);
+                                            p_clock.reset_to_epoch(prev_pos_s, p_cur_ep);
+                                            p_vepoch.store(p_cur_ep, Ordering::Release);
+                                            if p_has_audio {
+                                                p_feed
+                                                    .active_epoch
+                                                    .store(p_cur_ep, Ordering::Release);
+                                                p_pending_pub = false;
+                                            }
+                                            p_feed.preparing.store(false, Ordering::Release);
+                                            p_subs.notify_seek(prev_pos_s);
+                                            p_pres_th.unpark();
+                                        } else if p_req_gen == p_load_gen.load(Ordering::Acquire) {
+                                            p_feed.preparing.store(false, Ordering::Release);
+                                            p_hot
+                                                .position_bits
+                                                .store(prev_pos_s.to_bits(), Ordering::Release);
+                                            p_cold.lock().last_error = SharedString::new_static(
+                                                "Media Foundation seek failed; switching to compat engine",
+                                            );
+                                            *p_fallback.lock() = Some(MpvFallbackRequest {
+                                                generation: p_req_gen,
+                                                path: p_path.clone(),
+                                                position: prev_pos_s,
+                                                paused: p_hot.is_paused.load(Ordering::Acquire),
+                                            });
+                                            p_hot.has_media.store(false, Ordering::Release);
+                                            p_hot.cold_gen.fetch_add(1, Ordering::Release);
+                                            let _ = p_wake.try_send(WakeSignal::StateChanged);
+                                            p_pres_th.unpark();
+                                            break;
+                                        }
                                     }
                                 } else {
                                     // Fast drag scrub: silence audio + pause ring & flip 1 IDR preview frame in ~6 ms!
                                     p_overflow.clear();
                                     p_veof = false;
                                     let silent_ep = p_cur_ep.wrapping_add(1);
-                                    p_aepoch.store(silent_ep, Ordering::Release);
+                                    p_feed.preparing.store(true, Ordering::Release);
+                                    p_feed.active_epoch.store(silent_ep, Ordering::Release);
                                     p_vepoch.store(silent_ep, Ordering::Release);
                                     p_cur_ep = silent_ep.wrapping_add(1);
                                     p_pending_pub = p_has_audio;
@@ -3761,12 +3949,15 @@ fn video_decode_present_loop(
                                     if seek_mf_reader_all_hns(
                                         &reader,
                                         (idr_s * 10_000_000.0).round() as i64,
-                                    ) && let Ok((Some(s), ts, _, _)) = read_next_video_sample_raw(
-                                        &reader,
-                                        p_vid_idx,
-                                        &mut p_src_w,
-                                        &mut p_src_h,
-                                    ) {
+                                    )
+                                    .is_ok()
+                                        && let Ok((Some(s), ts, _, _)) = read_next_video_sample_raw(
+                                            &reader,
+                                            p_vid_idx,
+                                            &mut p_src_w,
+                                            &mut p_src_h,
+                                        )
+                                    {
                                         let landed_s = (ts.max(0) as f64) * 1e-7;
                                         drag_landed_s = landed_s;
                                         p_min_aud = landed_s;
@@ -3792,7 +3983,7 @@ fn video_decode_present_loop(
                                     p_clock.reset_to_epoch(drag_landed_s, p_cur_ep);
                                     p_vepoch.store(p_cur_ep, Ordering::Release);
                                     if p_has_audio {
-                                        top_up_audio_ring_raw(
+                                        let _ = top_up_audio_ring_raw(
                                             &reader,
                                             p_aud_idx,
                                             p_aud_rate,
@@ -3800,20 +3991,22 @@ fn video_decode_present_loop(
                                             drag_landed_s,
                                             p_cur_ep,
                                             &mut p_pending_pub,
-                                            &p_aepoch,
-                                            &p_aeof,
-                                            &p_pring,
+                                            &p_feed.active_epoch,
+                                            &p_feed.decoder_eof,
+                                            &p_feed.pcm_ring,
                                             &mut p_overflow,
                                             4_800,
                                             24,
                                             true,
+                                            &p_stop,
                                         );
-                                        p_aepoch.store(p_cur_ep, Ordering::Release);
+                                        p_feed.active_epoch.store(p_cur_ep, Ordering::Release);
                                         p_pending_pub = false;
                                     }
+                                    p_feed.preparing.store(false, Ordering::Release);
                                     p_pres_th.unpark();
                                 } else {
-                                    thread::park_timeout(Duration::from_millis(8));
+                                    thread::park_timeout(Duration::from_millis(16));
                                     continue;
                                 }
                             }
@@ -3836,11 +4029,11 @@ fn video_decode_present_loop(
                                 if let Some((rate, ch, codec)) = confirmed {
                                     p_aud_idx = Some(new_idx);
                                     p_has_audio = true;
-                                    p_aeof.store(false, Ordering::Release);
+                                    p_feed.decoder_eof.store(false, Ordering::Release);
                                     p_aud_rate = rate;
                                     p_aud_ch = ch;
-                                    p_arate.store(rate, Ordering::Release);
-                                    p_ach.store(ch, Ordering::Release);
+                                    p_feed.sample_rate.store(rate, Ordering::Release);
+                                    p_feed.channels.store(ch, Ordering::Release);
                                     p_hot.audio_samplerate.store(rate, Ordering::Release);
                                     {
                                         let mut c = p_cold.lock();
@@ -3878,10 +4071,6 @@ fn video_decode_present_loop(
                             }
 
                             // 3. Steady-State Video-First Interleaved Lookahead:
-                            //    ALWAYS keep `video_ring` topped up to `MAX_PREDECODE_FRAMES` (6 frames) FIRST,
-                            //    and top up audio tightly (`8_192` frames = 170 ms, `max_reads = 2` packets/iter)
-                            //    so `ReadSample(AUDIO)` NEVER runs far ahead of video in an interleaved MKV/MP4
-                            //    and NEVER blocks `saker-vprod` for 180 ms over NAS SMB!
                             let mut did_work = false;
                             let max_frames = if p_hot.is_paused.load(Ordering::Acquire) {
                                 2
@@ -3896,6 +4085,8 @@ fn video_decode_present_loop(
                                     &mut p_src_h,
                                 ) {
                                     Ok((Some(s), ts, eof, _)) => {
+                                        consecutive_video_errs = 0;
+                                        first_video_err_at = None;
                                         let _ = p_vring.try_push(DecodedVideoMsg {
                                             epoch: p_cur_ep,
                                             sample: Some(SendMfSample(s)),
@@ -3911,6 +4102,8 @@ fn video_decode_present_loop(
                                         did_work = true;
                                     }
                                     Ok((None, _, true, _)) => {
+                                        consecutive_video_errs = 0;
+                                        first_video_err_at = None;
                                         let _ = p_vring.try_push(DecodedVideoMsg {
                                             epoch: p_cur_ep,
                                             sample: None,
@@ -3924,8 +4117,37 @@ fn video_decode_present_loop(
                                         did_work = true;
                                     }
                                     Ok((None, _, false, _)) => {}
-                                    Err(_) => {
-                                        thread::park_timeout(Duration::from_millis(8));
+                                    Err((hr, msg)) => {
+                                        consecutive_video_errs =
+                                            consecutive_video_errs.saturating_add(1);
+                                        let err_start =
+                                            *first_video_err_at.get_or_insert_with(Instant::now);
+                                        if consecutive_video_errs >= 8
+                                            || err_start.elapsed() >= Duration::from_millis(2500)
+                                        {
+                                            if p_req_gen == p_load_gen.load(Ordering::Acquire) {
+                                                p_cold.lock().last_error = SharedString::from(
+                                                    format!(
+                                                        "MF decode error (0x{:08X}): {msg}",
+                                                        hr as u32
+                                                    ),
+                                                );
+                                                *p_fallback.lock() = Some(MpvFallbackRequest {
+                                                    generation: p_req_gen,
+                                                    path: p_path.clone(),
+                                                    position: p_hot.position().max(0.0),
+                                                    paused: p_hot.is_paused.load(Ordering::Acquire),
+                                                });
+                                                p_hot.has_media.store(false, Ordering::Release);
+                                                p_hot.cold_gen.fetch_add(1, Ordering::Release);
+                                                let _ = p_wake.try_send(WakeSignal::StateChanged);
+                                                p_pres_th.unpark();
+                                            }
+                                            break;
+                                        }
+                                        let backoff_ms =
+                                            u64::from(consecutive_video_errs.min(5)) * 20;
+                                        thread::park_timeout(Duration::from_millis(backoff_ms));
                                     }
                                 }
                             }
@@ -3933,11 +4155,11 @@ fn video_decode_present_loop(
                             let aud_target = 16_384_usize; // ~340 ms interleaved audio cushion (max_reads=2 keeps video first!)
                             if p_has_audio
                                 && (!p_overflow.is_empty()
-                                    || (!p_aeof.load(Ordering::Acquire)
-                                        && p_pring.len() < aud_target))
+                                    || (!p_feed.decoder_eof.load(Ordering::Acquire)
+                                        && p_feed.pcm_ring.len() < aud_target))
                             {
-                                let before = p_pring.len();
-                                top_up_audio_ring_raw(
+                                let before = p_feed.pcm_ring.len();
+                                if let Err(hr) = top_up_audio_ring_raw(
                                     &reader,
                                     p_aud_idx,
                                     p_aud_rate,
@@ -3945,21 +4167,57 @@ fn video_decode_present_loop(
                                     p_min_aud,
                                     p_cur_ep,
                                     &mut p_pending_pub,
-                                    &p_aepoch,
-                                    &p_aeof,
-                                    &p_pring,
+                                    &p_feed.active_epoch,
+                                    &p_feed.decoder_eof,
+                                    &p_feed.pcm_ring,
                                     &mut p_overflow,
                                     aud_target,
                                     2,
                                     false,
-                                );
-                                if p_pring.len() > before {
+                                    &p_stop,
+                                ) {
+                                    consecutive_audio_errs =
+                                        consecutive_audio_errs.saturating_add(1);
+                                    let err_start =
+                                        *first_audio_err_at.get_or_insert_with(Instant::now);
+                                    if consecutive_audio_errs >= 8
+                                        || err_start.elapsed() >= Duration::from_millis(2500)
+                                    {
+                                        // Persistent MF audio stream failure: fall back cleanly to
+                                        // `libmpv` at the real presented PTS instead of muting forever!
+                                        if p_req_gen == p_load_gen.load(Ordering::Acquire) {
+                                            let resume_pts = f64::from_bits(
+                                                p_last_presented.load(Ordering::Acquire),
+                                            )
+                                            .max(0.0);
+                                            p_cold.lock().last_error = SharedString::from(format!(
+                                                "MF audio decode error (0x{:08X}); switching to compat engine",
+                                                hr as u32
+                                            ));
+                                            *p_fallback.lock() = Some(MpvFallbackRequest {
+                                                generation: p_req_gen,
+                                                path: p_path.clone(),
+                                                position: resume_pts,
+                                                paused: p_hot.is_paused.load(Ordering::Acquire),
+                                            });
+                                            p_hot.has_media.store(false, Ordering::Release);
+                                            p_hot.cold_gen.fetch_add(1, Ordering::Release);
+                                            let _ = p_wake.try_send(WakeSignal::StateChanged);
+                                            p_pres_th.unpark();
+                                        }
+                                        break;
+                                    }
+                                } else {
+                                    consecutive_audio_errs = 0;
+                                    first_audio_err_at = None;
+                                }
+                                if p_feed.pcm_ring.len() > before {
                                     did_work = true;
                                 }
                             }
 
                             if !did_work {
-                                thread::park_timeout(Duration::from_millis(8));
+                                thread::park_timeout(Duration::from_millis(40));
                             }
                         }
                     })
@@ -3983,15 +4241,63 @@ fn video_decode_present_loop(
                 }
                 // GPU TDR / Sleep-Wake / Driver-Update Self-Healing!
                 if presenter.as_ref().is_none_or(|p| !p.is_device_healthy()) {
-                    let resume_at = hot.position();
+                    let resume_at =
+                        f64::from_bits(last_presented_pts.load(Ordering::Acquire)).max(0.0);
+                    let was_paused = hot.is_paused.load(Ordering::Acquire);
                     presenter = None;
-                    if let Ok(new_pres) = D3d11FlipPresenter::create(video_hwnd, false) {
-                        presenter = Some(new_pres);
-                        *video_load_req.lock() = Some(VideoLoadReq {
+                    let mut last_recreate_err = String::new();
+                    for attempt in 0..3 {
+                        if shutdown.load(Ordering::Acquire)
+                            || req.gen_id != load_gen.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        if attempt > 0 {
+                            thread::sleep(Duration::from_millis(120));
+                        }
+                        if shutdown.load(Ordering::Acquire)
+                            || req.gen_id != load_gen.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        match D3d11FlipPresenter::create(video_hwnd, false) {
+                            Ok(new_pres) => {
+                                presenter = Some(new_pres);
+                                break;
+                            }
+                            Err(e) => {
+                                last_recreate_err = e;
+                            }
+                        }
+                    }
+                    if presenter.is_some() {
+                        // Never overwrite a newer user `VideoLoadReq` that arrived during GPU recovery!
+                        let mut pending = video_load_req.lock();
+                        if req.gen_id == load_gen.load(Ordering::Acquire)
+                            && pending.is_none()
+                            && !shutdown.load(Ordering::Acquire)
+                        {
+                            *pending = Some(VideoLoadReq {
+                                path: req.path.clone(),
+                                start_secs: Some(resume_at),
+                                gen_id: req.gen_id,
+                            });
+                        }
+                    } else if req.gen_id == load_gen.load(Ordering::Acquire)
+                        && !shutdown.load(Ordering::Acquire)
+                    {
+                        cold.lock().last_error = SharedString::from(format!(
+                            "GPU device lost recovery failed: {last_recreate_err}"
+                        ));
+                        *mpv_fallback_req.lock() = Some(MpvFallbackRequest {
+                            generation: req.gen_id,
                             path: req.path.clone(),
-                            start_secs: Some(resume_at),
-                            gen_id: req.gen_id,
+                            position: resume_at,
+                            paused: was_paused,
                         });
+                        hot.has_media.store(false, Ordering::Release);
+                        hot.cold_gen.fetch_add(1, Ordering::Release);
+                        let _ = wake_tx.try_send(WakeSignal::StateChanged);
                     }
                     break;
                 }
@@ -4047,6 +4353,7 @@ fn video_decode_present_loop(
                     last_sample = Some(prev.sample.0);
                     if presented {
                         rendered_frames.fetch_add(1, Ordering::Release);
+                        last_presented_pts.store(prev.pts_secs.to_bits(), Ordering::Release);
                     }
                     if prev.is_settle {
                         #[cfg(test)]
@@ -4064,17 +4371,21 @@ fn video_decode_present_loop(
                 if let Some(cmd) = step_cmd.lock().take() {
                     match cmd {
                         VideoStepCmd::NextFrame => {
-                            let target_ep = active_video_epoch.load(Ordering::Acquire);
                             let deadline = Instant::now() + Duration::from_millis(120);
                             let mut stepped: Option<(IMFSample, i64)> = None;
+                            let mut hit_eof = false;
                             while Instant::now() < deadline {
-                                if let Some(msg) = video_ring.try_pop() {
+                                if let Some(msg) =
+                                    pop_active_video_msg(&video_ring, &active_video_epoch)
+                                {
                                     if let Some(ref pth) = prod_th_handle {
                                         pth.unpark();
                                     }
-                                    if msg.epoch == target_ep
-                                        && let Some(s) = msg.sample
-                                    {
+                                    if msg.is_eof && msg.sample.is_none() {
+                                        hit_eof = true;
+                                        break;
+                                    }
+                                    if let Some(s) = msg.sample {
                                         if msg.src_w != stream.src_w || msg.src_h != stream.src_h {
                                             stream.src_w = msg.src_w;
                                             stream.src_h = msg.src_h;
@@ -4090,10 +4401,18 @@ fn video_decode_present_loop(
                                     thread::park_timeout(Duration::from_millis(3));
                                 }
                             }
-                            if let Some((s, ts)) = stepped {
-                                let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &s, hq, 0);
-                                rendered_frames.fetch_add(1, Ordering::Relaxed);
+                            if hit_eof {
+                                hot.eof_reached.store(true, Ordering::Release);
+                                hot.eof_count.fetch_add(1, Ordering::Release);
+                                hot.is_paused.store(true, Ordering::Release);
+                                set_display_keep_awake(false);
+                                let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                            } else if let Some((s, ts)) = stepped {
                                 let pts_s = (ts.max(0) as f64) * 1e-7;
+                                if pres.blit_and_present(hwnd_ptr, &mut stream, &s, hq, 0) {
+                                    rendered_frames.fetch_add(1, Ordering::Relaxed);
+                                    last_presented_pts.store(pts_s.to_bits(), Ordering::Release);
+                                }
                                 last_valid_video_pts = pts_s;
                                 hot.position_bits.store(pts_s.to_bits(), Ordering::Relaxed);
                                 master_clock.reset_to(pts_s);
@@ -4137,7 +4456,7 @@ fn video_decode_present_loop(
                     {
                         let _ = pres.blit_and_present(hwnd_ptr, &mut stream, s, hq, 0);
                     }
-                    thread::park_timeout(Duration::from_millis(20));
+                    thread::park_timeout(Duration::from_millis(100));
                     continue;
                 }
                 if prev_paused {
@@ -4146,21 +4465,16 @@ fn video_decode_present_loop(
                     silent_wall_origin = Instant::now();
                 }
 
-                // 4. Pop next pre-decoded zero-copy VRAM frame from lock-free `SpscRing` (`0` SMB / `0` decode!)
+                // 4. Pop next pre-decoded zero-copy VRAM frame using epoch-safe `pop_active_video_msg`
+                //    (NEVER discards pre-buffered frames or EOF messages from an upcoming unpublished epoch!)
                 let cur_v_ep = active_video_epoch.load(Ordering::Acquire);
-                let mut popped: Option<DecodedVideoMsg> = None;
-                while let Some(msg) = video_ring.try_pop() {
-                    if msg.epoch == cur_v_ep {
-                        popped = Some(msg);
-                        break;
-                    }
-                }
+                let popped = pop_active_video_msg(&video_ring, &active_video_epoch);
                 if let Some(ref pth) = prod_th_handle {
                     pth.unpark();
                 }
 
                 let Some(msg) = popped else {
-                    thread::park_timeout(Duration::from_millis(2));
+                    thread::park_timeout(Duration::from_millis(8));
                     continue;
                 };
 
@@ -4210,22 +4524,31 @@ fn video_decode_present_loop(
                         break;
                     }
                     if hot.is_paused.load(Ordering::Acquire) {
-                        let _ = pres.blit_and_present(hwnd_ptr, &mut stream, &sample, hq, 0);
+                        if pres.blit_and_present(hwnd_ptr, &mut stream, &sample, hq, 0) {
+                            last_presented_pts.store(frame_pts.to_bits(), Ordering::Release);
+                        }
                         last_sample = Some(sample.clone());
                         skip_present = true;
                         break;
                     }
 
                     let speed = hot.speed().clamp(0.20, 8.0);
-                    let ref_clock = if master_clock.has_audio.load(Ordering::Acquire)
+                    let hw_audio_now = master_clock.has_audio.load(Ordering::Acquire)
                         && master_clock.hw_active.load(Ordering::Acquire)
-                        && !hot.current_ao_is_null.load(Ordering::Acquire)
-                    {
+                        && !hot.current_ao_is_null.load(Ordering::Acquire);
+                    let ref_clock = if hw_audio_now {
+                        was_hw_audio_active = true;
                         let c = master_clock.current_secs(speed, false);
                         silent_base_pts = c;
                         silent_wall_origin = Instant::now();
                         c
                     } else {
+                        if was_hw_audio_active {
+                            // Audio EOF clock handover: adopt the exact final audio anchor once!
+                            was_hw_audio_active = false;
+                            silent_base_pts = master_clock.current_secs(speed, true);
+                            silent_wall_origin = Instant::now();
+                        }
                         silent_base_pts + silent_wall_origin.elapsed().as_secs_f64() * speed
                     };
 
@@ -4273,6 +4596,7 @@ fn video_decode_present_loop(
 
                 if pres.blit_and_present(hwnd_ptr, &mut stream, &sample, hq, 0) {
                     rendered_frames.fetch_add(1, Ordering::Relaxed);
+                    last_presented_pts.store(frame_pts.to_bits(), Ordering::Release);
                 }
                 post_seek_grace_frames = post_seek_grace_frames.saturating_sub(1);
                 hot.position_bits
@@ -4317,6 +4641,11 @@ fn video_decode_present_loop(
                 }
             }
         }
+        // Explicitly drop D3D11 Presenter & swapchain BEFORE signaling `presenter_released`
+        // and waking the UI thread so retired hosts are reclaimed promptly even when idle!
+        drop(presenter);
+        presenter_released.store(true, Ordering::Release);
+        let _ = wake_tx.try_send(WakeSignal::StateChanged);
     }
 }
 
@@ -4697,7 +5026,7 @@ mod tests {
         let seek_ok = stream
             .reader
             .as_ref()
-            .is_some_and(|r| seek_mf_reader_all_hns(r, 5_000_000));
+            .is_some_and(|r| seek_mf_reader_all_hns(r, 5_000_000).is_ok());
         let decoded = read_next_video_sample(&mut stream);
         let seek_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(

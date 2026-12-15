@@ -22,6 +22,14 @@ mod platform {
 
     pub fn spawn_warm_d3d11_video_silicon() {}
 
+    #[derive(Clone, Debug)]
+    pub struct MpvFallbackRequest {
+        pub generation: u64,
+        pub path: String,
+        pub position: f64,
+        pub paused: bool,
+    }
+
     pub struct RustVideoEngine {
         pub hot: Arc<HotPlaybackState>,
     }
@@ -40,6 +48,11 @@ mod platform {
         #[must_use]
         pub fn can_play_pure_rust_with_config(_path: &str, _hdmi_passthrough: bool) -> bool {
             false
+        }
+
+        #[must_use]
+        pub fn take_mpv_fallback_request(&self) -> Option<MpvFallbackRequest> {
+            None
         }
 
         #[must_use]
@@ -139,6 +152,17 @@ mod platform {
             false
         }
         pub fn refresh_detailed_stats(&self, _snap: &mut PlaybackSnapshot) {}
+        #[must_use]
+        pub fn active_subtitle_is_bitmap(&self) -> bool {
+            false
+        }
+        #[must_use]
+        pub fn is_presenter_released(&self) -> bool {
+            true
+        }
+        pub fn shutdown_and_wait_for_presenter(&self) -> bool {
+            true
+        }
         pub fn release_swapchain_bounded(&mut self) {}
     }
 }

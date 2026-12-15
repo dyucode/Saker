@@ -843,20 +843,24 @@ pub fn compute_auto_letterbox_subtitle(
     } else {
         16.0 / 9.0
     };
-    // True cropped widescreen (e.g. 3840x1600 on 16:9) has exact geometric letterbox bar;
-    // UHD Blu-ray 3840x2160 often bakes 2.39:1 bars (~12.5% bottom bar) into the 16:9 frame.
-    let bar_frac = if vid_ar > win_ar + 0.05 {
-        ((1.0 - win_ar / vid_ar) * 0.5).clamp(0.08, 0.22)
-    } else {
-        0.125
-    };
+    // Only shift subtitles into the lower letterbox bar when the video aspect ratio genuinely
+    // exceeds the host viewport aspect ratio (e.g. 2.39:1 video on a 16:9 viewport).
+    // On full-frame 16:9 content or 21:9 ultrawide monitors with no geometric black bars, keep
+    // subtitles safely inside the active picture instead of pushing PGS off-screen.
+    let has_geometric_letterbox = vid_ar > win_ar + 0.05;
+    if !has_geometric_letterbox {
+        return if is_bitmap_sub {
+            (0.80, 100, 16)
+        } else {
+            (0.85, 98, 20)
+        };
+    }
+
+    let bar_frac = ((1.0 - win_ar / vid_ar) * 0.5).clamp(0.06, 0.25);
     if is_bitmap_sub {
-        // Visually verified on 4K UHD Blu-ray PGS (Batman v Superman 2160p):
-        // `sub-scale=0.62, sub-pos=113` drops authored PGS bitmaps out of the active picture
-        // and centers 1–2 lines cleanly inside the bottom 12.5% black bar.
         let auto_scale = ((bar_frac * 0.68) / 0.135).clamp(0.50, 0.72);
         let rounded_scale = (auto_scale * 50.0).round() / 50.0;
-        let auto_pos = (100.0 + bar_frac * 104.0).round().clamp(108.0, 120.0) as i32;
+        let auto_pos = (100.0 + bar_frac * 104.0).round().clamp(106.0, 120.0) as i32;
         (rounded_scale, auto_pos, 8)
     } else {
         // Two CJK lines at `sub-font-size=38, sub-scale=1.0` occupy ~13.5% of 720p virtual height.
@@ -2599,9 +2603,9 @@ impl MediaBackend {
     }
 
     #[must_use]
-    pub fn take_mpv_fallback_path(&self) -> Option<String> {
+    pub fn take_mpv_fallback_request(&self) -> Option<crate::rust_video::MpvFallbackRequest> {
         match self {
-            Self::RustVideo(e) => e.take_mpv_fallback_path(),
+            Self::RustVideo(e) => e.take_mpv_fallback_request(),
             Self::Mpv(_) | Self::RustAudio(_) => None,
         }
     }
@@ -2919,7 +2923,8 @@ impl MediaBackend {
     pub fn active_subtitle_is_bitmap(&self) -> bool {
         match self {
             Self::Mpv(e) => e.active_subtitle_is_bitmap(),
-            _ => false,
+            Self::RustVideo(e) => e.active_subtitle_is_bitmap(),
+            Self::RustAudio(_) => false,
         }
     }
 
@@ -3886,30 +3891,38 @@ mod tests {
 
     #[test]
     fn test_auto_letterbox_subtitle_fits_two_lines_in_black_bar() -> Result<(), &'static str> {
-        // 1. 2.39:1 cropped widescreen (3840x1600) on 16:9 (1920x1080) -> bottom bar ~12.9%
+        // 1. 2.39:1 cropped widescreen (3840x1600) on 16:9 (1920x1080) -> real geometric bottom bar ~13.3%
         let (scale_wide, pos_wide, margin_wide) =
             compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 1600, false);
-        if !(0.60..=0.74).contains(&scale_wide) || pos_wide != 100 || margin_wide != 8 {
+        if !(0.60..=0.76).contains(&scale_wide) || pos_wide != 100 || margin_wide != 8 {
             return Err(
                 "2.39:1 widescreen text auto subtitle scale should fit 2 lines inside black bar",
             );
         }
-        // 2. 16:9 UHD Blu-ray with baked-in black bars (3840x2160) on 16:9 -> bottom bar ~12.5%
-        let (scale_bd, pos_bd, margin_bd) =
-            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 2160, false);
-        if !(0.60..=0.72).contains(&scale_bd) || pos_bd != 100 || margin_bd != 8 {
-            return Err(
-                "UHD Blu-ray 16:9 text auto subtitle scale should fit 2 lines inside black bar",
-            );
-        }
-        // 3. 4K UHD Blu-ray PGS bitmap subtitle (authored inside video at ~84% when sub-pos=100)
-        let (scale_pgs, pos_pgs, margin_pgs) =
-            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 2160, true);
-        if !(0.58..=0.68).contains(&scale_pgs) || !(111..=115).contains(&pos_pgs) || margin_pgs != 8
+        // 2. 2.39:1 cropped widescreen PGS on 16:9 -> shifts cleanly into the real geometric black bar
+        let (scale_pgs_wide, pos_pgs_wide, margin_pgs_wide) =
+            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 1600, true);
+        if !(0.58..=0.72).contains(&scale_pgs_wide)
+            || !(110..=118).contains(&pos_pgs_wide)
+            || margin_pgs_wide != 8
         {
             return Err(
-                "UHD Blu-ray PGS bitmap subtitle must shift down (sub-pos ~113) and scale (~0.62) into black bar",
+                "2.39:1 widescreen PGS bitmap subtitle should shift cleanly into the real black bar",
             );
+        }
+        // 3. Full-frame 16:9 video (3840x2160) on 16:9 viewport -> NO fake letterbox shift!
+        let (scale_full, pos_full, margin_full) =
+            compute_auto_letterbox_subtitle(1920.0, 1080.0, 3840, 2160, true);
+        if pos_full != 100 || scale_full < 0.75 || margin_full < 12 {
+            return Err(
+                "Full-frame 16:9 PGS subtitle must stay safely inside the picture (pos=100)",
+            );
+        }
+        // 4. 2.40:1 video on 21:9 ultrawide (3440x1440) -> NO fake letterbox shift!
+        let (_scale_uw, pos_uw, _) =
+            compute_auto_letterbox_subtitle(3440.0, 1440.0, 3840, 1600, true);
+        if pos_uw != 100 {
+            return Err("2.40:1 video on 21:9 ultrawide has no letterbox and must keep pos=100");
         }
         if !is_bitmap_subtitle_codec("hdmv_pgs_subtitle")
             || is_bitmap_subtitle_codec("subrip")
