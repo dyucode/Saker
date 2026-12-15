@@ -5,6 +5,7 @@
 <br/>
 
 [![Latest Release](https://img.shields.io/github/v/release/dyucode/Saker?style=for-the-badge&color=f59e0b&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/dyucode/Saker/releases/latest)
+[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-%E5%85%8D%E8%B4%B9%E4%B8%8B%E8%BD%BD-0078d4?style=for-the-badge&logo=microsoftstore&logoColor=white)](https://apps.microsoft.com/detail/9nh790wzfmj3)
 [![Downloads](https://img.shields.io/github/downloads/dyucode/Saker/total?style=for-the-badge&color=10b981&label=%E6%80%BB%E4%B8%8B%E8%BD%BD)](https://github.com/dyucode/Saker/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/dyucode/Saker/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/dyucode/Saker/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/%E5%86%85%E6%A0%B8-Pure%20Rust-ea580c?style=for-the-badge&logo=rust&logoColor=white)](../Cargo.toml)
@@ -16,6 +17,8 @@
 
 <br/>
 
+<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="../assets/readme/cta-msstore-zh.svg" height="46" alt="从 Microsoft Store 商店下载"/></a>
+&nbsp;&nbsp;
 <a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe"><img src="../assets/readme/cta-installer.svg" height="46" alt="下载 Windows x64 安装包"/></a>
 &nbsp;&nbsp;
 <a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Portable-1.5.1-x64.zip"><img src="../assets/readme/cta-portable.svg" height="46" alt="下载便携版 ZIP"/></a>
@@ -98,6 +101,7 @@
 
 | 安装包 | 适用场景 | 下载链接 |
 | :--- | :--- | :--- |
+| **Microsoft Store 微软商店（免费）** | 一键安全安装，微软商店自动更新 | [**前往 Microsoft Store 获取 Saker Player**](https://apps.microsoft.com/detail/9nh790wzfmj3) |
 | **标准安装包（`.exe`）** | 桌面安装，自动关联常见音视频格式 | [**Saker-Setup-1.5.1-x64.exe**](https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe) |
 | **免安装便携版（`.zip`）** | 解压即用，零注册表残留 | [**Saker-Portable-1.5.1-x64.zip**](https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Portable-1.5.1-x64.zip) |
 | **校验文件** | SHA-256 完整性校验 | [**SHA256SUMS.txt**](https://github.com/dyucode/Saker/releases/download/v1.5.1/SHA256SUMS.txt) |

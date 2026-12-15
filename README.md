@@ -5,6 +5,7 @@
 <br/>
 
 [![Latest Release](https://img.shields.io/github/v/release/dyucode/Saker?style=for-the-badge&color=f59e0b&label=Release)](https://github.com/dyucode/Saker/releases/latest)
+[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-Free-0078d4?style=for-the-badge&logo=microsoftstore&logoColor=white)](https://apps.microsoft.com/detail/9nh790wzfmj3)
 [![Downloads](https://img.shields.io/github/downloads/dyucode/Saker/total?style=for-the-badge&color=10b981&label=Downloads)](https://github.com/dyucode/Saker/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/dyucode/Saker/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/dyucode/Saker/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Core-Pure%20Rust-ea580c?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
@@ -16,6 +17,8 @@
 
 <br/>
 
+<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="assets/readme/cta-msstore-en.svg" height="46" alt="Get it from Microsoft Store"/></a>
+&nbsp;&nbsp;
 <a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe"><img src="assets/readme/cta-installer.svg" height="46" alt="Download Windows x64 Installer"/></a>
 &nbsp;&nbsp;
 <a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Portable-1.5.1-x64.zip"><img src="assets/readme/cta-portable.svg" height="46" alt="Download Portable ZIP"/></a>
@@ -98,6 +101,7 @@ Video decoding & presentation (Media Foundation + Direct3D 11 DirectComposition,
 
 | Package | Best For | Download |
 | :--- | :--- | :--- |
+| **Microsoft Store (Free)** | 1-click sandboxed install & automatic Store updates | [**Get Saker Player on Microsoft Store**](https://apps.microsoft.com/detail/9nh790wzfmj3) |
 | **Windows Installer (`.exe`)** | Desktop install with Start Menu & file associations | [**Saker-Setup-1.5.1-x64.exe**](https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe) |
 | **Portable Archive (`.zip`)** | Zero-registry portable run from any folder or USB | [**Saker-Portable-1.5.1-x64.zip**](https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Portable-1.5.1-x64.zip) |
 | **Checksums** | SHA-256 verification | [**SHA256SUMS.txt**](https://github.com/dyucode/Saker/releases/download/v1.5.1/SHA256SUMS.txt) |
