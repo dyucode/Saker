@@ -1,0 +1,277 @@
+/* Saker Linux — GNOME Darkroom × Precision Instrument */
+
+window.saker-window {
+  background-color: #090A0E;
+  color: #F3F4F6;
+}
+
+.welcome-canvas {
+  background-color: #090A0E;
+}
+
+.welcome-header {
+  background: transparent;
+  box-shadow: none;
+  border-bottom: none;
+}
+
+.welcome-kicker {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 1.4px;
+  color: #8B949E;
+}
+
+.welcome-title {
+  font-size: 30px;
+  font-weight: 600;
+  color: #F8FAFC;
+}
+
+.welcome-meta {
+  font-size: 13px;
+  color: #9CA3AF;
+  font-variant-numeric: tabular-nums;
+}
+
+.continue-card {
+  background-color: #11131A;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 12px;
+  padding: 20px 22px;
+}
+
+.amber-progress trough {
+  min-height: 3px;
+  background-color: rgba(255, 255, 255, 0.14);
+  border-radius: 2px;
+}
+
+.amber-progress progress {
+  min-height: 3px;
+  background-color: #FFB547;
+  border-radius: 2px;
+}
+
+.saker-cta {
+  background-color: #FFB547;
+  color: #140D00;
+  font-weight: 600;
+  border-radius: 8px;
+  padding: 8px 18px;
+}
+
+.saker-cta:hover {
+  background-color: #FFC366;
+}
+
+.saker-secondary-btn {
+  background-color: rgba(255, 255, 255, 0.07);
+  color: #F3F4F6;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 8px;
+  padding: 8px 16px;
+}
+
+.saker-secondary-btn:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+.recent-row {
+  background: transparent;
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.recent-row:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+/* Pure black Cinema background — zero wallpaper bleed */
+.cinema-root {
+  background-color: #000000;
+}
+
+/* Floating top HeaderBar over live video */
+.cinema-header {
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.0) 100%);
+  box-shadow: none;
+  border: none;
+  color: #F8FAFC;
+  transition: opacity 150ms ease;
+}
+
+.cinema-header button {
+  color: #F3F4F6;
+}
+
+.cinema-header.hidden-chrome {
+  opacity: 0;
+}
+
+/* Floating bottom OSC over live video */
+.cinema-osc {
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.86) 0%, rgba(0, 0, 0, 0.36) 62%, rgba(0, 0, 0, 0.0) 100%);
+  padding: 26px 22px 14px 22px;
+  transition: opacity 150ms ease;
+}
+
+.cinema-osc.hidden-chrome {
+  opacity: 0;
+}
+
+.osc-btn {
+  background: transparent;
+  color: #F3F4F6;
+  border: none;
+  box-shadow: none;
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 7px;
+  padding: 4px 8px;
+}
+
+.osc-btn:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+.osc-btn.active-amber {
+  color: #FFB547;
+}
+
+.time-label {
+  font-size: 12px;
+  color: rgba(243, 244, 246, 0.88);
+  font-variant-numeric: tabular-nums;
+}
+
+.time-label-dim {
+  font-size: 12px;
+  color: rgba(243, 244, 246, 0.56);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The Saker Line — amber hairline progress slider */
+scale.saker-seek {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+scale.saker-seek trough {
+  min-height: 3px;
+  background-color: rgba(255, 255, 255, 0.24);
+  border-radius: 2px;
+}
+
+scale.saker-seek:hover trough {
+  min-height: 5px;
+}
+
+scale.saker-seek highlight {
+  background-color: #FFB547;
+  border-radius: 2px;
+}
+
+scale.saker-seek slider {
+  min-width: 12px;
+  min-height: 12px;
+  margin: -5px;
+  border-radius: 999px;
+  background-color: #FFB547;
+  box-shadow: 0 0 0 3px rgba(255, 181, 71, 0.25);
+}
+
+scale.saker-vol trough {
+  min-height: 3px;
+  background-color: rgba(255, 255, 255, 0.24);
+}
+
+scale.saker-vol highlight {
+  background-color: #F3F4F6;
+}
+
+scale.saker-vol slider {
+  min-width: 10px;
+  min-height: 10px;
+  margin: -4px;
+  border-radius: 999px;
+  background-color: #F3F4F6;
+}
+
+/* Floating Stats for Nerds overlay — true alpha over video */
+.stats-hud {
+  background-color: rgba(10, 12, 16, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  padding: 14px 18px;
+  margin-top: 56px;
+  margin-left: 20px;
+  font-family: monospace;
+  font-size: 12px;
+  color: #F3F4F6;
+}
+
+.stats-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  color: #FFB547;
+  margin-bottom: 6px;
+}
+
+.stats-body {
+  font-family: monospace;
+  font-size: 12px;
+  color: #E5E7EB;
+  line-height: 1.5;
+}
+
+/* 2.5s calm white whisper format badge */
+.whisper-badge {
+  background-color: rgba(0, 0, 0, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 6px;
+  padding: 5px 11px;
+  margin-top: 56px;
+  margin-right: 20px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.9px;
+  color: #FFFFFF;
+}
+
+/* Music Listening Stage overlay */
+.music-stage {
+  background: radial-gradient(circle at 50% 42%, rgba(255, 181, 71, 0.10), #090A0E 68%);
+}
+
+.music-disc-card {
+  background-color: #12151E;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 10px;
+  min-width: 210px;
+  min-height: 210px;
+}
+
+.music-track-title {
+  font-size: 26px;
+  font-weight: 600;
+  color: #F8FAFC;
+}
+
+.music-track-sub {
+  font-size: 13px;
+  color: #9CA3AF;
+}
+
+.saker-subtitle {
+  color: #ffffff;
+  font-size: 24px;
+  font-weight: 600;
+  padding: 6px 16px;
+  border-radius: 8px;
+  background-color: rgba(0, 0, 0, 0.52);
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.92);
+  margin-left: 32px;
+  margin-right: 32px;
+}

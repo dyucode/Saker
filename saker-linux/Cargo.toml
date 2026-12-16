@@ -1,0 +1,29 @@
+[package]
+name = "saker-linux"
+version = "1.5.2"
+edition = "2024"
+rust-version = "1.88"
+description = "Saker — Native Linux/Jetson GTK4 + libadwaita + libmpv OpenGL/EGL Media Player"
+license = "GPL-3.0"
+
+[[bin]]
+name = "saker"
+path = "src/main.rs"
+
+[dependencies]
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-video = "0.23"
+gtk4 = { version = "0.9", features = ["v4_12"] }
+libadwaita = { version = "0.7", features = ["v1_5"] }
+libc = "0.2"
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
