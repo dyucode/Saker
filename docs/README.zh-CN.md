@@ -7,7 +7,7 @@
 **为 Apple Silicon 开发的影音播放器。**<br>
 Swift 和 AppKit 构建界面，Rust 与 CoreAudio 处理音乐，libmpv 播放视频。
 
-[项目主页](https://github.com/dyucode/Saker) · [构建与测试](https://github.com/dyucode/Saker/actions/workflows/ci.yml?query=branch%3Amacos-native) · [English](../README.md)
+[Windows](https://github.com/dyucode/Saker/blob/main/docs/README.zh-CN.md) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · **macOS**（当前分支） · [构建与测试](https://github.com/dyucode/Saker/actions/workflows/ci.yml?query=branch%3Amacos-native) · [English](../README.md)
 
 </div>
 

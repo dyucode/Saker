@@ -7,7 +7,7 @@
 **A native Apple Silicon player in development.**<br>
 Swift and AppKit for the window. Rust and CoreAudio for music. libmpv for video.
 
-[Main project](https://github.com/dyucode/Saker) · [Builds and tests](https://github.com/dyucode/Saker/actions/workflows/ci.yml?query=branch%3Amacos-native) · [简体中文](docs/README.zh-CN.md)
+[Windows](https://github.com/dyucode/Saker) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · **macOS** (this branch) · [Builds and tests](https://github.com/dyucode/Saker/actions/workflows/ci.yml?query=branch%3Amacos-native) · [简体中文](docs/README.zh-CN.md)
 
 </div>
 
