@@ -11,17 +11,19 @@
 [![Rust](https://img.shields.io/badge/%E5%86%85%E6%A0%B8-Pure%20Rust-ea580c?style=for-the-badge&logo=rust&logoColor=white)](../Cargo.toml)
 [![License](https://img.shields.io/github/license/dyucode/Saker?style=for-the-badge&color=3b82f6)](../LICENSE)
 
-### **开源纯 Rust 内核 · Windows 8K HDR 影院与发烧级无损音乐播放器**
+### **开源纯 Rust 内核 · 8K HDR 影院与发烧级无损音乐播放器 · Windows / Linux · Jetson / macOS**
 
 **不吃配置（低配 4 核流畅）· 8K60 硬解 · HDR10 / HLG / 杜比视界 · 杜比全景声 / DTS:X 直通 · 零广告 · 零遥测**
 
 <br/>
 
-<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="../assets/readme/cta-msstore-zh.svg" height="46" alt="从 Microsoft Store 商店下载"/></a>
-&nbsp;&nbsp;
-<a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe"><img src="../assets/readme/cta-installer.svg" height="46" alt="下载 Windows x64 安装包"/></a>
+#### 选择你的平台
 
-[全部版本与校验](https://github.com/dyucode/Saker/releases/latest) · [English README](../README.md) · [播放验收矩阵](PLAYBACK-QA.md) · [路线图](ROADMAP.md) · [Apple Silicon 开发分支](https://github.com/dyucode/Saker/tree/macos-native)
+<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="../assets/readme/platform-windows.svg" width="32%" alt="Saker Windows 版 — 稳定版 — 微软商店下载"/></a>
+<a href="https://github.com/dyucode/Saker/tree/linux"><img src="../assets/readme/platform-linux.svg" width="32%" alt="Saker Linux · Jetson 版 — 稳定版 ARM64 — 下载 .deb"/></a>
+<a href="https://github.com/dyucode/Saker/tree/macos-native"><img src="../assets/readme/platform-macos.svg" width="32%" alt="Saker macOS 版 — 开发中"/></a>
+
+**Windows**（当前分支） · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [全部版本](https://github.com/dyucode/Saker/releases) · [English README](../README.md) · [路线图](ROADMAP.md)
 
 </div>
 
@@ -93,6 +95,23 @@
 
 ---
 
+## 各平台一览
+
+每个平台都有自己的原生界面和独立分支，在各自系统上都是原生体验。
+
+| | **Windows** | **Linux · NVIDIA Jetson** | **macOS** |
+| :--- | :--- | :--- | :--- |
+| **状态** | 稳定版 · 微软商店 | 稳定版 · ARM64 `.deb` | 开发中 |
+| **分支** | [`main`](https://github.com/dyucode/Saker/tree/main) | [`linux`](https://github.com/dyucode/Saker/tree/linux) | [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) |
+| **界面** | Rust + GPUI | Rust + GTK4 / libadwaita | Swift + AppKit |
+| **硬件解码** | D3D11VA · 最高 8K60 | NVDEC（`nvv4l2decoder`）· 4K60 | VideoToolbox（经 libmpv） |
+| **渲染** | D3D11 DirectComposition | NV12 双纹理 OpenGL | libmpv 视频视图 |
+| **音频** | 纯 Rust WASAPI · 全景声 / DTS:X 直通 | GStreamer / PipeWire · libmpv | Rust + CoreAudio |
+| **兼容引擎** | libmpv | libmpv（RMVB、WMV、FLV、AVI…） | — |
+| **安装方式** | [微软商店](https://apps.microsoft.com/detail/9nh790wzfmj3) · [安装包 / 便携版](https://github.com/dyucode/Saker/releases/latest) | [`.deb` 安装包](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) | 源码构建（macOS 13+） |
+
+---
+
 ## 下载与快速上手
 
 ### Windows x64（推荐 — v1.5.1）
@@ -125,6 +144,20 @@ cargo run --release
 详见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
 
 </details>
+
+### Linux · NVIDIA Jetson（ARM64）
+
+已在 Jetson Orin Nano Super（Ubuntu 24.04 / JetPack 7）实机验证。从 [Linux 版本页](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) 下载最新的 `saker_*_arm64.deb`，然后执行：
+
+```bash
+sudo apt install ./saker_*_arm64.deb
+```
+
+源码、实测数据与构建说明见 [`linux`](https://github.com/dyucode/Saker/tree/linux) 分支。
+
+### macOS（Apple Silicon）
+
+原生 Swift + AppKit 版本正在 [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) 分支开发中。
 
 ---
 

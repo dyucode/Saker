@@ -1,6 +1,6 @@
 # What we’re working on · 开发路线
 
-[Stable downloads](https://github.com/dyucode/Saker/releases/latest) · [Windows development](https://github.com/dyucode/Saker/tree/main) · [Apple Silicon development](https://github.com/dyucode/Saker/tree/macos-native)
+[Stable downloads](https://github.com/dyucode/Saker/releases/latest) · [Windows development](https://github.com/dyucode/Saker/tree/main) · [Linux · Jetson development](https://github.com/dyucode/Saker/tree/linux) · [Apple Silicon development](https://github.com/dyucode/Saker/tree/macos-native)
 
 ## Now · 回到上次离开的那一秒
 
@@ -17,6 +17,12 @@ The Windows development branch remembers track choices and subtitle timing for t
 Compare the same scenes on integrated graphics and discrete GPUs. Record time to first frame, seek error, stalls and dropped frames separately. Verify Windows ARM64 and the native Apple Silicon app on their own hardware.
 
 用同一批片源比较核显和独显。首帧耗时、跳转误差、卡顿和丢帧分别记录。Windows ARM64 和原生 Mac 版分别验收。
+
+## Later · 一个仓库，三个平台
+
+Today each platform lives on its own branch (`main`, `linux`, `macos-native`). Once the shared Rust playback core is extracted and the Mac edition is stable, we plan to merge them into a single branch with `platforms/windows`, `platforms/linux` and `platforms/macos` folders on top of one `core/`.
+
+目前三个平台分别在独立分支开发。等共享的 Rust 播放内核抽离完成、Mac 版稳定后，计划合并为单一分支：一个 `core/`，加上 `platforms/windows`、`platforms/linux`、`platforms/macos` 三个目录。
 
 ## Help us choose · 参与决定优先级
 

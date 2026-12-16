@@ -17,11 +17,13 @@
 
 <br/>
 
-<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="assets/readme/cta-msstore-en.svg" height="46" alt="Get it from Microsoft Store"/></a>
-&nbsp;&nbsp;
-<a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe"><img src="assets/readme/cta-installer.svg" height="46" alt="Download Windows x64 Installer"/></a>
+#### Choose your platform
 
-[All Releases & Checksums](https://github.com/dyucode/Saker/releases/latest) · [简体中文说明](docs/README.zh-CN.md) · [Playback QA Matrix](docs/PLAYBACK-QA.md) · [Roadmap](docs/ROADMAP.md) · [Apple Silicon Branch](https://github.com/dyucode/Saker/tree/macos-native)
+<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="assets/readme/platform-windows.svg" width="32%" alt="Saker for Windows — Stable — Get it on Microsoft Store"/></a>
+<a href="https://github.com/dyucode/Saker/tree/linux"><img src="assets/readme/platform-linux.svg" width="32%" alt="Saker for Linux · NVIDIA Jetson — Stable ARM64 — Download .deb package"/></a>
+<a href="https://github.com/dyucode/Saker/tree/macos-native"><img src="assets/readme/platform-macos.svg" width="32%" alt="Saker for macOS — In development — Follow development"/></a>
+
+**Windows** (this branch) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [All Releases](https://github.com/dyucode/Saker/releases) · [简体中文](docs/README.zh-CN.md) · [Roadmap](docs/ROADMAP.md)
 
 </div>
 
@@ -93,6 +95,24 @@ Video decoding & presentation (Media Foundation + Direct3D 11 DirectComposition,
 
 ---
 
+## Platforms at a Glance
+
+Each platform has its own native front end and its own branch, so every build feels at home on its OS.
+
+| | **Windows** | **Linux · NVIDIA Jetson** | **macOS** |
+| :--- | :--- | :--- | :--- |
+| **Status** | Stable · Microsoft Store | Stable · ARM64 `.deb` | In development |
+| **Branch** | [`main`](https://github.com/dyucode/Saker/tree/main) | [`linux`](https://github.com/dyucode/Saker/tree/linux) | [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) |
+| **Interface** | Rust + GPUI | Rust + GTK4 / libadwaita | Swift + AppKit |
+| **Hardware decode** | D3D11VA · up to 8K60 | NVDEC (`nvv4l2decoder`) · 4K60 | VideoToolbox (via libmpv) |
+| **Rendering** | D3D11 DirectComposition | NV12 dual-texture OpenGL | libmpv video view |
+| **Audio** | Pure-Rust WASAPI · Atmos / DTS:X passthrough | GStreamer / PipeWire · libmpv | Rust + CoreAudio |
+| **Fallback engine** | libmpv | libmpv (RMVB, WMV, FLV, AVI…) | — |
+| **Install** | [Microsoft Store](https://apps.microsoft.com/detail/9nh790wzfmj3) · [Installer / Portable](https://github.com/dyucode/Saker/releases/latest) | [`.deb` package](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) | Build from source (macOS 13+) |
+| **CI** | [![CI](https://img.shields.io/github/actions/workflow/status/dyucode/Saker/ci.yml?branch=main&label=main)](https://github.com/dyucode/Saker/actions/workflows/ci.yml?query=branch%3Amain) | [![CI](https://img.shields.io/github/actions/workflow/status/dyucode/Saker/linux-ci.yml?branch=linux&label=linux)](https://github.com/dyucode/Saker/actions/workflows/linux-ci.yml?query=branch%3Alinux) | [![CI](https://img.shields.io/github/actions/workflow/status/dyucode/Saker/ci.yml?branch=macos-native&label=macos-native)](https://github.com/dyucode/Saker/actions/workflows/ci.yml?query=branch%3Amacos-native) |
+
+---
+
 ## Installation & Quick Start
 
 ### Windows x64 (Recommended — v1.5.1)
@@ -126,6 +146,20 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for full toolchain, shader precompilation
 
 </details>
 
+### Linux · NVIDIA Jetson (ARM64)
+
+Tested on Jetson Orin Nano Super with Ubuntu 24.04 / JetPack 7. Download the latest `saker_*_arm64.deb` from the [Linux releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true), then:
+
+```bash
+sudo apt install ./saker_*_arm64.deb
+```
+
+Source code, benchmarks, and build instructions live on the [`linux`](https://github.com/dyucode/Saker/tree/linux) branch.
+
+### macOS (Apple Silicon)
+
+The native Swift + AppKit edition is in active development on the [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) branch.
+
 ---
 
 ## FAQ & Comparison
@@ -134,8 +168,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for full toolchain, shader precompilation
   * Unlike **PotPlayer** (closed-source, adware-bundled installer on some mirrors), Saker is **100% open-source GPL-3.0** with zero ads or telemetry.
   * Unlike **VLC** (dated cross-platform UI), Saker delivers a **native modern darkroom UI** inspired by IINA & Apple Music with automatic Blu-ray PGS black-bar subtitle placement and cross-episode track memory.
   * Unlike stock **mpv / mpv.net**, Saker adds a **Pure-Rust Hi-Fi audio kernel** (32-tap Kaiser-Sinc, 64-bit 10-band PEQ + AutoEQ `.txt`, Bauer Crossfeed, DSD256, bilingual `.lrc` lyrics) and Direct3D 11 DirectComposition zero-copy video.
-* **What about macOS (Apple Silicon) & Windows ARM64?**
-  * Both are under active development — follow the native Swift/AppKit + Pure-Rust NEON macOS branch at [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) and our [Roadmap](docs/ROADMAP.md).
+* **Which platforms are supported?**
+  * **Windows** is stable and on the Microsoft Store. **Linux on NVIDIA Jetson (ARM64)** is stable with NVDEC hardware decoding — see the [`linux`](https://github.com/dyucode/Saker/tree/linux) branch. **macOS (Apple Silicon)** is in active development on [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native). See the [Roadmap](docs/ROADMAP.md) for what comes next.
 
 ---
 
