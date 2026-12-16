@@ -1,5 +1,3 @@
-/target
+target/
 /dist
-/native
-Cargo.lock
 *.log

@@ -14,6 +14,8 @@ use std::time::Instant;
 const MAX_NVVIDCONV_W: i32 = 2560;
 const MAX_NVVIDCONV_H: i32 = 1440;
 
+type SharedWakeCb = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
 // OpenGL constants
 const GL_VERSION: u32 = 0x1F02;
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
@@ -635,7 +637,7 @@ pub struct GstNvdecEngine {
     external_srt: RefCell<Vec<SrtCue>>,
     sub_enabled: Cell<bool>,
     telemetry: Arc<Mutex<SharedTelemetry>>,
-    wake_cb: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+    wake_cb: SharedWakeCb,
     gl_quad: RefCell<Option<GlQuadState>>,
     paused: Cell<bool>,
     at_eos: Cell<bool>,
@@ -762,7 +764,7 @@ impl GstNvdecEngine {
         }
 
         let latest_sample: Arc<Mutex<Option<gst::Sample>>> = Arc::new(Mutex::new(None));
-        let wake_cb: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+        let wake_cb: SharedWakeCb = Arc::new(Mutex::new(None));
 
         {
             let slot_sample = Arc::clone(&latest_sample);

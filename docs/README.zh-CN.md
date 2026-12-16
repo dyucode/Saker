@@ -1,137 +1,68 @@
 <div align="center">
 
-<img src="../assets/readme/saker-hero-banner.svg" alt="Saker 猎隼 — 纯 Rust 8K HDR 影院与发烧级无损音乐播放器" width="100%">
+<img src="https://raw.githubusercontent.com/dyucode/Saker/main/assets/readme/saker-sunset.png" alt="Saker Linux · Jetson 版" width="100%">
 
-<br/>
+# Saker Linux · Jetson 版
 
-[![Latest Release](https://img.shields.io/github/v/release/dyucode/Saker?style=for-the-badge&color=f59e0b&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/dyucode/Saker/releases/latest)
-[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-%E5%85%8D%E8%B4%B9%E4%B8%8B%E8%BD%BD-0078d4?style=for-the-badge&logo=microsoftstore&logoColor=white)](https://apps.microsoft.com/detail/9nh790wzfmj3)
-[![Downloads](https://img.shields.io/github/downloads/dyucode/Saker/total?style=for-the-badge&color=10b981&label=%E6%80%BB%E4%B8%8B%E8%BD%BD)](https://github.com/dyucode/Saker/releases)
-[![CI](https://img.shields.io/github/actions/workflow/status/dyucode/Saker/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/dyucode/Saker/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/%E5%86%85%E6%A0%B8-Pure%20Rust-ea580c?style=for-the-badge&logo=rust&logoColor=white)](../Cargo.toml)
-[![License](https://img.shields.io/github/license/dyucode/Saker?style=for-the-badge&color=3b82f6)](../LICENSE)
+**8 GB 内存、5 W 功耗的边缘计算板，也能流畅播放 4K。**<br>
+界面用 Rust + GTK4，视频走 NVDEC 硬解，其余格式交给 libmpv。
 
-### **开源纯 Rust 内核 · Windows 8K HDR 影院与发烧级无损音乐播放器**
-
-**不吃配置（低配 4 核流畅）· 8K60 硬解 · HDR10 / HLG / 杜比视界 · 杜比全景声 / DTS:X 直通 · 零广告 · 零遥测**
-
-<br/>
-
-<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="../assets/readme/cta-msstore-zh.svg" height="46" alt="从 Microsoft Store 商店下载"/></a>
-&nbsp;&nbsp;
-<a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe"><img src="../assets/readme/cta-installer.svg" height="46" alt="下载 Windows x64 安装包"/></a>
-
-[全部版本与校验](https://github.com/dyucode/Saker/releases/latest) · [English README](../README.md) · [播放验收矩阵](PLAYBACK-QA.md) · [路线图](ROADMAP.md) · [Apple Silicon 开发分支](https://github.com/dyucode/Saker/tree/macos-native)
+[Windows](https://github.com/dyucode/Saker/blob/main/docs/README.zh-CN.md) · **Linux · Jetson**（当前分支） · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [Linux 版本下载](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) · [English](../README.md)
 
 </div>
 
----
+## 安装
 
-## 界面展示
+从 [Linux 版本页](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) 下载最新的 `saker_*_arm64.deb`，然后执行：
 
-打开本地 4K/8K 电影、NAS 共享片源或 FLAC/DSD 无损专辑，Saker 会在无边框 **8K HDR 暗房影院** 与 **Apple Music 风格无损音乐暗房** 之间自动切换。
-
-<div align="center">
-  <a href="../assets/readme/showcase-cinema-8k.png"><img src="../assets/readme/showcase-cinema-8k.png" width="100%" alt="Saker 8K HDR 暗房影院 — 透明通栏进度条、纯白硬件激活 HDR10/Dolby Atmos 徽标与黑边自适应字幕"/></a>
-  <br/>
-  <sub><b>8K HDR 暗房影院</b> — 贯穿全屏的透明通栏进度条 · 硬件激活纯白 HDR10 / Dolby Atmos 徽标 · 黑边自适应双语字幕</sub>
-</div>
-
-<br/>
-
-<table align="center">
-  <tr>
-    <td width="50%" align="center">
-      <a href="../assets/readme/showcase-music-hifi.png"><img src="../assets/readme/showcase-music-hifi.png" width="100%" alt="Saker 纯 Rust 发烧音乐暗房 — WASAPI 独占、10 段 PEQ 与同步歌词"/></a>
-      <br/><sub><b>纯 Rust 无损音乐暗房</b> · FLAC / DSD / 10 段 PEQ / 同步歌词</sub>
-    </td>
-    <td width="50%" align="center">
-      <a href="../assets/readme/showcase-preferences.png"><img src="../assets/readme/showcase-preferences.png" width="100%" alt="Saker 分层偏好设置 — 8K HDR、全景声直通与跨集智能记忆"/></a>
-      <br/><sub><b>清晰分层偏好设置</b> · 纯 Rust D3D11 / 全景声直通 / 跨集智能记忆</sub>
-    </td>
-  </tr>
-</table>
-
----
-
-## 为什么选择 Saker 猎隼？
-
-<div align="center">
-  <img src="../assets/readme/why-saker-bento.svg" alt="为什么选择 Saker — 纯 Rust 内核、8K60 低占用、全套 HDR 与全景声" width="100%">
-</div>
-
-* **PotPlayer / VLC / MPC-HC 的现代开源替代品**：基于 **Rust + Direct3D 11 + WASAPI + GPUI**（兼容路径 `libmpv`）从零构建，在 Windows 上提供媲美 IINA / Apple Music 的暗房设计品质，**100% 开源无广告、无账号、无遥测**。
-* **不吃配置，老电脑与 8K 主机通吃**：采用通用 `x86-64` 基线 + 运行时 AVX2/FMA SIMD 自动分派，待机 **<25 MB 内存 / <0.25% CPU**，核显 4 核电脑也能流畅看 4K/8K60，控台淡出后界面层 **0 Hz 静默**。
-* **专为影迷与 NAS 收藏者打磨**：
-  * **主流 HDR 与空间音频**：完整支持 HDR10 / HLG / Dolby Vision 识别与色调映射，支持 HDMI WASAPI 独占直通点亮功放/回音壁的 **Dolby Atmos / TrueHD / DTS:X**。
-  * **智能黑边防遮挡字幕**：自动缩放并定位文本字幕（`SRT`/`ASS`）与 **蓝光 `PGS` 位图字幕** 落入底部黑边，不挡人物脸部。
-  * **跨剧集智能记忆**：追剧切到下一集（`S01E01` → `S01E02`、`第01集` → `第02集`）自动继承原声语种、简/繁字幕偏好与字幕延迟，自动避开导演评论轨。
-  * **暂停精确跳转（02:29 修复）**：暂停拖动与跳转精准落帧（目标 `149.200 秒` 实落 `149.208 秒`），完整保留长时段 Matroska 字幕不截断。
-* **内置纯 Rust 发烧级无损音乐引擎**：
-  * 原生支持 **FLAC / ALAC / WAV / AIFF / MP3 / AAC / DSD64–256（`.dsf`/`.dff`）** 与 **`.cue`** 分轨，经无锁 **WASAPI**（共享/独占）直出。
-  * 内置 **32 抽头 Kaiser-Sinc 重采样**（>100 dB 阻带衰减，同采样率 1:1 直通）、**64 位 10 段参数均衡器（PEQ）+ AutoEQ `.txt` 导入**、**Bauer 耳机交叉馈送**、**ReplayGain 2.0** 与 **双语 `.lrc` 同步歌词**。
-
----
-
-## 实机硬件性能基准对比
-
-<div align="center">
-  <img src="../assets/readme/benchmarks-comparison.svg" alt="Saker 与 VLC / PotPlayer / MPC-HC / mpv.net 性能对比" width="100%">
-</div>
-
-> 数据来自 Windows x64 真机同条件测试（8K60 10-bit 200 Mbps HEVC、低配 4 核 CPU、96kHz/24-bit FLAC）。完整可复现验收矩阵见 [PLAYBACK-QA.md](PLAYBACK-QA.md)。
-
----
-
-## 双平面纯 Rust 架构
-
-<div align="center">
-  <img src="../assets/readme/two-plane-architecture.svg" alt="Saker 双平面纯 Rust 架构图" width="100%">
-</div>
-
-视频硬解呈现（Media Foundation + D3D11 DirectComposition，生僻格式自动回退 `libmpv`）与 **GPUI** 控制层、无锁 **WASAPI** 音频线程完全解耦——界面交互绝不拖累视频帧率，也不引发音乐爆音。
-
----
-
-## 下载与快速上手
-
-### Windows x64（推荐 — v1.5.1）
-
-| 安装包 | 适用场景 | 下载链接 |
-| :--- | :--- | :--- |
-| **Microsoft Store 微软商店（免费）** | 一键安全安装，微软商店自动更新 | [**前往 Microsoft Store 获取 Saker Player**](https://apps.microsoft.com/detail/9nh790wzfmj3) |
-| **标准安装包（`.exe`）** | 桌面安装，自动关联常见音视频格式 | [**Saker-Setup-1.5.1-x64.exe**](https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe) |
-| **免安装便携版（`.zip`）** | 解压即用，零注册表残留 | [**Saker-Portable-1.5.1-x64.zip**](https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Portable-1.5.1-x64.zip) |
-| **校验文件** | SHA-256 完整性校验 | [**SHA256SUMS.txt**](https://github.com/dyucode/Saker/releases/download/v1.5.1/SHA256SUMS.txt) |
-
-<details>
-<summary><b>常用快捷键速查</b></summary>
-<br/>
-<div align="center">
-  <img src="../assets/readme/keyboard-shortcuts.svg" alt="Saker 快捷键速查" width="100%">
-</div>
-</details>
-
-<details>
-<summary><b>从源码构建（开发者）</b></summary>
-
-```powershell
-git clone https://github.com/dyucode/Saker.git
-cd Saker
-.\scripts\fetch-libmpv.ps1 -Arch x64
-cargo run --release
+```bash
+sudo apt install ./saker_*_arm64.deb
 ```
 
-详见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
+装好后在应用列表里就能找到 Saker，文件管理器里双击视频（包括 `.rmvb`、`.wmv`、`.flv`）即可用它打开。
 
-</details>
+## 特点
 
----
+- **Jetson 硬件解码**：H.265/HEVC（8/10-bit）、H.264、AV1、VP9 通过 GStreamer `nvv4l2decoder` 走 NVDEC 硬解，再经 VIC 硬件缩放和 NV12 OpenGL 渲染，CPU 几乎空闲。
+- **NAS 上的 4K 蓝光原盘**：PGS 位图字幕不再卡死管线；网络共享使用 1 MiB 预读和 32 MiB / 5 秒缓冲。
+- **老格式照样能放**：RMVB、RM、WMV、FLV、AVI、MPEG、VOB 直接交给内置 libmpv；GStreamer 遇到解不了的文件会自动切到 libmpv 继续播放。
+- **原生 GNOME 体验**：单层深色标题栏、纯黑画布、悬浮 Stats for Nerds（`I` 键）、原生字幕层、音轨/字幕菜单和断点续播。
 
-<div align="center">
+## 实机测试
 
-**如果 Saker 成了你愿意长期留在桌面的播放器，点一颗 ⭐ Star 可以帮助更多人发现它！**
+Jetson Orin Nano Super 8 GB · Ubuntu 24.04 · JetPack 7 · 2560×1440 显示器。
 
-[提交 Bug](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml) · [功能建议](https://github.com/dyucode/Saker/issues/new?template=feature_request.yml) · [隐私声明](PRIVACY_POLICY.md) · [GPL-3.0 协议](../LICENSE) · [第三方声明](../THIRD_PARTY_NOTICES.md)
+| 片源 | 解码 | 结果 |
+|---|---|---|
+| 4K60 HEVC 8-bit | NVDEC | 整机 CPU 约 9.5%，零丢帧 |
+| 4K60 HEVC 10-bit（Main 10） | NVDEC | 整机 CPU 约 10.5%，零丢帧 |
+| 4K 蓝光原盘 66 Mbps，经 AFP 网络共享 | NVDEC + NV12 渲染 | 稳定 24.00 fps，0 丢帧，整板 4.9 W |
 
-</div>
+其他 ARM64 / x86-64 Linux 机器会使用 libmpv 引擎，可以正常运行，但还没有做过性能测试。
+
+## Jetson 蓝牙
+
+JetPack 默认屏蔽了 Intel AX200 蓝牙驱动，也关闭了蓝牙音频。要连接蓝牙耳机或音箱：
+
+```bash
+sudo bash scripts/fix-jetson-bluetooth.sh
+```
+
+重启后依然有效，之后在 **设置 → 蓝牙** 里配对即可。
+
+## 从源码构建
+
+```bash
+sudo apt install libgtk-4-dev libadwaita-1-dev libmpv2 \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+cargo run --release --manifest-path saker-linux/Cargo.toml
+bash packaging/debian/build-deb.sh   # 生成 dist/saker_<版本>_arm64.deb
+```
+
+需要 Rust 1.88 及以上。每次推送到本分支都会在 GitHub ARM64 runner 上自动编译并打包，见 [linux-ci.yml](../.github/workflows/linux-ci.yml)。
+
+## 反馈问题
+
+[提交 Issue](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml)，请附上板子型号、JetPack 版本、片源编码和分辨率，以及 Stats for Nerds（`I` 键）里显示的信息。
+
+[GPL-3.0](../LICENSE) · [第三方声明](../THIRD_PARTY_NOTICES.md)

@@ -1,148 +1,81 @@
 <div align="center">
 
-<img src="assets/readme/saker-hero-banner.svg" alt="Saker — Pure-Rust 8K HDR Cinema & Audiophile Music Player" width="100%">
+<img src="https://raw.githubusercontent.com/dyucode/Saker/main/assets/readme/saker-sunset.png" alt="Saker for Linux and NVIDIA Jetson" width="100%">
 
-<br/>
+# Saker for Linux · Jetson
 
-[![Latest Release](https://img.shields.io/github/v/release/dyucode/Saker?style=for-the-badge&color=f59e0b&label=Release)](https://github.com/dyucode/Saker/releases/latest)
-[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-Free-0078d4?style=for-the-badge&logo=microsoftstore&logoColor=white)](https://apps.microsoft.com/detail/9nh790wzfmj3)
-[![Downloads](https://img.shields.io/github/downloads/dyucode/Saker/total?style=for-the-badge&color=10b981&label=Downloads)](https://github.com/dyucode/Saker/releases)
-[![CI](https://img.shields.io/github/actions/workflow/status/dyucode/Saker/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/dyucode/Saker/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/Core-Pure%20Rust-ea580c?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
+**Smooth 4K playback on an 8 GB, 5 W edge board.**<br>
+Rust and GTK4 for the window. NVDEC for video. libmpv for everything else.
+
+[Windows](https://github.com/dyucode/Saker) · **Linux · Jetson** (this branch) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [Linux releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) · [简体中文](docs/README.zh-CN.md)
+
+[![linux-ci](https://img.shields.io/github/actions/workflow/status/dyucode/Saker/linux-ci.yml?branch=linux&style=for-the-badge&label=linux%20CI)](https://github.com/dyucode/Saker/actions/workflows/linux-ci.yml?query=branch%3Alinux)
+[![Platform](https://img.shields.io/badge/Platform-ARM64%20%C2%B7%20Jetson%20Orin-76b900?style=for-the-badge&logo=nvidia&logoColor=white)](#tested-hardware)
+[![UI](https://img.shields.io/badge/UI-GTK4%20%2B%20libadwaita-4a86cf?style=for-the-badge&logo=gnome&logoColor=white)](saker-linux/src/main.rs)
 [![License](https://img.shields.io/github/license/dyucode/Saker?style=for-the-badge&color=3b82f6)](LICENSE)
 
-### **The Open-Source Pure-Rust 8K HDR Video & Hi-Fi Lossless Music Player**
-
-**Ultra-lightweight on 4-core PCs · 8K60 Hardware Decode · HDR10 / HLG / Dolby Vision · Dolby Atmos & DTS:X Passthrough · Zero Ads · Zero Telemetry**
-
-<br/>
-
-<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="assets/readme/cta-msstore-en.svg" height="46" alt="Get it from Microsoft Store"/></a>
-&nbsp;&nbsp;
-<a href="https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe"><img src="assets/readme/cta-installer.svg" height="46" alt="Download Windows x64 Installer"/></a>
-
-[All Releases & Checksums](https://github.com/dyucode/Saker/releases/latest) · [简体中文说明](docs/README.zh-CN.md) · [Playback QA Matrix](docs/PLAYBACK-QA.md) · [Roadmap](docs/ROADMAP.md) · [Apple Silicon Branch](https://github.com/dyucode/Saker/tree/macos-native)
-
 </div>
 
----
+## Install
 
-## Visual Showcase
+Download the latest `saker_*_arm64.deb` from the [Linux releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true), then:
 
-Open a local 4K/8K movie, a mounted NAS share, or a lossless FLAC/DSD album — Saker adapts automatically between a frameless **8K HDR Darkroom Cinema** view and an **Apple Music-inspired Hi-Fi Stage**.
-
-<div align="center">
-  <a href="assets/readme/showcase-cinema-8k.png"><img src="assets/readme/showcase-cinema-8k.png" width="100%" alt="Saker 8K HDR Cinema Mode — Edge-to-Edge Transparent OSC, Active White HDR10/Dolby Atmos Badges & Smart Black-Bar Subtitles"/></a>
-  <br/>
-  <sub><b>8K HDR Darkroom Cinema</b> — Edge-to-edge transparent progress bar · Clean white hardware-active HDR10 / Dolby Atmos badges · Smart black-bar subtitle auto-fit</sub>
-</div>
-
-<br/>
-
-<table align="center">
-  <tr>
-    <td width="50%" align="center">
-      <a href="assets/readme/showcase-music-hifi.png"><img src="assets/readme/showcase-music-hifi.png" width="100%" alt="Saker Pure-Rust Hi-Fi Music Stage with WASAPI Exclusive, 10-Band PEQ & Synced Lyrics"/></a>
-      <br/><sub><b>Pure-Rust Hi-Fi Music Stage</b> · FLAC / DSD / 10-Band PEQ / Synced LRC</sub>
-    </td>
-    <td width="50%" align="center">
-      <a href="assets/readme/showcase-preferences.png"><img src="assets/readme/showcase-preferences.png" width="100%" alt="Saker Hierarchical Preferences for 8K HDR, Dolby Atmos Passthrough & Cross-Episode Memory"/></a>
-      <br/><sub><b>Hierarchical Preferences</b> · Pure-Rust D3D11 / Atmos / Cross-Episode Memory</sub>
-    </td>
-  </tr>
-</table>
-
----
-
-## Why Saker?
-
-<div align="center">
-  <img src="assets/readme/why-saker-bento.svg" alt="Why Saker — Pure-Rust Kernel, 8K60 Efficiency, Full HDR & Spatial Audio" width="100%">
-</div>
-
-* **Modern Open-Source Alternative to PotPlayer, VLC, and MPC-HC**: Built from the ground up in **Rust + Direct3D 11 + WASAPI + GPUI** (with automatic `libmpv` fallback) — delivering an IINA-grade modern darkroom interface on Windows with **zero ads, zero telemetry, and zero installer bloat**.
-* **Runs Effortlessly on Low-Spec PCs & 8K Rigs Alike**: Universal `x86-64` binary with runtime AVX2/FMA SIMD dispatch. Stays under **25 MB RAM / 0.25% CPU** when idle, plays 4K/8K60 streams smoothly on integrated GPUs, and drops to **0 Hz UI wakeups** when controls fade out.
-* **Built for Movie Collectors & NAS Libraries**:
-  * **Full HDR & Spatial Audio**: HDR10, HLG, and Dolby Vision detection/tone-mapping, plus HDMI WASAPI Exclusive bitstream passthrough for **Dolby Atmos, TrueHD, and DTS:X**.
-  * **Smart Black-Bar Subtitle Auto-Fit**: Automatically scales and places both text (`SRT`/`ASS`) and **Blu-ray `PGS` bitmap subtitles** into the bottom letterbox bar so dialogue stays off faces.
-  * **Cross-Episode Smart Series Memory**: Automatically inherits your chosen audio language, Simplified/Traditional subtitle preference, and subtitle timing across episodes (`S01E01` → `S01E02`, `第01集` → `第02集`) while strictly avoiding commentary tracks.
-  * **Settled Paused Seek**: Scrubbing or jumping while paused lands accurately on the target frame (`149.208 s` for a `149.200 s` request) and preserves long Matroska subtitles without truncation.
-* **Built-In Audiophile Pure-Rust Music Engine**:
-  * Native **FLAC, ALAC, WAV, AIFF, MP3, AAC, DSD64/128/256 (`.dsf`/`.dff`)**, and **`.cue`** sheet playback directly over lock-free **WASAPI** (Shared & Exclusive).
-  * **32-Tap Polyphase Kaiser-Sinc Resampler** (>100 dB stopband, 1:1 bit-exact bypass when sample rates match), **64-bit 10-Band Parametric EQ (PEQ)** with **AutoEQ / EqualizerAPO `.txt`** import, **Bauer Headphone Crossfeed**, **ReplayGain 2.0**, and **Synced Bilingual `.lrc` Lyrics**.
-
----
-
-## Real-World Hardware Benchmarks
-
-<div align="center">
-  <img src="assets/readme/benchmarks-comparison.svg" alt="Saker vs VLC, PotPlayer, MPC-HC, and mpv.net Hardware Benchmarks" width="100%">
-</div>
-
-> Measured on real Windows x64 hardware across 8K60 10-bit 200 Mbps HEVC, low-spec 4-core CPU playback, and 96 kHz / 24-bit FLAC workloads. See [PLAYBACK-QA.md](docs/PLAYBACK-QA.md) for our reproducible pre-release test matrix.
-
----
-
-## Two-Plane Pure-Rust Architecture
-
-<div align="center">
-  <img src="assets/readme/two-plane-architecture.svg" alt="Saker Two-Plane Pure-Rust Architecture" width="100%">
-</div>
-
-Video decoding & presentation (Media Foundation + Direct3D 11 DirectComposition, or `libmpv` compatibility path) run completely decoupled from the **GPUI** control plane and the lock-free **Pure-Rust WASAPI** audio thread — preventing UI interaction from ever stalling video frames or causing audio pops.
-
----
-
-## Installation & Quick Start
-
-### Windows x64 (Recommended — v1.5.1)
-
-| Package | Best For | Download |
-| :--- | :--- | :--- |
-| **Microsoft Store (Free)** | 1-click sandboxed install & automatic Store updates | [**Get Saker Player on Microsoft Store**](https://apps.microsoft.com/detail/9nh790wzfmj3) |
-| **Windows Installer (`.exe`)** | Desktop install with Start Menu & file associations | [**Saker-Setup-1.5.1-x64.exe**](https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Setup-1.5.1-x64.exe) |
-| **Portable Archive (`.zip`)** | Zero-registry portable run from any folder or USB | [**Saker-Portable-1.5.1-x64.zip**](https://github.com/dyucode/Saker/releases/download/v1.5.1/Saker-Portable-1.5.1-x64.zip) |
-| **Checksums** | SHA-256 verification | [**SHA256SUMS.txt**](https://github.com/dyucode/Saker/releases/download/v1.5.1/SHA256SUMS.txt) |
-
-<details>
-<summary><b>Keyboard Shortcuts Reference</b></summary>
-<br/>
-<div align="center">
-  <img src="assets/readme/keyboard-shortcuts.svg" alt="Saker Keyboard Shortcuts" width="100%">
-</div>
-</details>
-
-<details>
-<summary><b>Build from Source (Rust Developers)</b></summary>
-
-```powershell
-git clone https://github.com/dyucode/Saker.git
-cd Saker
-.\scripts\fetch-libmpv.ps1 -Arch x64
-cargo run --release
+```bash
+sudo apt install ./saker_*_arm64.deb
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for full toolchain, shader precompilation, and QA gate instructions.
+Saker appears in the app grid and opens video files from the file manager, including `.rmvb`, `.wmv` and `.flv`.
 
-</details>
+## What you get
 
----
+- **Hardware decoding on Jetson.** H.265/HEVC (8- and 10-bit), H.264, AV1 and VP9 go through the Jetson NVDEC block via GStreamer `nvv4l2decoder`, then the VIC scaler, then an NV12 OpenGL renderer. The CPU stays near idle.
+- **4K Blu-ray remuxes from a NAS.** PGS subtitle tracks no longer stall the pipeline. Network shares get 1 MiB reads and a 32 MiB / 5 s buffer.
+- **Plays the old stuff too.** RMVB, RM, WMV, FLV, AVI, MPEG and VOB go straight to the built-in libmpv engine. If GStreamer ever fails on a file, Saker switches to libmpv and keeps playing.
+- **Feels like a GNOME app.** One dark header bar, a pure-black canvas, Stats for Nerds (`I`) floating over the picture, native subtitle overlay, track menus and resume-where-you-left-off.
 
-## FAQ & Comparison
+## Tested hardware
 
-* **How is Saker different from VLC, PotPlayer, or mpv.net?**
-  * Unlike **PotPlayer** (closed-source, adware-bundled installer on some mirrors), Saker is **100% open-source GPL-3.0** with zero ads or telemetry.
-  * Unlike **VLC** (dated cross-platform UI), Saker delivers a **native modern darkroom UI** inspired by IINA & Apple Music with automatic Blu-ray PGS black-bar subtitle placement and cross-episode track memory.
-  * Unlike stock **mpv / mpv.net**, Saker adds a **Pure-Rust Hi-Fi audio kernel** (32-tap Kaiser-Sinc, 64-bit 10-band PEQ + AutoEQ `.txt`, Bauer Crossfeed, DSD256, bilingual `.lrc` lyrics) and Direct3D 11 DirectComposition zero-copy video.
-* **What about macOS (Apple Silicon) & Windows ARM64?**
-  * Both are under active development — follow the native Swift/AppKit + Pure-Rust NEON macOS branch at [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) and our [Roadmap](docs/ROADMAP.md).
+Jetson Orin Nano Super 8 GB · Ubuntu 24.04 · JetPack 7 · 2560×1440 display.
 
----
+| Clip | Decoder | Result |
+|---|---|---|
+| 4K60 HEVC 8-bit | NVDEC | ~9.5% total CPU, no dropped frames |
+| 4K60 HEVC 10-bit (Main 10) | NVDEC | ~10.5% total CPU, no dropped frames |
+| 4K Blu-ray remux, 66 Mbps, over AFP | NVDEC + NV12 renderer | 24.00 fps locked, 0 dropped, 4.9 W board power |
 
-<div align="center">
+Other ARM64 or x86-64 Linux machines run the libmpv engine. It works, but it hasn't been benchmarked yet.
 
-**If Saker earns a spot as your daily player, please consider giving it a ⭐ Star — it helps more people discover open-source Rust desktop software!**
+## Bluetooth on Jetson
 
-[Report a Bug](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml) · [Request a Feature](https://github.com/dyucode/Saker/issues/new?template=feature_request.yml) · [Privacy Policy](docs/PRIVACY_POLICY.md) · [GPL-3.0 License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+JetPack ships with the Intel AX200 Bluetooth driver blocked and Bluetooth audio turned off. To pair headphones or speakers:
 
-</div>
+```bash
+sudo bash scripts/fix-jetson-bluetooth.sh
+```
+
+The change survives reboots. Afterwards, pair from **Settings → Bluetooth**.
+
+## Build from source
+
+```bash
+sudo apt install libgtk-4-dev libadwaita-1-dev libmpv2 \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+cargo run --release --manifest-path saker-linux/Cargo.toml
+bash packaging/debian/build-deb.sh   # writes dist/saker_<version>_arm64.deb
+```
+
+Needs Rust 1.88 or later. Every push to this branch is built and packaged on a GitHub ARM64 runner. See [linux-ci.yml](.github/workflows/linux-ci.yml).
+
+## Layout
+
+```text
+saker-linux/        Rust crate: GTK4 UI, NVDEC engine, libmpv engine
+packaging/debian/   .deb build script, desktop entry, icons
+scripts/            Jetson helpers (Bluetooth)
+```
+
+## Report a problem
+
+[Open an issue](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml). Include your board, JetPack version, the file's codec and resolution, and what Stats for Nerds (`I`) shows.
+
+[GPL-3.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

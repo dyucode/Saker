@@ -119,13 +119,14 @@ impl PlayerEngine {
         self.mpv.drain_events();
         if let Some(ref gst) = self.gst {
             gst.drain_events();
-            if self.active.get() == ActiveBackend::GstNvdec && gst.take_fatal_error() {
-                if let Some((path, start_secs)) = self.last_loaded.borrow().clone() {
-                    eprintln!("[saker] GStreamer NVDEC error on '{path}', auto-falling back to libmpv");
-                    gst.stop();
-                    self.active.set(ActiveBackend::Mpv);
-                    self.mpv.load_file(&path, start_secs);
-                }
+            if self.active.get() == ActiveBackend::GstNvdec
+                && gst.take_fatal_error()
+                && let Some((path, start_secs)) = self.last_loaded.borrow().clone()
+            {
+                eprintln!("[saker] GStreamer NVDEC error on '{path}', auto-falling back to libmpv");
+                gst.stop();
+                self.active.set(ActiveBackend::Mpv);
+                self.mpv.load_file(&path, start_secs);
             }
         }
     }

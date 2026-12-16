@@ -692,24 +692,26 @@ impl MpvGlEngine {
     }
 
     pub fn poll_full_telemetry(&self) -> MpvTelemetry {
-        let mut t = MpvTelemetry::default();
-        t.width = self.get_i64("video-params/w");
-        t.height = self.get_i64("video-params/h");
-        t.fps = self.get_double("container-fps");
-        if t.fps <= 0.0 {
-            t.fps = self.get_double("estimated-vf-fps");
+        let container_fps = self.get_double("container-fps");
+        MpvTelemetry {
+            width: self.get_i64("video-params/w"),
+            height: self.get_i64("video-params/h"),
+            fps: if container_fps > 0.0 {
+                container_fps
+            } else {
+                self.get_double("estimated-vf-fps")
+            },
+            video_codec: self.get_string("video-codec"),
+            hwdec_current: self.get_string("hwdec-current"),
+            dropped_frames: self.get_i64("frame-drop-count"),
+            audio_codec: self.get_string("audio-codec-name"),
+            current_ao: self.get_string("current-ao"),
+            audio_channels: self.get_i64("audio-params/channel-count"),
+            bitrate_mbps: self.get_double("video-bitrate") / 1_000_000.0,
+            cache_secs: self.get_double("demuxer-cache-duration").max(0.0),
+            colormatrix: self.get_string("video-params/colormatrix"),
+            gamma: self.get_string("video-params/gamma"),
         }
-        t.video_codec = self.get_string("video-codec");
-        t.hwdec_current = self.get_string("hwdec-current");
-        t.dropped_frames = self.get_i64("frame-drop-count");
-        t.audio_codec = self.get_string("audio-codec-name");
-        t.current_ao = self.get_string("current-ao");
-        t.audio_channels = self.get_i64("audio-params/channel-count");
-        t.bitrate_mbps = self.get_double("video-bitrate") / 1_000_000.0;
-        t.cache_secs = self.get_double("demuxer-cache-duration").max(0.0);
-        t.colormatrix = self.get_string("video-params/colormatrix");
-        t.gamma = self.get_string("video-params/gamma");
-        t
     }
 
     fn command(&self, args: &[&str]) {

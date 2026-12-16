@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Saker
+Comment=Native Rust + Jetson NVDEC Media Player
+Exec=/usr/bin/saker %F
+Icon=saker
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mp2t;video/x-ms-wmv;video/x-flv;video/mpeg;application/vnd.rn-realmedia;application/vnd.rn-realmedia-vbr;audio/flac;audio/mpeg;audio/mp4;audio/ogg;
+StartupWMClass=io.github.dyucode.Saker

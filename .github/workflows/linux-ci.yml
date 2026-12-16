@@ -1,0 +1,43 @@
+name: linux-ci
+
+on:
+  push:
+    branches: [linux]
+  pull_request:
+    branches: [linux]
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    name: Build & package (Ubuntu 24.04 ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            pkg-config build-essential
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: saker-linux
+
+      - name: Clippy
+        run: cargo clippy --manifest-path saker-linux/Cargo.toml --release -- -D warnings
+
+      - name: Build .deb
+        run: bash packaging/debian/build-deb.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: saker-linux-arm64-deb
+          path: dist/*.deb
+          if-no-files-found: error
