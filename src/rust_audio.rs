@@ -2682,10 +2682,10 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             let mut hit_underrun = false;
             let source_advance_per_out = speed * (f64::from(want_rate) / f64::from(dev_rate));
 
-            if feed_preparing {
-                // Producer is actively pre-buffering the next epoch: output silence WITHOUT
-                // popping from `pcm_ring` so pre-buffered frames stay intact!
-                slice.fill(0.0);
+            let is_preparing_now = feed_preparing_ref.is_some_and(|p| p.load(Ordering::Acquire));
+            if is_preparing_now {
+                // Producer is actively pre-buffering the next epoch: leave `stereo_buf` zeroed
+                // (silence) WITHOUT popping from `pcm_ring` so pre-buffered frames stay intact!
             } else if paused {
                 if !resampler.is_primed_for_pause() {
                     let _ = resampler.prime_one(&pop_source_frame);

@@ -56,6 +56,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           ./scripts/fetch-libmpv.ps1 -Arch arm64
           $fxc = ./scripts/ensure-fxc.ps1
           $env:GPUI_FXC_PATH = $fxc
@@ -63,14 +64,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/win-arm64 | Out-Null
           Copy-Item target/aarch64-pc-windows-msvc/release/saker.exe dist/win-arm64/saker.exe -Force
           Copy-Item native/win-arm64/libmpv-2.dll dist/win-arm64/libmpv-2.dll -Force
-          Compress-Archive -Path dist/win-arm64/* -DestinationPath dist/Saker-Portable-1.5.1-arm64.zip -Force
-          Get-Item dist/Saker-Portable-1.5.1-arm64.zip | Select-Object Name, Length
+          Compress-Archive -Path dist/win-arm64/* -DestinationPath "dist/Saker-Portable-$ver-arm64.zip" -Force
+          Get-Item "dist/Saker-Portable-$ver-arm64.zip" | Select-Object Name, Length
 
       - name: Upload Windows ARM64 Portable ZIP artifact
         uses: actions/upload-artifact@v4
         with:
           name: Saker-win-arm64-portable
-          path: dist/Saker-Portable-1.5.1-arm64.zip
+          path: dist/Saker-Portable-*-arm64.zip
           retention-days: 30
 
   test-macos-apple-silicon:
@@ -126,14 +127,15 @@ jobs:
 
       - name: Build Apple Silicon .app & .dmg bundle
         run: |
+          VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           chmod +x scripts/build-macos.sh
-          ./scripts/build-macos.sh 1.5.1
+          ./scripts/build-macos.sh "$VER"
           file dist/Saker.app/Contents/MacOS/saker
-          ls -lh dist/Saker-1.5.1-macos-arm64.dmg
+          ls -lh "dist/Saker-${VER}-macos-arm64.dmg"
 
       - name: Upload macOS Apple Silicon DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Saker-1.5.1-macos-arm64-dmg
-          path: dist/Saker-1.5.1-macos-arm64.dmg
+          name: Saker-macos-arm64-dmg
+          path: dist/Saker-*-macos-arm64.dmg
           retention-days: 30

@@ -5895,8 +5895,12 @@ mod tests {
 
     #[test]
     fn test_seek_settle_guard_prevents_backward_keyframe_snap() -> Result<(), &'static str> {
-        if APP_VERSION != "1.5.1" {
-            return Err("Expected Saker release version to be 1.5.1");
+        let is_plain_semver = APP_VERSION.split('.').count() == 3
+            && APP_VERSION
+                .split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if !is_plain_semver {
+            return Err("APP_VERSION should be a plain MAJOR.MINOR.PATCH release version");
         }
         let t0 = Instant::now();
         let mut guard = Some((84.2_f64, t0));
