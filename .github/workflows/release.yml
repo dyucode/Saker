@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v*-jetson*'
+      - '!v*-linux*'
+      - '!v*-macos*'
   workflow_dispatch:
     inputs:
       version:
