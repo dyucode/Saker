@@ -1,14 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="352" height="204" viewBox="0 0 352 204" fill="none">
-  <rect x="0.75" y="0.75" width="350.5" height="202.5" rx="16" fill="#0E1015" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.2"/>
-  <rect x="22" y="22" width="36" height="36" rx="9" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.12"/>
-  <rect x="31" y="31" width="8" height="8" rx="1" fill="#F5F5F7"/>
-  <rect x="41" y="31" width="8" height="8" rx="1" fill="#F5F5F7"/>
-  <rect x="31" y="41" width="8" height="8" rx="1" fill="#F5F5F7"/>
-  <rect x="41" y="41" width="8" height="8" rx="1" fill="#F5F5F7"/>
-  <text x="72" y="38" fill="#F5F5F7" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="600">Windows</text>
-  <text x="72" y="55" fill="#86868B" font-family="'SF Mono', 'Cascadia Mono', Consolas, monospace" font-size="11">STABLE · x64 / ARM64</text>
-  <text x="22" y="92" fill="#A1A1A6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13">8K60 D3D11VA · HDR10 &amp; Dolby Vision</text>
-  <text x="22" y="114" fill="#A1A1A6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13">WASAPI Exclusive · Atmos · 10-Band PEQ</text>
-  <rect x="22" y="140" width="308" height="40" rx="10" fill="#F5F5F7"/>
-  <text x="176" y="165" text-anchor="middle" fill="#090B0E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">Get on Microsoft Store</text>
+  <rect x="0.75" y="0.75" width="350.5" height="202.5" rx="14" fill="#0E121B" stroke="#FFB547" stroke-opacity="0.38" stroke-width="1.2"/>
+  <rect x="22" y="22" width="38" height="38" rx="9" fill="#141822" stroke="#2A3040"/>
+  <rect x="32" y="32" width="8" height="8" rx="1" fill="#F8FAFC"/>
+  <rect x="42" y="32" width="8" height="8" rx="1" fill="#F8FAFC"/>
+  <rect x="32" y="42" width="8" height="8" rx="1" fill="#F8FAFC"/>
+  <rect x="42" y="42" width="8" height="8" rx="1" fill="#F8FAFC"/>
+  <text x="74" y="39" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="600">Windows</text>
+  <text x="74" y="57" fill="#FFB547" font-family="'Cascadia Mono', 'SF Mono', Consolas, monospace" font-size="12" font-weight="600">STABLE · x64 / ARM64</text>
+  <text x="22" y="94" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5">D3D11VA 8K60 · HDR10 &amp; Dolby Vision</text>
+  <text x="22" y="117" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5">WASAPI Exclusive · Atmos · 10-Band PEQ</text>
+  <rect x="22" y="140" width="308" height="42" rx="10" fill="#FFB547"/>
+  <text x="176" y="166" text-anchor="middle" fill="#1F1300" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700">Get on Microsoft Store</text>
 </svg>

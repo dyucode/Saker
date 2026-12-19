@@ -1,83 +1,107 @@
 <div align="center">
 
-<img src="assets/readme/keynote-hero.png" alt="Saker — Built for the darkroom. Open-source Rust media player for 8K HDR cinema and lossless audio." width="100%">
+<img src="assets/brand/saker-icon.png" alt="Saker" width="52" height="52">
+
+# Saker
+
+**Disappear into the film. Hear everything.**  
+Open-source Rust media player for 8K HDR cinema and lossless audio.
+
+**Windows** (this branch) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [Releases](https://github.com/dyucode/Saker/releases) · [Roadmap](docs/ROADMAP.md)
 
 <br/>
 
-**Windows** (this branch) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [All Releases](https://github.com/dyucode/Saker/releases) · [Roadmap](docs/ROADMAP.md)
+<img src="assets/readme/showcase-hero-darkroom.gif" alt="Saker Darkroom Interface — 560px floating controls fade out completely during playback" width="100%">
 
-<sub>Open-source GPL-3.0 · Pure-Rust core · Zero ads · Zero telemetry</sub>
+<br/><br/>
 
-<br/>
+<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="assets/readme/platform-windows.svg" width="32%" alt="Saker for Windows — Get on Microsoft Store"/></a>
+<a href="https://github.com/dyucode/Saker/releases?q=linux&expanded=true"><img src="assets/readme/platform-linux.svg" width="32%" alt="Saker for Linux · Jetson — Download ARM64 .deb"/></a>
+<a href="https://github.com/dyucode/Saker/tree/macos-native"><img src="assets/readme/platform-macos.svg" width="32%" alt="Saker for macOS — Explore Apple Silicon branch"/></a>
 
-<a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="assets/readme/platform-windows.svg" width="32%" alt="Saker for Windows — Stable x64 / ARM64 — Get on Microsoft Store"/></a>
-<a href="https://github.com/dyucode/Saker/tree/linux"><img src="assets/readme/platform-linux.svg" width="32%" alt="Saker for Linux · Jetson — Stable ARM64 — Download .deb"/></a>
-<a href="https://github.com/dyucode/Saker/tree/macos-native"><img src="assets/readme/platform-macos.svg" width="32%" alt="Saker for macOS — Apple Silicon Native — Explore macOS branch"/></a>
+[Get on Microsoft Store](https://apps.microsoft.com/detail/9nh790wzfmj3) · [Windows Installer / Portable](https://github.com/dyucode/Saker/releases/latest) · [Linux ARM64 `.deb`](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) · [macOS Apple Silicon](https://github.com/dyucode/Saker/tree/macos-native)
+
+<sub>GPL-3.0 open source · No ads · No telemetry</sub>
 
 </div>
 
 ---
 
-## Cinema, uninterrupted.
+## When the interface disappears.
 
-<img src="assets/readme/keynote-cinema.png" alt="Saker Cinema & Touchable Subtitles — Smart black-bar auto-fit, direct drag-to-reposition and 6-color text subtitles" width="100%">
+Saker treats player controls as a guest. Its floating `560px` capsule (`#0E121BCC`) and active format indicators appear when you move the pointer — then fade out completely so the frame stays clear.
 
-- **8K60 Hardware Pipeline.** Direct3D 11 DirectComposition and D3D11VA decoding for 10-bit HEVC and AV1 — staying under 1% CPU on discrete GPUs and running smoothly on 4-core integrated laptops.
-- **Full HDR & Spatial Audio.** Native HDR10, HLG, and Dolby Vision tone-mapping, plus HDMI WASAPI Exclusive bitstream passthrough for Dolby TrueHD (Atmos) and DTS-HD MA / DTS:X.
-- **Subtitles You Can Touch.** Smart black-bar auto-fit keeps SRT, ASS, and Blu-ray PGS subtitles out of the frame. Grab subtitles directly on the video (or `Alt+Drag` anywhere) to adjust height, and switch between six cinema text colors live.
-- **Cross-Episode Memory.** Moving from `S01E01` to `S01E02` automatically inherits your audio language, Simplified/Traditional subtitle choice, and subtitle timing — while strictly avoiding commentary tracks.
-
----
-
-## Reference sound. Built in.
-
-<img src="assets/readme/keynote-music.png" alt="Saker Pure-Rust Hi-Fi Stage — WASAPI Exclusive Multi-Rate DAC, 10-Band 64-Bit Parametric EQ and synced lyrics" width="100%">
-
-- **Pure-Rust Lossless Engine.** Native FLAC, ALAC, WAV, AIFF, MP3, AAC, DSD64/128/256 (`.dsf`/`.dff`), and `.cue` album sheets — running on a lock-free audio thread decoupled from the UI.
-- **Multi-Rate WASAPI Exclusive.** Automatically negotiates the exact source sample rate first, then the lowest hardware rate above the source to preserve ultrasonic bandwidth on USB DACs before ever downsampling.
-- **10-Band 64-Bit Parametric EQ.** Adjust every band live in Preferences, switch to the Harman Reference curve, or import AutoEQ / EqualizerAPO `.txt` headphone profiles — paired with a 32-tap Kaiser-Sinc resampler, Bauer Crossfeed, ReplayGain 2.0, and synced bilingual `.lrc` lyrics.
+- **`0 Hz` idle UI.** Once controls fade out, GPUI suspends UI redraw timers (`< 0.25%` idle CPU, `< 25 MB` UI memory), minimizing UI rendering work during playback.
+- **Active-only format badges.** Monochrome `8K HDR10`, `DOLBY VISION`, and `TRUEHD ATMOS` indicators appear only when that stream and output path are active.
+- **Anti-snapback scrubbing.** Chapter-tick timeline scrubbing pins the target timestamp on release so delayed keyframe events do not jump the playhead backward.
 
 ---
 
-## Fast by design.
+## 8K. Almost effortless.
 
-- **Two-plane architecture.** Video presentation and lock-free audio never wait on the GPUI interface; when controls fade out, the UI drops to 0 Hz idle.
-- **Zero UI-thread stalls.** Multi-track/chapter queries, NAS `.cue` parsing, and mpv property writes run asynchronously off the main thread — keeping 64-track 4K UHD Remuxes over NAS instantaneous.
-- **Automatic compatibility fallback.** Built-in `libmpv` handles RMVB, WMV, FLV, AVI, and edge-case streams seamlessly.
+<img src="assets/readme/showcase-telemetry-8k.png" alt="Saker Playback Statistics Overlay and Measured Hardware Loads" width="100%">
 
-| Workload | Saker | Notes |
+<sub>Interface visualization ([media & credits](docs/SHOWCASE_CREDITS.md)). Measured results and test configurations are listed below. See [PLAYBACK-QA.md](docs/PLAYBACK-QA.md) for playback verification coverage.</sub>
+
+- **Decoupled media & UI threads.** Hardware Direct3D 11 video presentation and the dedicated Rust audio thread run independently of the interface. Multi-track Blu-ray chapter queries, NAS `.cue` sheet parsing, and engine property updates execute asynchronously off the main thread.
+- **HDR & spatial audio passthrough.** Supports HDR10, HLG, and Dolby Vision presentation with automatic Windows HDR switching, plus HDMI WASAPI Exclusive bitstream passthrough for Dolby TrueHD (Atmos) and DTS-HD MA / DTS:X on supported receivers.
+- **Live playback statistics (`I`) & format fallback.** Inspect stream bitrate, NAS read throughput, buffer health, and decoder state at any time — with automatic `libmpv` compatibility fallback for legacy `RMVB`, `WMV`, `FLV`, and `AVI` files.
+
+| Workload | Measured Result | Test Configuration & Scope |
 | :--- | :--- | :--- |
-| **Idle UI** | `< 0.25% CPU` · `< 25 MB RAM` | 0 Hz wakeups when controls fade out |
-| **8K60 10-bit HEVC (200 Mbps)** | `0.85% CPU` · `647 MB RAM` | D3D11VA hardware decode, Windows x64 |
-| **4K HDR Remux on 4-core iGPU** | `2.8% CPU` | Auto-scales across dGPU, iGPU & software |
-| **96 kHz / 24-bit FLAC** | `0.087% CPU` | Pure-Rust lock-free WASAPI thread |
-| **4K Blu-ray Remux on Jetson Orin** | `24.00 fps` · `0 drops` · `4.9 W` | `nvv4l2decoder` + NV12 dual-texture OpenGL |
+| **Idle UI (controls faded)** | `0 Hz` UI timers · `< 0.25% CPU` · `< 25 MB RAM` | Windows 11 x64 · UI thread idle with controls hidden |
+| **8K60 10-bit HEVC (200 Mbps)** | `0.85% CPU` · `647 MB RAM` | Windows 11 x64 desktop · `D3D11VA` hardware decoding |
+| **4K HDR Remux (separate laptop test)** | `2.8% CPU` | 4-core integrated-GPU laptop · hardware decode enabled |
+| **96 kHz / 24-bit Stereo FLAC** | `0.087% CPU` | Windows 11 x64 · audio-only playback on dedicated WASAPI thread |
+| **4K Blu-ray Remux (66.3 Mbps over NAS)** | `24.00 fps` · `0 drops` · `4.9 W` avg board power | NVIDIA Jetson Orin Nano Super (8 GB) · `2560×1440` · `nvv4l2decoder` |
 
 ---
 
-## Three platforms. One standard.
+## Subtitles that know their place.
 
-Each platform is built with its own native toolkit on a dedicated branch.
+<img src="assets/readme/showcase-subtitles-continuity.gif" alt="Saker 2.39:1 Black-Bar Auto-Fit Subtitles, direct on-frame dragging, and S01E01 to S01E02 Series Memory" width="100%">
 
-| | **Windows** | **Linux · NVIDIA Jetson** | **macOS** |
+- **2.39:1 black-bar auto-fit.** Automatically scales and positions text (`SRT`, `ASS`) and bitmap (Blu-ray `PGS`) subtitles to fit the lower letterbox bar rather than overlapping the image.
+- **Direct on-frame positioning.** Drag subtitles vertically right on the video (`Alt + Drag`) and switch among calibrated cinema text tones during playback.
+- **Cross-episode track memory.** Advancing from `S01E01` to `S01E02` carries over your selected audio language, Simplified/Traditional Chinese subtitle variant, and timing offset — even across reordered stream IDs — while filtering recognized commentary and audio-description tracks.
+
+---
+
+## Every sample accounted for.
+
+<img src="assets/readme/showcase-hifi-signal-path.gif" alt="Saker Centered Listening Stage, synced bilingual lyrics, and Direct vs 64-Bit 10-Band Parametric EQ Audio Signal Path" width="100%">
+
+- **Dedicated Rust audio pipeline.** Plays `FLAC`, `ALAC`, `WAV`, `AIFF`, `MP3`, `AAC`, `DSD64/128/256` (`.dsf` / `.dff`), and `.cue` album sheets on a dedicated audio thread with no video decoding active during audio-only sessions.
+- **Multi-rate WASAPI Exclusive.** Bypasses the Windows system mixer and negotiates the exact source sample rate first, then ultrasonic-preserving integer/higher rates supported by your USB DAC before downsampling.
+- **Direct output or 64-bit DSP.** Bit-exact output is available in WASAPI Exclusive mode when the device natively supports the source format and all sample-altering processing is bypassed. When shaping is needed, enable the live **10-band 64-bit biquad Parametric EQ** (manual per-band gain, Harman Reference target, or `AutoEQ` / `EqualizerAPO` `.txt` profiles), 32-tap Kaiser-Sinc resampler, Bauer Headphone Crossfeed (`700 Hz / 4.5 dB`), ReplayGain 2.0, and synced bilingual `.lrc` lyrics.
+
+---
+
+## Native on all three platforms.
+
+<img src="assets/readme/showcase-three-platforms.png" alt="Saker native desktop interfaces on Windows 11 GPUI, Linux Jetson GTK4, and macOS Apple Silicon AppKit" width="100%">
+
+Each edition is written natively for its operating system's windowing toolkit, audio HAL, and hardware video decoder on a dedicated branch.
+
+| | **Windows** | **Linux · NVIDIA Jetson** | **macOS · Apple Silicon** |
 | :--- | :--- | :--- | :--- |
 | **Branch** | [`main`](https://github.com/dyucode/Saker/tree/main) | [`linux`](https://github.com/dyucode/Saker/tree/linux) | [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) |
 | **Status** | Stable · Microsoft Store | Stable · ARM64 `.deb` | Apple Silicon Native |
 | **Interface** | Rust + GPUI | Rust + GTK4 / libadwaita | Swift + AppKit |
-| **Hardware decode** | D3D11VA (up to 8K60) | NVDEC `nvv4l2decoder` (4K60) | VideoToolbox |
-| **Audio** | Pure-Rust WASAPI Exclusive | GStreamer / PipeWire · libmpv | Rust NEON + CoreAudio HAL |
-| **Download** | [Microsoft Store](https://apps.microsoft.com/detail/9nh790wzfmj3) · [Releases](https://github.com/dyucode/Saker/releases/latest) | [`.deb` package](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) | [`.dmg` / Branch](https://github.com/dyucode/Saker/tree/macos-native) |
+| **Video decode** | `D3D11VA` + DirectComposition (up to 8K60) | `nvv4l2decoder` NVDEC + NV12 GLSL (4K60) | `VideoToolbox` + Metal EDR |
+| **Audio output** | Rust WASAPI Exclusive Multi-Rate | GStreamer / PipeWire + `libmpv` | Rust ARM64 NEON + CoreAudio HAL |
+| **Download** | [Microsoft Store](https://apps.microsoft.com/detail/9nh790wzfmj3) · [Releases](https://github.com/dyucode/Saker/releases/latest) | [ARM64 `.deb`](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) · [`linux` Branch](https://github.com/dyucode/Saker/tree/linux) | [`macos-native` Branch](https://github.com/dyucode/Saker/tree/macos-native) · [Releases](https://github.com/dyucode/Saker/releases) |
 
 ---
 
 ## Install
 
-### Windows
+### Windows (x64 & ARM64)
 
 | Package | Best For | Link |
 | :--- | :--- | :--- |
-| **Microsoft Store** | One-click install & automatic updates | [Get Saker on Microsoft Store](https://apps.microsoft.com/detail/9nh790wzfmj3) |
-| **Desktop Installer / Portable** | Direct `.exe` installer, portable `.zip` & SHA-256 checksums | [Latest Windows Release](https://github.com/dyucode/Saker/releases/latest) |
+| **Microsoft Store** | One-click install, sandboxed MSIX & automatic updates | [Get Saker on Microsoft Store](https://apps.microsoft.com/detail/9nh790wzfmj3) |
+| **Desktop Installer & Portable** | Direct `.exe` setup, portable `.zip` & SHA-256 checksums | [Latest Windows Release](https://github.com/dyucode/Saker/releases/latest) |
 
 ### Linux · NVIDIA Jetson (ARM64)
 
@@ -85,11 +109,11 @@ Each platform is built with its own native toolkit on a dedicated branch.
 sudo apt install ./saker_*_arm64.deb
 ```
 
-Download the latest `.deb` from [Linux Releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true), or see the [`linux`](https://github.com/dyucode/Saker/tree/linux) branch for build instructions and Jetson Bluetooth setup.
+Download the `.deb` from [Linux Releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true), or visit the [`linux`](https://github.com/dyucode/Saker/tree/linux) branch for NVDEC benchmarks and the Jetson Bluetooth audio helper.
 
 ### macOS (Apple Silicon)
 
-See the [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) branch for native Apple Silicon builds and source instructions.
+Visit the [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) branch for Apple Silicon `.dmg` releases, M2 Pro benchmarks, and source build instructions.
 
 <details>
 <summary><b>Build from source (Windows)</b></summary>
@@ -109,6 +133,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [PLAYBACK-QA.md](docs/PLAYBACK-QA.md)
 
 <div align="center">
 
-[Report a Bug](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml) · [Request a Feature](https://github.com/dyucode/Saker/issues/new?template=feature_request.yml) · [Privacy Policy](docs/PRIVACY_POLICY.md) · [GPL-3.0 License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+[Report a Bug](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml) · [Request a Feature](https://github.com/dyucode/Saker/issues/new?template=feature_request.yml) · [Showcase Credits](docs/SHOWCASE_CREDITS.md) · [Privacy Policy](docs/PRIVACY_POLICY.md) · [GPL-3.0 License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
 </div>
