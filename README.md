@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/dyucode/Saker/main/assets/readme/saker-sunset.png" alt="Saker — Your movies. Your music. Right where you left off." width="100%">
+<img src="assets/readme/saker-hero-banner-nb.jpg" alt="Saker — Cinema meets Hi-Fi · Apple Silicon macOS Native Edition" width="100%">
 
 <br><br>
 
@@ -16,7 +16,7 @@ Swift & AppKit UI · Apple Zero-Copy `AVSampleBufferDisplayLayer` · Pure-Rust N
   <img src="https://img.shields.io/badge/DMG-31%20MB-080A0F?style=for-the-badge&color=F59E0B&labelColor=080A0F" alt="31 MB DMG">
 </p>
 
-[Windows](https://github.com/dyucode/Saker) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · **macOS** (`macos-native`) · [Release Notes](docs/RELEASE_NOTES_MACOS.md) · [CI Builds](https://github.com/dyucode/Saker/actions/workflows/ci.yml?query=branch%3Amacos-native)
+[Windows](https://github.com/dyucode/Saker) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · **macOS** (`macos-native`) · [Download v1.5.1 DMG](https://github.com/dyucode/Saker/releases/tag/v1.5.1-macos) · [CI Builds](https://github.com/dyucode/Saker/actions/workflows/ci.yml?query=branch%3Amacos-native)
 
 </div>
 
@@ -33,12 +33,18 @@ Swift & AppKit UI · Apple Zero-Copy `AVSampleBufferDisplayLayer` · Pure-Rust N
   </tr>
   <tr>
     <td width="50%" align="center">
+      <img src="assets/readme/macos/subtitle-editor.png" alt="Saker macOS — Frosted Subtitle Inspector & Direct On-Canvas Subtitle Editor" width="100%">
+      <br><sub><b>Cinema Subtitles & On-Canvas Editor</b> · Direct drag/pinch resize · 4 HDR/Cinema styles · Blu-ray PGS</sub>
+    </td>
+    <td width="50%" align="center">
       <img src="assets/readme/macos/music-audio.png" alt="Saker macOS — Pure-Rust NEON Lossless Music Stage" width="100%">
       <br><sub><b>Pure-Rust NEON Hi-Fi Stage</b> · CoreAudio AUHAL · 0ms Gapless · <b>1.65% CPU</b></sub>
     </td>
-    <td width="50%" align="center">
-      <img src="assets/readme/macos/welcome-hub.png" alt="Saker macOS — Darkroom Optical Obsidian Welcome Hub" width="100%">
-      <br><sub><b>Darkroom Optical Welcome Hub</b> · Resume with context · Built-in NAS Browser</sub>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="assets/readme/macos/welcome-hub.png" alt="Saker macOS — Darkroom Optical Obsidian Welcome Hub" width="85%">
+      <br><sub><b>Darkroom Optical Welcome Hub</b> · Pick up right where you left off · Built-in NAS / WebDAV / Jellyfin Browser</sub>
     </td>
   </tr>
 </table>
@@ -70,7 +76,7 @@ Swift & AppKit UI · Apple Zero-Copy `AVSampleBufferDisplayLayer` · Pure-Rust N
 
 - **Apple-Native Hybrid Video Kernel**: Automatically routes compatible 4K/8K HEVC & H.264 MKV/MP4 streams through Apple's zero-copy `AVSampleBufferDisplayLayer` / `AVFoundation` hardware XDR EDR pipeline, and hands off seamlessly at the exact timestamp to `libmpv` whenever subtitles, shaders, rotation, or PEQ are requested.
 - **Direct-Manipulation On-Canvas Subtitles**: Adjust subtitles directly on the live movie — drag vertically with magnetic black-bar snapping, resize via corner handles or Trackpad pinch/scroll, switch 4 cinema/HDR styles (`Cinema White`, `HDR Soft`, `Cinema Gold`, `Glass Box`), or hold `⌥ Option + Pinch/Scroll` anytime without opening a menu.
-- **Pure-Rust NEON CoreAudio AUHAL Music Engine**: Zero-overhead lossless playback (`FLAC`, `ALAC`, `WAV`, `AIFF`, `APE`, `WV`, `CUE`, `DSF`/`DFF`) with **end-to-end 24-bit integer DoP v1.1** USB DAC output, **0 ms gapless** transitions, 64-bit 10-band PEQ + AutoEQ `.txt` import, Bauer Crossfeed, and scrolling bilingual synced lyrics.
+- **Pure-Rust NEON CoreAudio AUHAL Music Engine**: Zero-overhead lossless playback (`FLAC`, `ALAC`, `WAV`, `AIFF`, `APE`, `WV`, `CUE`, `DSF`/`DFF`) with **end-to-end 24-bit integer DoP v1.1** USB DAC output, **0 ms gapless** transitions, 64-bit 10-band PEQ + AutoEQ `.txt` import, Bauer Crossfeed, and scrolling synced lyrics.
 - **Pick Up Where You Left Off**: Restores playback position, audio/subtitle track selection, and subtitle delay per file and across series episodes.
 - **Built-In NAS & Media Server Browser**: Native macOS `/Volumes/*` SMB share, WebDAV, and Jellyfin browsing with 120 Hz zero-snap-back seekbar and off-main-thread thumbnail previews.
 
