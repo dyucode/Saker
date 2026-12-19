@@ -1,12 +1,19 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/dyucode/Saker/main/assets/readme/keynote-linux.png" alt="Saker for Linux — 4K60 on 5 watts. Native Rust + GTK4 + Jetson Orin NVDEC." width="100%">
+<img src="assets/brand/saker-icon.png" alt="Saker" width="52" height="52">
+
+# Saker for Linux · Jetson
+
+**4K Blu-ray Remux at 4.9 W average board power.**  
+Rust + GTK4 / libadwaita media player built for NVIDIA Jetson Orin NVDEC and Linux ARM64.
+
+[Windows](https://github.com/dyucode/Saker) · **Linux · Jetson** (this branch) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [Download ARM64 `.deb`](https://github.com/dyucode/Saker/releases?q=linux&expanded=true)
 
 <br/>
 
-[Windows](https://github.com/dyucode/Saker) · **Linux · Jetson** (this branch) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [Linux Releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true)
+<img src="assets/readme/showcase-linux-hero.png" alt="Saker for Linux on NVIDIA Jetson Orin — GNOME GTK4 AdwHeaderBar, Stats for Nerds overlay, and 4.9 W average board power on 4K Blu-ray Remux" width="100%">
 
-<sub>Open-source GPL-3.0 · Rust + GTK4 / libadwaita · Jetson NVDEC + libmpv dual engine</sub>
+<sub>Interface visualization ([media & credits](docs/SHOWCASE_CREDITS.md)). Measured Jetson Orin Nano Super telemetry is listed below.</sub>
 
 </div>
 
@@ -14,42 +21,48 @@
 
 ## Install
 
-Download the latest `saker_*_arm64.deb` from [Linux Releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true), then:
+Download the latest `saker_*_arm64.deb` from [Linux Releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true), then install with `apt`:
 
 ```bash
 sudo apt install ./saker_*_arm64.deb
 ```
 
-Saker registers in the GNOME app grid and opens local and NAS video files directly from the file manager, including `.mkv`, `.mp4`, `.rmvb`, `.wmv`, and `.flv`.
+Saker registers in the GNOME application grid and opens local or NAS video and audio files directly from your file manager — including `.mkv`, `.mp4`, `.rmvb`, `.wmv`, `.flv`, `.avi`, and `.flac`.
 
 ---
 
-## Built for Jetson Orin.
+## Engineered for Jetson Orin.
 
-- **Hardware NVDEC pipeline.** H.265/HEVC (8-bit and 10-bit), H.264, AV1, and VP9 decode on NVIDIA's hardware NVDEC block via GStreamer `nvv4l2decoder`, scale in hardware via VIC (`nvvidconv`), and upload as NV12 dual-textures (`GL_R8` + `GL_RG8`) with an on-GPU BT.709 / BT.2020 shader — cutting upload bandwidth by 62.5%.
-- **4K Blu-ray remuxes from a NAS.** PGS bitmap subtitle tracks are safely drained without stalling `playbin3`; network shares receive 1 MiB reads and a 32 MiB / 5 s buffer.
-- **Automatic `libmpv` fallback.** Legacy formats (`RMVB`, `RM`, `WMV`, `FLV`, `AVI`, `MPEG`, `VOB`) and audio files route straight to the built-in `libmpv` engine. If GStreamer ever fails on an edge-case stream, Saker switches seamlessly to `libmpv`.
-- **Native GNOME darkroom interface.** One dark `AdwHeaderBar`, pure `#000000` canvas, hardware-alpha floating Stats for Nerds (`I`), native HiDPI subtitle overlay, track menus, and automatic resume.
+- **Hardware-accelerated NVDEC + NV12 GLSL upload.** H.265/HEVC (8-bit and Main 10), H.264, AV1, and VP9 decode on NVIDIA's NVDEC hardware block via GStreamer `nvv4l2decoder`, scale via hardware VIC (`nvvidconv`), and upload as dual NV12 planes (`GL_R8` + `GL_RG8`, 1.5 bytes/pixel vs. 4.0 bytes/pixel for RGBA8 at equal resolution — **62.5% less texture upload data per frame**) with an on-GPU BT.709 / BT.2020 GLSL color shader.
+- **Smooth 4K Blu-ray remuxes over NAS.** High-bitrate network streams use 1 MiB read blocks and a 32 MiB / 5 s queue while draining Blu-ray PGS bitmap subtitle tracks cleanly to avoid PGS-related `playbin3` pipeline stalls.
+- **Automatic `libmpv` compatibility engine.** Legacy formats (`RMVB`, `RM`, `WMV`, `FLV`, `AVI`, `MPEG`, `VOB`) and audio files route automatically to the built-in `libmpv` OpenGL/EGL engine, with runtime fallback for edge-case streams.
+- **Native GNOME dark interface.** Uses a single dark `AdwHeaderBar` (`ForceDark`), `#000000` playback canvas, floating `Stats for Nerds` overlay (`I`), HiDPI black-bar subtitles, track/speed popovers, and automatic position resume.
 
 ---
 
-## Verified hardware
+## Measured on NVIDIA Jetson Orin Nano Super
 
-Measured on **NVIDIA Jetson Orin Nano Super (8 GB)** · Ubuntu 24.04 · JetPack 7 · 2560×1440 display.
+Test configuration: **NVIDIA Jetson Orin Nano Super (8 GB)** · Ubuntu 24.04 · JetPack 7 · `2560×1440` display · total board power sampled via `tegrastats`.
 
-| Workload | Decoder | Result |
+| Workload | Active Pipeline | Measured Result |
 | :--- | :--- | :--- |
-| **4K60 HEVC 8-bit** | `nvv4l2decoder` (NVDEC) | `~9.5%` total CPU · `0` dropped frames |
-| **4K60 HEVC 10-bit (Main 10)** | `nvv4l2decoder` (NVDEC) | `~10.5%` total CPU · `0` dropped frames |
-| **4K Blu-ray Remux (66 Mbps over AFP)** | `nvv4l2decoder` + NV12 GLSL | `24.00 fps` locked · `0` dropped · `4.9 W` board power |
+| **4K60 HEVC 8-bit** | `nvv4l2decoder` (NVDEC) + NV12 GLSL | `~9.5%` total CPU · `0` dropped frames |
+| **4K60 HEVC 10-bit (Main 10)** | `nvv4l2decoder` (NVDEC) + BT.2020 GLSL | `~10.5%` total CPU · `0` dropped frames |
+| **4K Blu-ray Remux (66.3 Mbps over AFP NAS)** | `nvv4l2decoder` + 32 MiB NAS buffer | `24.00 fps` locked · `0` dropped · **`4.9 W` average board power** (`4.87 W` mean) |
 
-Other ARM64 and x86-64 Linux desktops run cleanly on the `libmpv` engine.
+Other ARM64 and x86-64 Linux desktops run out of the box on the built-in `libmpv` engine.
 
 ---
 
-## Jetson Bluetooth helper
+## Three native desktop editions.
 
-JetPack ships with Intel AX200 `btusb` blocked in favor of `btrtlusb` and disables A2DP Bluetooth audio. To pair headphones or speakers persistently across reboots:
+<img src="assets/readme/showcase-three-platforms.png" alt="Saker native desktop interfaces across Windows 11 GPUI, Linux Jetson GTK4, and macOS Apple Silicon AppKit" width="100%">
+
+---
+
+## Jetson Bluetooth audio helper
+
+JetPack disables A2DP Bluetooth audio and blocks Intel AX200 `btusb` in favor of `btrtlusb` by default. To enable persistent Bluetooth headphone/speaker pairing across reboots:
 
 ```bash
 sudo bash scripts/fix-jetson-bluetooth.sh
@@ -68,12 +81,12 @@ cargo run --release --manifest-path saker-linux/Cargo.toml
 bash packaging/debian/build-deb.sh   # outputs dist/saker_<version>_arm64.deb
 ```
 
-Requires Rust 1.88 or later. Every push is compiled and packaged on GitHub's ARM64 runner ([linux-ci.yml](.github/workflows/linux-ci.yml)).
+Requires Rust 1.88 or later. Every commit is built and packaged on GitHub's ARM64 runner ([`linux-ci.yml`](.github/workflows/linux-ci.yml)).
 
 ---
 
 <div align="center">
 
-[Report a Bug](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml) · [GPL-3.0 License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+[Report a Bug](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml) · [Showcase Credits](docs/SHOWCASE_CREDITS.md) · [GPL-3.0 License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
 </div>
