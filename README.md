@@ -7,7 +7,7 @@
 **Smooth 4K playback on an 8 GB, 5 W edge board.**<br>
 Rust and GTK4 for the window. NVDEC for video. libmpv for everything else.
 
-[Windows](https://github.com/dyucode/Saker) · **Linux · Jetson** (this branch) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [Linux releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) · [简体中文](docs/README.zh-CN.md)
+[Windows](https://github.com/dyucode/Saker) · **Linux · Jetson** (this branch) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [Linux releases](https://github.com/dyucode/Saker/releases?q=linux&expanded=true)
 
 [![linux-ci](https://img.shields.io/github/actions/workflow/status/dyucode/Saker/linux-ci.yml?branch=linux&style=for-the-badge&label=linux%20CI)](https://github.com/dyucode/Saker/actions/workflows/linux-ci.yml?query=branch%3Alinux)
 [![Platform](https://img.shields.io/badge/Platform-ARM64%20%C2%B7%20Jetson%20Orin-76b900?style=for-the-badge&logo=nvidia&logoColor=white)](#tested-hardware)
