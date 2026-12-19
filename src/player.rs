@@ -21,6 +21,7 @@ use std::time::Duration;
 
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "ts", "m2ts", "mpg", "mpeg", "3gp",
+    "rmvb", "rm",
 ];
 
 // Integer observation IDs for O(1) zero-allocation jump-table event dispatch (no per-frame CStr compare!)
@@ -45,6 +46,18 @@ const OBS_AUDIO_FMT: u64 = 18;
 const OBS_EOF_REACHED: u64 = 19;
 const OBS_CURRENT_AO: u64 = 20;
 const OBS_AUDIO_DEVICE_LIST: u64 = 21;
+const OBS_TRACK_LIST_COUNT: u64 = 22;
+const OBS_CHAPTER_LIST_COUNT: u64 = 23;
+const OBS_AID: u64 = 24;
+const OBS_SID: u64 = 25;
+
+#[derive(Default)]
+struct TrackChapterCache {
+    epoch: u64,
+    tracks: Vec<MediaTrack>,
+    chapters: Vec<ChapterItem>,
+    active_sub_is_bitmap: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct MediaTrack {
@@ -871,12 +884,107 @@ pub fn compute_auto_letterbox_subtitle(
     }
 }
 
+/// Reads `track-list` and active bitmap-subtitle flag from `libmpv` strictly on the background
+/// `saker-mpv-events` thread so the GPUI thread never blocks on `libmpv`'s core lock.
+/// # Safety
+/// `handle` must be a valid, active `mpv_handle`.
+unsafe fn read_tracks_and_bitmap_from_mpv(
+    lib: &MpvLib,
+    handle: *mut c_void,
+) -> (Vec<MediaTrack>, bool) {
+    // SAFETY: Caller guarantees valid `mpv_handle`.
+    let count = unsafe { lib.get_prop_i64_cstr(handle, c"track-list/count") }.unwrap_or(0);
+    let mut out = Vec::new();
+    let mut sub_is_bitmap = false;
+    for i in 0..count.clamp(0, 64) {
+        // SAFETY: Valid `mpv_handle` property reads.
+        let kind = unsafe { lib.get_prop_string(handle, &format!("track-list/{i}/type")) }
+            .unwrap_or_default();
+        if kind != "audio" && kind != "sub" {
+            continue;
+        }
+        // SAFETY: Valid `mpv_handle` property reads.
+        let (id, title, lang, codec, selected) = unsafe {
+            (
+                lib.get_prop_i64(handle, &format!("track-list/{i}/id"))
+                    .unwrap_or(0),
+                lib.get_prop_string(handle, &format!("track-list/{i}/title"))
+                    .unwrap_or_default(),
+                lib.get_prop_string(handle, &format!("track-list/{i}/lang"))
+                    .unwrap_or_default(),
+                lib.get_prop_string(handle, &format!("track-list/{i}/codec"))
+                    .unwrap_or_default(),
+                lib.get_prop_string(handle, &format!("track-list/{i}/selected"))
+                    .is_some_and(|v| v == "yes"),
+            )
+        };
+        if kind == "sub" && selected && is_bitmap_subtitle_codec(&codec) {
+            sub_is_bitmap = true;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if !title.is_empty() {
+            parts.push(title);
+        }
+        if !lang.is_empty() {
+            parts.push(lang.to_uppercase());
+        }
+        if !codec.is_empty() {
+            parts.push(codec.to_uppercase());
+        }
+        let label = if parts.is_empty() {
+            format!("Track #{id}")
+        } else {
+            parts.join(" · ")
+        };
+        out.push(MediaTrack {
+            id,
+            kind,
+            label,
+            selected,
+        });
+    }
+    if !sub_is_bitmap
+        // SAFETY: Valid `mpv_handle` fallback probe for `current-tracks/sub/codec`.
+        && let Some(codec) = unsafe { lib.get_prop_string(handle, "current-tracks/sub/codec") }
+        && is_bitmap_subtitle_codec(&codec)
+    {
+        sub_is_bitmap = true;
+    }
+    (out, sub_is_bitmap)
+}
+
+/// Reads `chapter-list` from `libmpv` strictly on the background `saker-mpv-events` thread.
+/// # Safety
+/// `handle` must be a valid, active `mpv_handle`.
+unsafe fn read_chapters_from_mpv(lib: &MpvLib, handle: *mut c_void) -> Vec<ChapterItem> {
+    // SAFETY: Caller guarantees valid `mpv_handle`.
+    let count = unsafe { lib.get_prop_i64_cstr(handle, c"chapter-list/count") }.unwrap_or(0);
+    let mut out = Vec::new();
+    for i in 0..count.clamp(0, 128) {
+        // SAFETY: Valid `mpv_handle`.
+        let title = unsafe { lib.get_prop_string(handle, &format!("chapter-list/{i}/title")) }
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("Chapter {}", i + 1));
+        // SAFETY: Valid `mpv_handle`.
+        let time_secs = unsafe { lib.get_prop_double(handle, &format!("chapter-list/{i}/time")) }
+            .unwrap_or(0.0);
+        out.push(ChapterItem {
+            index: i as usize,
+            title,
+            time_secs,
+        });
+    }
+    out
+}
+
 pub struct MpvEngine {
     lib: Arc<MpvLib>,
     handle: SendPtr,
     shutdown: Arc<AtomicBool>,
     pub hot: Arc<HotPlaybackState>,
     cold: Arc<Mutex<ColdMediaMetadata>>,
+    track_cache: Arc<Mutex<TrackChapterCache>>,
+    media_epoch: Arc<AtomicU64>,
     pending_resume_secs: Arc<Mutex<Option<f64>>>,
     metrics: Mutex<ProcessMetricsSampler>,
     seek_mailbox: Arc<LockFreeSeekMailbox>,
@@ -1063,6 +1171,12 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"sub-ass-force-margins", c"yes");
             let sub_pos_s = format!("{}", cfg.sub_pos.clamp(50, 135));
             lib.set_option(handle, "sub-pos", &sub_pos_s);
+            let sub_col = if cfg.sub_color.trim().is_empty() {
+                crate::storage::DEFAULT_SUB_COLOR
+            } else {
+                cfg.sub_color.trim()
+            };
+            lib.set_option(handle, "sub-color", sub_col);
             lib.set_option_cstr(handle, c"sub-back-color", c"#00000000");
             lib.set_option_cstr(handle, c"sub-border-color", c"#D8000000");
             lib.set_option_cstr(handle, c"sub-border-size", c"2.0");
@@ -1135,6 +1249,20 @@ impl MpvEngine {
                 c"audio-device-list",
                 MPV_FORMAT_NONE,
             );
+            lib.observe(
+                handle,
+                OBS_TRACK_LIST_COUNT,
+                c"track-list/count",
+                MPV_FORMAT_NONE,
+            );
+            lib.observe(
+                handle,
+                OBS_CHAPTER_LIST_COUNT,
+                c"chapter-list/count",
+                MPV_FORMAT_NONE,
+            );
+            lib.observe(handle, OBS_AID, c"aid", MPV_FORMAT_NONE);
+            lib.observe(handle, OBS_SID, c"sid", MPV_FORMAT_NONE);
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1145,6 +1273,8 @@ impl MpvEngine {
             current_vo: SharedString::new_static("gpu-next"),
             ..Default::default()
         }));
+        let track_cache = Arc::new(Mutex::new(TrackChapterCache::default()));
+        let media_epoch = Arc::new(AtomicU64::new(0));
         let pending_resume_secs = Arc::new(Mutex::new(None));
 
         let ev_lib = lib.clone();
@@ -1152,6 +1282,8 @@ impl MpvEngine {
         let ev_shutdown = shutdown.clone();
         let ev_hot = hot.clone();
         let ev_cold = cold.clone();
+        let ev_track_cache = track_cache.clone();
+        let ev_media_epoch = media_epoch.clone();
         let ev_resume = pending_resume_secs.clone();
         let ev_wake_tx = wake_tx;
         let event_thread = thread::Builder::new()
@@ -1236,6 +1368,22 @@ impl MpvEngine {
                             unsafe {
                                 ev_lib.set_prop_cstr(raw_handle, c"start", c"none");
                             }
+                            let ep = ev_media_epoch.load(Ordering::Acquire);
+                            // SAFETY: `raw_handle` is valid on this background event thread.
+                            let (tracks, sub_is_bmp) =
+                                unsafe { read_tracks_and_bitmap_from_mpv(&ev_lib, raw_handle) };
+                            // SAFETY: `raw_handle` is valid on this background event thread.
+                            let chapters = unsafe { read_chapters_from_mpv(&ev_lib, raw_handle) };
+                            {
+                                let mut tc = ev_track_cache.lock();
+                                if ev_media_epoch.load(Ordering::Acquire) == ep {
+                                    tc.epoch = ep;
+                                    tc.tracks = tracks;
+                                    tc.chapters = chapters;
+                                    tc.active_sub_is_bitmap = sub_is_bmp;
+                                }
+                            }
+                            ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                             set_display_keep_awake(!ev_hot.is_paused.load(Ordering::Relaxed));
                             let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                         }
@@ -1263,6 +1411,43 @@ impl MpvEngine {
                             let prop = unsafe { &*ev.data.cast::<MpvEventProperty>() };
                             if ev.reply_userdata == OBS_AUDIO_DEVICE_LIST {
                                 ev_hot.audio_hotplug_gen.fetch_add(1, Ordering::Release);
+                                let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
+                                continue;
+                            }
+                            if matches!(
+                                ev.reply_userdata,
+                                OBS_TRACK_LIST_COUNT | OBS_AID | OBS_SID
+                            ) {
+                                let ep = ev_media_epoch.load(Ordering::Acquire);
+                                // SAFETY: `raw_handle` is valid on this background event thread.
+                                let (tracks, sub_is_bmp) = unsafe {
+                                    read_tracks_and_bitmap_from_mpv(&ev_lib, raw_handle)
+                                };
+                                {
+                                    let mut tc = ev_track_cache.lock();
+                                    if ev_media_epoch.load(Ordering::Acquire) == ep {
+                                        tc.epoch = ep;
+                                        tc.tracks = tracks;
+                                        tc.active_sub_is_bitmap = sub_is_bmp;
+                                    }
+                                }
+                                ev_hot.cold_gen.fetch_add(1, Ordering::Release);
+                                let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
+                                continue;
+                            }
+                            if ev.reply_userdata == OBS_CHAPTER_LIST_COUNT {
+                                let ep = ev_media_epoch.load(Ordering::Acquire);
+                                // SAFETY: `raw_handle` is valid on this background event thread.
+                                let chapters =
+                                    unsafe { read_chapters_from_mpv(&ev_lib, raw_handle) };
+                                {
+                                    let mut tc = ev_track_cache.lock();
+                                    if ev_media_epoch.load(Ordering::Acquire) == ep {
+                                        tc.epoch = ep;
+                                        tc.chapters = chapters;
+                                    }
+                                }
+                                ev_hot.cold_gen.fetch_add(1, Ordering::Release);
                                 let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                                 continue;
                             }
@@ -1545,6 +1730,8 @@ impl MpvEngine {
             shutdown,
             hot,
             cold,
+            track_cache,
+            media_epoch,
             pending_resume_secs,
             metrics: Mutex::new(ProcessMetricsSampler::new()),
             seek_mailbox,
@@ -1762,101 +1949,52 @@ impl MpvEngine {
 
     #[must_use]
     pub fn query_tracks(&self) -> Vec<MediaTrack> {
-        let h = self.handle.0;
-        // SAFETY: `self.handle.0` is valid for the entire lifetime of `MpvEngine`.
-        let count = unsafe { self.lib.get_prop_i64_cstr(h, c"track-list/count") }.unwrap_or(0);
-        let mut out = Vec::new();
-        for i in 0..count.clamp(0, 64) {
-            // SAFETY: Valid `mpv_handle` property reads.
-            let kind = unsafe { self.lib.get_prop_string(h, &format!("track-list/{i}/type")) }
-                .unwrap_or_default();
-            if kind != "audio" && kind != "sub" {
-                continue;
-            }
-            // SAFETY: Valid `mpv_handle` property reads.
-            let (id, title, lang, codec, selected) = unsafe {
-                (
-                    self.lib
-                        .get_prop_i64(h, &format!("track-list/{i}/id"))
-                        .unwrap_or(0),
-                    self.lib
-                        .get_prop_string(h, &format!("track-list/{i}/title"))
-                        .unwrap_or_default(),
-                    self.lib
-                        .get_prop_string(h, &format!("track-list/{i}/lang"))
-                        .unwrap_or_default(),
-                    self.lib
-                        .get_prop_string(h, &format!("track-list/{i}/codec"))
-                        .unwrap_or_default(),
-                    self.lib
-                        .get_prop_string(h, &format!("track-list/{i}/selected"))
-                        .is_some_and(|v| v == "yes"),
-                )
-            };
-            let mut parts: Vec<String> = Vec::new();
-            if !title.is_empty() {
-                parts.push(title);
-            }
-            if !lang.is_empty() {
-                parts.push(lang.to_uppercase());
-            }
-            if !codec.is_empty() {
-                parts.push(codec.to_uppercase());
-            }
-            let label = if parts.is_empty() {
-                format!("Track #{id}")
-            } else {
-                parts.join(" · ")
-            };
-            out.push(MediaTrack {
-                id,
-                kind,
-                label,
-                selected,
-            });
+        let ep = self.media_epoch.load(Ordering::Acquire);
+        let tc = self.track_cache.lock();
+        if tc.epoch == ep {
+            tc.tracks.clone()
+        } else {
+            Vec::new()
         }
-        out
     }
 
     #[must_use]
     pub fn query_chapters(&self) -> Vec<ChapterItem> {
-        let h = self.handle.0;
-        // SAFETY: Valid `mpv_handle`.
-        let count = unsafe { self.lib.get_prop_i64_cstr(h, c"chapter-list/count") }.unwrap_or(0);
-        let mut out = Vec::new();
-        for i in 0..count.clamp(0, 128) {
-            // SAFETY: Valid `mpv_handle`.
-            let title = unsafe {
-                self.lib
-                    .get_prop_string(h, &format!("chapter-list/{i}/title"))
-            }
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| format!("Chapter {}", i + 1));
-            // SAFETY: Valid `mpv_handle`.
-            let time_secs = unsafe {
-                self.lib
-                    .get_prop_double(h, &format!("chapter-list/{i}/time"))
-            }
-            .unwrap_or(0.0);
-            out.push(ChapterItem {
-                index: i as usize,
-                title,
-                time_secs,
-            });
+        let ep = self.media_epoch.load(Ordering::Acquire);
+        let tc = self.track_cache.lock();
+        if tc.epoch == ep {
+            tc.chapters.clone()
+        } else {
+            Vec::new()
         }
-        out
     }
 
     pub fn select_audio_track(&self, id: i64) {
         let val = if id <= 0 { "no".into() } else { id.to_string() };
-        // SAFETY: Valid `mpv_handle`.
-        unsafe { self.lib.set_prop_string(self.handle.0, "aid", &val) };
+        {
+            let mut tc = self.track_cache.lock();
+            for tr in &mut tc.tracks {
+                if tr.kind == "audio" {
+                    tr.selected = id > 0 && tr.id == id;
+                }
+            }
+        }
+        // SAFETY: Valid `mpv_handle`; async string write never blocks the UI thread.
+        unsafe { self.lib.set_prop_string_async(self.handle.0, c"aid", &val) };
     }
 
     pub fn select_sub_track(&self, id: i64) {
         let val = if id <= 0 { "no".into() } else { id.to_string() };
-        // SAFETY: Valid `mpv_handle`.
-        unsafe { self.lib.set_prop_string(self.handle.0, "sid", &val) };
+        {
+            let mut tc = self.track_cache.lock();
+            for tr in &mut tc.tracks {
+                if tr.kind == "sub" {
+                    tr.selected = id > 0 && tr.id == id;
+                }
+            }
+        }
+        // SAFETY: Valid `mpv_handle`; async string write never blocks the UI thread.
+        unsafe { self.lib.set_prop_string_async(self.handle.0, c"sid", &val) };
     }
 
     /// Dynamically lifts subtitles above the floating Video OSC when chrome is visible.
@@ -1870,6 +2008,14 @@ impl MpvEngine {
 
     pub fn load_file(&self, path: &str, start_secs: Option<f64>) {
         let audio_only = is_audio_path(path);
+        let next_epoch = self.media_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut tc = self.track_cache.lock();
+            tc.epoch = next_epoch;
+            tc.tracks.clear();
+            tc.chapters.clear();
+            tc.active_sub_is_bitmap = false;
+        }
         self.seek_mailbox.reset();
         self.prefetch_offset_slot.store(u64::MAX, Ordering::Release);
         self.last_prefetch_bucket.store(u64::MAX, Ordering::Relaxed);
@@ -2148,44 +2294,26 @@ impl MpvEngine {
         }
     }
 
+    pub fn set_sub_color(&self, hex: &str) {
+        let clean = if hex.trim().is_empty() {
+            crate::storage::DEFAULT_SUB_COLOR
+        } else {
+            hex.trim()
+        };
+        // SAFETY: Valid `mpv_handle`; async string write never blocks the UI thread.
+        unsafe {
+            self.lib
+                .set_prop_string_async(self.handle.0, c"sub-color", clean);
+        }
+    }
+
     /// Returns `true` when the currently selected subtitle track is a bitmap/image stream
-    /// (e.g. Blu-ray `hdmv_pgs_subtitle` / DVD `dvd_subtitle`).
+    /// (e.g. Blu-ray `hdmv_pgs_subtitle` / DVD `dvd_subtitle`). Reads from background cache.
     #[must_use]
     pub fn active_subtitle_is_bitmap(&self) -> bool {
-        let h = self.handle.0;
-        // SAFETY: `self.handle.0` is valid for the entire lifetime of `MpvEngine`.
-        if let Some(codec) = unsafe { self.lib.get_prop_string(h, "current-tracks/sub/codec") }
-            && !codec.is_empty()
-        {
-            return is_bitmap_subtitle_codec(&codec);
-        }
-        // Fallback: inspect `track-list` in case `current-tracks/sub` hasn't settled yet.
-        // SAFETY: Valid `mpv_handle`.
-        let count = unsafe { self.lib.get_prop_i64_cstr(h, c"track-list/count") }.unwrap_or(0);
-        for i in 0..count.clamp(0, 64) {
-            // SAFETY: Valid `mpv_handle`.
-            let is_sub = unsafe { self.lib.get_prop_string(h, &format!("track-list/{i}/type")) }
-                .is_some_and(|t| t == "sub");
-            if !is_sub {
-                continue;
-            }
-            // SAFETY: Valid `mpv_handle`.
-            let selected = unsafe {
-                self.lib
-                    .get_prop_string(h, &format!("track-list/{i}/selected"))
-            }
-            .is_some_and(|v| v == "yes");
-            if selected {
-                // SAFETY: Valid `mpv_handle`.
-                if let Some(codec) = unsafe {
-                    self.lib
-                        .get_prop_string(h, &format!("track-list/{i}/codec"))
-                } {
-                    return is_bitmap_subtitle_codec(&codec);
-                }
-            }
-        }
-        false
+        let ep = self.media_epoch.load(Ordering::Acquire);
+        let tc = self.track_cache.lock();
+        tc.epoch == ep && tc.active_sub_is_bitmap
     }
 
     pub fn set_secondary_subtitle_track(&self, id: i64) {
@@ -2193,7 +2321,7 @@ impl MpvEngine {
         unsafe {
             if id <= 0 {
                 self.lib
-                    .set_prop_cstr(self.handle.0, c"secondary-sid", c"no");
+                    .set_prop_string_async(self.handle.0, c"secondary-sid", "no");
             } else {
                 self.lib
                     .set_prop_i64_async(self.handle.0, c"secondary-sid", id);
@@ -2263,18 +2391,18 @@ impl MpvEngine {
     pub fn cycle_aspect_mode(&self) -> u32 {
         let next = (self.hot.aspect_mode.load(Ordering::Relaxed) + 1) % 4;
         self.hot.aspect_mode.store(next, Ordering::Relaxed);
-        // SAFETY: Valid `mpv_handle`; toggles Auto / 16:9 / Fill-Crop (`panscan=1.0`) / 4:3.
+        // SAFETY: Valid `mpv_handle`; toggles Auto / 16:9 / Fill-Crop (`panscan=1.0`) / 4:3 asynchronously.
         unsafe {
             match next {
                 1 => {
                     self.lib
                         .set_prop_double_async(self.handle.0, c"panscan", 0.0);
                     self.lib
-                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"16:9");
+                        .set_prop_string_async(self.handle.0, c"video-aspect-override", "16:9");
                 }
                 2 => {
                     self.lib
-                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"-1");
+                        .set_prop_string_async(self.handle.0, c"video-aspect-override", "-1");
                     self.lib
                         .set_prop_double_async(self.handle.0, c"panscan", 1.0);
                 }
@@ -2282,13 +2410,13 @@ impl MpvEngine {
                     self.lib
                         .set_prop_double_async(self.handle.0, c"panscan", 0.0);
                     self.lib
-                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"4:3");
+                        .set_prop_string_async(self.handle.0, c"video-aspect-override", "4:3");
                 }
                 _ => {
                     self.lib
                         .set_prop_double_async(self.handle.0, c"panscan", 0.0);
                     self.lib
-                        .set_prop_cstr(self.handle.0, c"video-aspect-override", c"-1");
+                        .set_prop_string_async(self.handle.0, c"video-aspect-override", "-1");
                 }
             }
         }
@@ -2298,16 +2426,16 @@ impl MpvEngine {
     pub fn rotate_90_cw(&self) -> u32 {
         let next = (self.hot.rotation_quadrant.load(Ordering::Relaxed) + 1) % 4;
         self.hot.rotation_quadrant.store(next, Ordering::Relaxed);
-        let deg_cstr = match next {
-            1 => c"90",
-            2 => c"180",
-            3 => c"270",
-            _ => c"0",
+        let deg = match next {
+            1 => "90",
+            2 => "180",
+            3 => "270",
+            _ => "0",
         };
-        // SAFETY: Valid `mpv_handle`.
+        // SAFETY: Valid `mpv_handle`; async string write never blocks the UI thread.
         unsafe {
             self.lib
-                .set_prop_cstr(self.handle.0, c"video-rotate", deg_cstr);
+                .set_prop_string_async(self.handle.0, c"video-rotate", deg);
         }
         next * 90
     }
@@ -2916,6 +3044,12 @@ impl MediaBackend {
     pub fn set_sub_pos(&self, pos: i32) {
         if let Self::Mpv(e) = self {
             e.set_sub_pos(pos);
+        }
+    }
+
+    pub fn set_sub_color(&self, hex: &str) {
+        if let Self::Mpv(e) = self {
+            e.set_sub_color(hex);
         }
     }
 

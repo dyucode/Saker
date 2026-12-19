@@ -436,8 +436,12 @@ pub struct PlayerView {
     media_controls_tx: Sender<crate::platform::media_controls::MediaControlEvent>,
 
     // P1/P2 UI states: Online Subtitles and NAS/WebDAV/Jellyfin browser
-    online_sub_hits: Vec<crate::online_subtitles::OnlineSubtitleHit>,
-    online_sub_loading: bool,
+    is_dragging_subtitle: bool,
+    sub_drag_moved: bool,
+    sub_drag_start_y: f32,
+    sub_drag_start_pos: i32,
+    sub_direct_adjust_open: bool,
+    open_request_id: u64,
     remote_browse_items: Vec<crate::media_server::RemoteMediaItem>,
     remote_browse_loading: bool,
     remote_browse_error: Option<String>,
@@ -633,8 +637,12 @@ impl PlayerView {
             context_menu_pos: (0.0, 0.0),
             media_controls: None,
             media_controls_tx,
-            online_sub_hits: Vec::new(),
-            online_sub_loading: false,
+            is_dragging_subtitle: false,
+            sub_drag_moved: false,
+            sub_drag_start_y: 0.0,
+            sub_drag_start_pos: 100,
+            sub_direct_adjust_open: false,
+            open_request_id: 0,
             remote_browse_items: Vec::new(),
             remote_browse_loading: false,
             remote_browse_error: None,
@@ -1164,48 +1172,74 @@ impl PlayerView {
         }
     }
 
-    pub(super) fn trigger_online_subtitle_search(&mut self, cx: &mut Context<Self>) {
-        if self.online_sub_loading || self.snapshot.file_path.is_empty() {
+    pub(super) fn apply_subtitle_color(&mut self, hex: &str, cx: &mut Context<Self>) {
+        self.config.sub_color = hex.to_string();
+        if let Some(eng) = self.engine() {
+            eng.set_sub_color(hex);
+        }
+        crate::storage::save_config(&self.config);
+        let label = crate::storage::SUBTITLE_COLOR_PRESETS
+            .iter()
+            .find(|(h, _, _, _)| h.eq_ignore_ascii_case(hex))
+            .map_or(hex, |(_, zh, en, _)| self.config.lang().tr(zh, en));
+        let msg = if self.config.lang() == UiLang::ZhCn {
+            format!("字幕颜色 {label}")
+        } else {
+            format!("Subtitle Color {label}")
+        };
+        self.show_osd(icons::SUBTITLES, msg, cx);
+        cx.notify();
+    }
+
+    pub(super) fn begin_subtitle_drag(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+        let effective = self.effective_sub_layout();
+        self.is_dragging_subtitle = true;
+        self.sub_drag_moved = false;
+        self.sub_drag_start_y = mouse_y;
+        self.sub_drag_start_pos = effective.pos.clamp(50, 135);
+        self.canvas_drag = None;
+        cx.notify();
+    }
+
+    pub(super) fn update_subtitle_drag(
+        &mut self,
+        mouse_y: f32,
+        win_h: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sub_drag_moved && (mouse_y - self.sub_drag_start_y).abs() < 4.0 {
             return;
         }
-        self.online_sub_loading = true;
-        self.online_sub_hits.clear();
-        let target = self.snapshot.file_path.to_string();
-        let prefer_zh = self.config.lang() == UiLang::ZhCn;
-        let win = self.win_handle;
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = std::thread::Builder::new()
-            .name("saker-online-sub".into())
-            .spawn(move || {
-                let res = crate::online_subtitles::search_online_subtitles(&target, prefer_zh);
-                let _ = tx.send_blocking(res);
-            });
-        cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
-                let _ = update_view_safe(win, &this, cx, |view, cx| {
-                    view.online_sub_loading = false;
-                    match res {
-                        Ok(hits) => {
-                            if hits.is_empty() {
-                                let msg = view.config.lang().tr(
-                                    "未找到匹配的在线字幕",
-                                    "No matching online subtitles found",
-                                );
-                                view.show_osd(icons::SUBTITLES, msg, cx);
-                            }
-                            view.online_sub_hits = hits;
-                        }
-                        Err(e) => {
-                            view.show_osd(icons::SUBTITLES, e, cx);
-                        }
-                    }
-                    cx.notify();
-                })
-                .await;
+        self.sub_drag_moved = true;
+        self.config.sub_auto_fit = false;
+        let px_per_unit = (win_h.max(240.0) * 0.008).max(2.0);
+        let delta = ((mouse_y - self.sub_drag_start_y) / px_per_unit).round() as i32;
+        let next = (self.sub_drag_start_pos + delta).clamp(50, 135);
+        if next != self.config.sub_pos {
+            self.config.sub_pos = next;
+            if let Some(eng) = self.engine() {
+                eng.set_sub_pos(next);
             }
-        })
-        .detach();
-        cx.notify();
+            let msg = if self.config.lang() == UiLang::ZhCn {
+                format!("字幕位置 {next}%")
+            } else {
+                format!("Subtitle Pos {next}%")
+            };
+            self.show_osd(icons::SUBTITLES, msg, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn finish_subtitle_drag(&mut self, cx: &mut Context<Self>) {
+        if self.is_dragging_subtitle {
+            let moved = self.sub_drag_moved;
+            self.is_dragging_subtitle = false;
+            self.sub_drag_moved = false;
+            if moved {
+                crate::storage::save_config(&self.config);
+            }
+            cx.notify();
+        }
     }
 
     pub(super) fn trigger_remote_server_browse(&mut self, raw_input: &str, cx: &mut Context<Self>) {
@@ -1709,8 +1743,8 @@ impl PlayerView {
         self.chapter_suffixes.clear();
         self.chapter_suffixes.shrink_to_fit();
         self.clear_active_sub_cues();
-        self.online_sub_hits.clear();
-        self.online_sub_hits.shrink_to_fit();
+        self.is_dragging_subtitle = false;
+        self.sub_direct_adjust_open = false;
         self.remote_browse_items.clear();
         self.remote_browse_items.shrink_to_fit();
         self.thumbnailer.clear();
@@ -1816,13 +1850,45 @@ impl PlayerView {
 
         self.save_current_progress();
 
+        self.open_request_id = self.open_request_id.wrapping_add(1);
+        let req_id = self.open_request_id;
         // Native `.cue` sheet interception: parse Red Book CDDA split tracks (UTF-8 / GBK)
-        // and open the companion lossless album file with zero-gap chapter jumps!
-        let cue_parsed = if Path::new(trimmed)
+        // off the UI thread when stored on a network/mapped share so slow NAS never blocks GPUI!
+        let is_cue = Path::new(trimmed)
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
-        {
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"));
+        if is_cue && !crate::mmap_io::is_local_fixed_drive(Path::new(trimmed)) {
+            let cue_path = PathBuf::from(trimmed);
+            let win = self.win_handle;
+            let (tx, rx) = async_channel::bounded(1);
+            let _ = std::thread::Builder::new()
+                .name("saker-cue-parse".into())
+                .spawn(move || {
+                    let _ = tx.send_blocking(crate::cue_sheet::parse_cue_file(&cue_path));
+                });
+            cx.spawn(async move |this, cx| {
+                if let Ok(res) = rx.recv().await {
+                    let _ = update_view_safe(win, &this, cx, |view, cx| {
+                        if view.open_request_id != req_id {
+                            return;
+                        }
+                        match res {
+                            Ok(sheet) => {
+                                let audio_p = sheet.audio_path.to_string_lossy().into_owned();
+                                view.active_cue = Some(sheet);
+                                view.open_media_path(&audio_p, allow_resume, allow_resize, cx);
+                            }
+                            Err(err) => view.show_osd(icons::CLOSE, err, cx),
+                        }
+                    })
+                    .await;
+                }
+            })
+            .detach();
+            return;
+        }
+        let cue_parsed = if is_cue {
             match crate::cue_sheet::parse_cue_file(Path::new(trimmed)) {
                 Ok(sheet) => Some(sheet),
                 Err(err) => {
@@ -1838,7 +1904,15 @@ impl PlayerView {
             |s| s.audio_path.to_string_lossy().into_owned(),
         );
         let media_path = resolved_media_path.as_str();
-        self.active_cue = cue_parsed;
+        if let Some(sheet) = cue_parsed {
+            self.active_cue = Some(sheet);
+        } else if !self
+            .active_cue
+            .as_ref()
+            .is_some_and(|c| c.audio_path.to_string_lossy().eq_ignore_ascii_case(trimmed))
+        {
+            self.active_cue = None;
+        }
 
         let Some(eng) = self.ensure_engine_for_path(media_path) else {
             cx.notify();
@@ -2739,11 +2813,21 @@ impl PlayerView {
     }
 
     fn paste_or_open_url(&mut self, cx: &mut Context<Self>) {
-        if let Some(clip) = read_clipboard_trimmed(cx)
-            && (is_remote_url(&clip) || clip.starts_with("\\\\") || Path::new(&clip).exists())
-        {
-            self.open_media_path(&clip, true, true, cx);
-            return;
+        if let Some(clip) = read_clipboard_trimmed(cx) {
+            let p = Path::new(&clip);
+            let has_win_drive_prefix = clip.len() >= 3
+                && clip.as_bytes()[0].is_ascii_alphabetic()
+                && clip.as_bytes()[1] == b':'
+                && matches!(clip.as_bytes()[2], b'\\' | b'/');
+            let looks_like_media_path = is_remote_url(&clip)
+                || clip.starts_with("\\\\")
+                || (has_win_drive_prefix
+                    && (!crate::mmap_io::is_local_fixed_drive(p) || p.exists()))
+                || (crate::mmap_io::is_local_fixed_drive(p) && p.exists());
+            if looks_like_media_path {
+                self.open_media_path(&clip, true, true, cx);
+                return;
+            }
         }
         self.open_url_dialog(cx);
     }
@@ -5175,8 +5259,16 @@ impl Render for PlayerView {
                 if this.is_dragging_seek {
                     this.finish_seek_drag(cx);
                 }
+                if this.is_dragging_subtitle {
+                    this.finish_subtitle_drag(cx);
+                }
                 this.is_dragging_volume = false;
                 this.is_dragging_stats = false;
+            }
+            if this.is_dragging_subtitle {
+                let vp = window.viewport_size();
+                this.update_subtitle_drag(f32::from(ev.position.y), f32::from(vp.height), cx);
+                return;
             }
             if this.is_dragging_seek {
                 let vp = window.viewport_size();
@@ -5242,6 +5334,9 @@ impl Render for PlayerView {
             }
             if this.is_dragging_seek {
                 this.finish_seek_drag(cx);
+            }
+            if this.is_dragging_subtitle {
+                this.finish_subtitle_drag(cx);
             }
             this.is_dragging_stats = false;
             this.is_dragging_volume = false;
@@ -5436,6 +5531,10 @@ impl Render for PlayerView {
                                     }
                                     return;
                                 }
+                                if ev.modifiers.alt {
+                                    this.begin_subtitle_drag(f32::from(ev.position.y), cx);
+                                    return;
+                                }
                                 this.press_seq_counter = this.press_seq_counter.wrapping_add(1);
                                 let seq = this.press_seq_counter;
                                 let scale = window.scale_factor();
@@ -5490,6 +5589,14 @@ impl Render for PlayerView {
                     v.child(self.render_native_subtitle_overlay(
                         window,
                         show_video_chrome || self.chrome_alpha > 0.01,
+                        cx,
+                    ))
+                })
+                .when(self.sub_direct_adjust_open && !self.is_pip, |v| {
+                    v.child(self.render_direct_subtitle_adjust_bar(
+                        window,
+                        show_video_chrome || self.chrome_alpha > 0.01,
+                        cx,
                     ))
                 })
                 .when(show_video_chrome || self.chrome_alpha > 0.01, |v| {

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../assets/readme/saker-hero-banner.svg" alt="Saker 猎隼 — 纯 Rust 8K HDR 影院与发烧级无损音乐播放器" width="100%">
+<img src="../assets/readme/saker-hero-banner-nb.jpg" alt="Saker 猎隼 — 让影院与 Hi-Fi 相遇 · 纯 Rust 8K HDR 与无损音乐播放器" width="100%">
 
 <br/>
 
@@ -11,9 +11,9 @@
 [![Rust](https://img.shields.io/badge/%E5%86%85%E6%A0%B8-Pure%20Rust-ea580c?style=for-the-badge&logo=rust&logoColor=white)](../Cargo.toml)
 [![License](https://img.shields.io/github/license/dyucode/Saker?style=for-the-badge&color=3b82f6)](../LICENSE)
 
-### **开源纯 Rust 内核 · 8K HDR 影院与发烧级无损音乐播放器 · Windows / Linux · Jetson / macOS**
+### **Saker 猎隼 — 让影院与 Hi-Fi 相遇。**
 
-**不吃配置（低配 4 核流畅）· 8K60 硬解 · HDR10 / HLG / 杜比视界 · 杜比全景声 / DTS:X 直通 · 零广告 · 零遥测**
+**Rust 驱动的轻量无广告影音播放器 — 专为 8K60 HDR 家庭影院、高保真无损音乐、画面直拖字幕调色，以及本地 / NAS 收藏而生（原生覆盖 Windows、Linux · Jetson 与 macOS）。**
 
 <br/>
 
@@ -34,9 +34,9 @@
 打开本地 4K/8K 电影、NAS 共享片源或 FLAC/DSD 无损专辑，Saker 会在无边框 **8K HDR 暗房影院** 与 **Apple Music 风格无损音乐暗房** 之间自动切换。
 
 <div align="center">
-  <a href="../assets/readme/showcase-cinema-8k.png"><img src="../assets/readme/showcase-cinema-8k.png" width="100%" alt="Saker 8K HDR 暗房影院 — 透明通栏进度条、纯白硬件激活 HDR10/Dolby Atmos 徽标与黑边自适应字幕"/></a>
+  <a href="../assets/readme/showcase-cinema-8k-nb.jpg"><img src="../assets/readme/showcase-cinema-8k-nb.jpg" width="100%" alt="Saker 8K HDR 暗房影院 — 画面直接拖动字幕位置、6 色实时切换与智能黑边自适应"/></a>
   <br/>
-  <sub><b>8K HDR 暗房影院</b> — 贯穿全屏的透明通栏进度条 · 硬件激活纯白 HDR10 / Dolby Atmos 徽标 · 黑边自适应双语字幕</sub>
+  <sub><b>8K HDR 暗房影院与触手可及的字幕</b> — 画面直接上下拖动字幕（支持 <code>Alt+拖动</code> 与悬浮调节条）· 6 种影院配色实时切换 · 智能黑边防遮挡 · HDR10 / Dolby Atmos 徽标</sub>
 </div>
 
 <br/>
@@ -44,12 +44,12 @@
 <table align="center">
   <tr>
     <td width="50%" align="center">
-      <a href="../assets/readme/showcase-music-hifi.png"><img src="../assets/readme/showcase-music-hifi.png" width="100%" alt="Saker 纯 Rust 发烧音乐暗房 — WASAPI 独占、10 段 PEQ 与同步歌词"/></a>
-      <br/><sub><b>纯 Rust 无损音乐暗房</b> · FLAC / DSD / 10 段 PEQ / 同步歌词</sub>
+      <a href="../assets/readme/showcase-music-hifi-nb.jpg"><img src="../assets/readme/showcase-music-hifi-nb.jpg" width="100%" alt="Saker 纯 Rust 发烧音乐暗房 — WASAPI 独占多采样率协商、同步歌词与 10 段频谱"/></a>
+      <br/><sub><b>发烧级无损音乐暗房</b> · FLAC / DSD256 / CUE · WASAPI 独占多采样率 DAC · 双语同步歌词</sub>
     </td>
     <td width="50%" align="center">
-      <a href="../assets/readme/showcase-preferences.png"><img src="../assets/readme/showcase-preferences.png" width="100%" alt="Saker 分层偏好设置 — 8K HDR、全景声直通与跨集智能记忆"/></a>
-      <br/><sub><b>清晰分层偏好设置</b> · 纯 Rust D3D11 / 全景声直通 / 跨集智能记忆</sub>
+      <a href="../assets/readme/showcase-preferences-nb.jpg"><img src="../assets/readme/showcase-preferences-nb.jpg" width="100%" alt="Saker 分层暗房偏好设置 — 手动 10 段 64-bit 参数均衡器与 AutoEQ"/></a>
+      <br/><sub><b>分层偏好设置与手动 10 段 PEQ</b> · 实时 64-bit 逐频段调音 · AutoEQ · 全景声直通</sub>
     </td>
   </tr>
 </table>
@@ -66,12 +66,12 @@
 * **不吃配置，老电脑与 8K 主机通吃**：采用通用 `x86-64` 基线 + 运行时 AVX2/FMA SIMD 自动分派，待机 **<25 MB 内存 / <0.25% CPU**，核显 4 核电脑也能流畅看 4K/8K60，控台淡出后界面层 **0 Hz 静默**。
 * **专为影迷与 NAS 收藏者打磨**：
   * **主流 HDR 与空间音频**：完整支持 HDR10 / HLG / Dolby Vision 识别与色调映射，支持 HDMI WASAPI 独占直通点亮功放/回音壁的 **Dolby Atmos / TrueHD / DTS:X**。
-  * **智能黑边防遮挡字幕**：自动缩放并定位文本字幕（`SRT`/`ASS`）与 **蓝光 `PGS` 位图字幕** 落入底部黑边，不挡人物脸部。
+  * **直接在画面上拖动字幕与换色**：直接在视频画面上拖字幕（或任意位置 `Alt+拖动` / 悬浮条）实时调整高度，一键切换 **6 种影院文字字幕配色**，叠加 **智能黑边防遮挡**（SRT/ASS 与蓝光 PGS 位图字幕自动落入底部黑边）与双语双字幕。
   * **跨剧集智能记忆**：追剧切到下一集（`S01E01` → `S01E02`、`第01集` → `第02集`）自动继承原声语种、简/繁字幕偏好与字幕延迟，自动避开导演评论轨。
-  * **暂停精确跳转（02:29 修复）**：暂停拖动与跳转精准落帧（目标 `149.200 秒` 实落 `149.208 秒`），完整保留长时段 Matroska 字幕不截断。
+  * **为流畅而设计（UI 线程零阻塞）**：多音轨/章节查询、NAS `.cue` 解析与 mpv 属性写入全面后台异步化，64 轨 4K 蓝光原盘切集、开菜单依然丝滑零卡顿。
 * **内置纯 Rust 发烧级无损音乐引擎**：
-  * 原生支持 **FLAC / ALAC / WAV / AIFF / MP3 / AAC / DSD64–256（`.dsf`/`.dff`）** 与 **`.cue`** 分轨，经无锁 **WASAPI**（共享/独占）直出。
-  * 内置 **32 抽头 Kaiser-Sinc 重采样**（>100 dB 阻带衰减，同采样率 1:1 直通）、**64 位 10 段参数均衡器（PEQ）+ AutoEQ `.txt` 导入**、**Bauer 耳机交叉馈送**、**ReplayGain 2.0** 与 **双语 `.lrc` 同步歌词**。
+  * 原生支持 **FLAC / ALAC / WAV / AIFF / MP3 / AAC / DSD64–256（`.dsf`/`.dff`）** 与 **`.cue`** 分轨，经无锁 **WASAPI**（共享/独占，支持**保高频多采样率 DAC 协商**）输出。
+  * 内置 **手动 10 段 64 位参数均衡器（PEQ）**（实时逐频段调节 + Harman 曲线 + AutoEQ / EqualizerAPO `.txt` 导入）、**32 抽头 Kaiser-Sinc 重采样**（>100 dB 阻带衰减）、**Bauer 耳机交叉馈送**、**ReplayGain 2.0** 与 **双语 `.lrc` 同步歌词**。
 
 ---
 

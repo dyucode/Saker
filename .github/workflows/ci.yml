@@ -27,8 +27,35 @@ jobs:
       - name: Strict static analysis (MISRA-inspired lint gate)
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Unit tests
-        run: cargo test -- --test-threads=1
+      - name: Unit & Synthetic E2E tests (with exact failure annotations)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -- --test-threads=1 2>&1 | Tee-Object -FilePath test_x64.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            Select-String -Path test_x64.log -Pattern 'FAILED|Error:|panicked|error\[' | Select-Object -First 25 | ForEach-Object {
+              Write-Host "::error::$($_.Line)"
+            }
+            exit $rc
+          }
+
+      - name: Real-Media Headless E2E Verification (Synthetic MP4 + SRT + 96kHz FLAC)
+        shell: pwsh
+        run: |
+          $e2eDir = Join-Path $env:RUNNER_TEMP "saker-e2e"
+          New-Item -ItemType Directory -Force -Path $e2eDir | Out-Null
+          ffmpeg -y -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 1 -c:v libx264 -pix_fmt yuv420p -c:a aac (Join-Path $e2eDir "sample.mp4") -loglevel error
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ffmpeg -y -f lavfi -i sine=frequency=880:sample_rate=96000 -t 1 -c:a flac (Join-Path $e2eDir "sample_96k.flac") -loglevel error
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          @"
+1
+00:00:00,100 --> 00:00:00,900
+Saker CI Real-Media E2E Subtitle
+"@ | Set-Content -Path (Join-Path $e2eDir "sample.srt") -Encoding UTF8
+          $env:SAKER_E2E_MEDIA_DIR = $e2eDir
+          cargo test test_manual_10band_peq_and_synthetic_e2e_audio_pipeline -- --nocapture
 
   test-arm64-native:
     name: Windows 11 ARM64 Native (Real ARM64 Silicon · NEON Tests)

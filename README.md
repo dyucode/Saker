@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/readme/saker-hero-banner.svg" alt="Saker — Pure-Rust 8K HDR Cinema & Audiophile Music Player" width="100%">
+<img src="assets/readme/saker-hero-banner-nb.jpg" alt="Saker — Cinema meets Hi-Fi · Pure-Rust 8K HDR & Audiophile Music Player" width="100%">
 
 <br/>
 
@@ -11,9 +11,9 @@
 [![Rust](https://img.shields.io/badge/Core-Pure%20Rust-ea580c?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
 [![License](https://img.shields.io/github/license/dyucode/Saker?style=for-the-badge&color=3b82f6)](LICENSE)
 
-### **The Open-Source Pure-Rust 8K HDR Video & Hi-Fi Lossless Music Player**
+### **Saker — Cinema meets Hi-Fi.**
 
-**Ultra-lightweight on 4-core PCs · 8K60 Hardware Decode · HDR10 / HLG / Dolby Vision · Dolby Atmos & DTS:X Passthrough · Zero Ads · Zero Telemetry**
+**A lightweight, ad-free media player powered by Rust — built for 8K60 HDR cinema, high-fidelity lossless music, touchable on-video subtitles, and local or NAS collections across Windows, Linux · Jetson, and macOS.**
 
 <br/>
 
@@ -34,9 +34,9 @@
 Open a local 4K/8K movie, a mounted NAS share, or a lossless FLAC/DSD album — Saker adapts automatically between a frameless **8K HDR Darkroom Cinema** view and an **Apple Music-inspired Hi-Fi Stage**.
 
 <div align="center">
-  <a href="assets/readme/showcase-cinema-8k.png"><img src="assets/readme/showcase-cinema-8k.png" width="100%" alt="Saker 8K HDR Cinema Mode — Edge-to-Edge Transparent OSC, Active White HDR10/Dolby Atmos Badges & Smart Black-Bar Subtitles"/></a>
+  <a href="assets/readme/showcase-cinema-8k-nb.jpg"><img src="assets/readme/showcase-cinema-8k-nb.jpg" width="100%" alt="Saker 8K HDR Darkroom Cinema — Direct On-Video Subtitle Drag & 6-Color Picker, Smart Black-Bar Fit, HDR10 & Dolby Atmos"/></a>
   <br/>
-  <sub><b>8K HDR Darkroom Cinema</b> — Edge-to-edge transparent progress bar · Clean white hardware-active HDR10 / Dolby Atmos badges · Smart black-bar subtitle auto-fit</sub>
+  <sub><b>8K HDR Darkroom Cinema & Touchable Subtitles</b> — Direct on-video subtitle drag (`Alt+Drag` or floating bar) · 6 cinema subtitle colors · Smart black-bar auto-fit · Active HDR10 & Dolby Atmos badges</sub>
 </div>
 
 <br/>
@@ -44,12 +44,12 @@ Open a local 4K/8K movie, a mounted NAS share, or a lossless FLAC/DSD album — 
 <table align="center">
   <tr>
     <td width="50%" align="center">
-      <a href="assets/readme/showcase-music-hifi.png"><img src="assets/readme/showcase-music-hifi.png" width="100%" alt="Saker Pure-Rust Hi-Fi Music Stage with WASAPI Exclusive, 10-Band PEQ & Synced Lyrics"/></a>
-      <br/><sub><b>Pure-Rust Hi-Fi Music Stage</b> · FLAC / DSD / 10-Band PEQ / Synced LRC</sub>
+      <a href="assets/readme/showcase-music-hifi-nb.jpg"><img src="assets/readme/showcase-music-hifi-nb.jpg" width="100%" alt="Saker Pure-Rust Hi-Fi Music Stage with WASAPI Exclusive Multi-Rate DAC, Synced Lyrics & 10-Band Spectrum"/></a>
+      <br/><sub><b>Audiophile Hi-Fi Stage</b> · FLAC / DSD256 / CUE · WASAPI Exclusive Multi-Rate DAC · Synced Lyrics</sub>
     </td>
     <td width="50%" align="center">
-      <a href="assets/readme/showcase-preferences.png"><img src="assets/readme/showcase-preferences.png" width="100%" alt="Saker Hierarchical Preferences for 8K HDR, Dolby Atmos Passthrough & Cross-Episode Memory"/></a>
-      <br/><sub><b>Hierarchical Preferences</b> · Pure-Rust D3D11 / Atmos / Cross-Episode Memory</sub>
+      <a href="assets/readme/showcase-preferences-nb.jpg"><img src="assets/readme/showcase-preferences-nb.jpg" width="100%" alt="Saker Hierarchical Darkroom Preferences with Manual 10-Band 64-Bit Parametric EQ & AutoEQ"/></a>
+      <br/><sub><b>Hierarchical Preferences & Manual 10-Band PEQ</b> · Live 64-bit Biquad EQ · AutoEQ · Dolby Atmos</sub>
     </td>
   </tr>
 </table>
@@ -66,12 +66,12 @@ Open a local 4K/8K movie, a mounted NAS share, or a lossless FLAC/DSD album — 
 * **Runs Effortlessly on Low-Spec PCs & 8K Rigs Alike**: Universal `x86-64` binary with runtime AVX2/FMA SIMD dispatch. Stays under **25 MB RAM / 0.25% CPU** when idle, plays 4K/8K60 streams smoothly on integrated GPUs, and drops to **0 Hz UI wakeups** when controls fade out.
 * **Built for Movie Collectors & NAS Libraries**:
   * **Full HDR & Spatial Audio**: HDR10, HLG, and Dolby Vision detection/tone-mapping, plus HDMI WASAPI Exclusive bitstream passthrough for **Dolby Atmos, TrueHD, and DTS:X**.
-  * **Smart Black-Bar Subtitle Auto-Fit**: Automatically scales and places both text (`SRT`/`ASS`) and **Blu-ray `PGS` bitmap subtitles** into the bottom letterbox bar so dialogue stays off faces.
+  * **Subtitles You Can Touch**: Drag subtitles directly on the video canvas (or `Alt+Drag` anywhere) to reposition pixel-smoothly, switch between **6 cinema subtitle colors** live, and let **Smart Black-Bar Auto-Fit** keep text (`SRT`/`ASS`) and **Blu-ray `PGS` bitmap subtitles** cleanly inside the bottom letterbox bar — plus bilingual dual subtitles.
   * **Cross-Episode Smart Series Memory**: Automatically inherits your chosen audio language, Simplified/Traditional subtitle preference, and subtitle timing across episodes (`S01E01` → `S01E02`, `第01集` → `第02集`) while strictly avoiding commentary tracks.
-  * **Settled Paused Seek**: Scrubbing or jumping while paused lands accurately on the target frame (`149.208 s` for a `149.200 s` request) and preserves long Matroska subtitles without truncation.
+  * **Fast by Design (Zero UI-Thread Stalls)**: Track/chapter queries, NAS `.cue` parsing, and mpv property writes all run asynchronously off the UI thread — so opening menus or switching episodes on 64-track 4K UHD Remuxes over NAS stays instant.
 * **Built-In Audiophile Pure-Rust Music Engine**:
-  * Native **FLAC, ALAC, WAV, AIFF, MP3, AAC, DSD64/128/256 (`.dsf`/`.dff`)**, and **`.cue`** sheet playback directly over lock-free **WASAPI** (Shared & Exclusive).
-  * **32-Tap Polyphase Kaiser-Sinc Resampler** (>100 dB stopband, 1:1 bit-exact bypass when sample rates match), **64-bit 10-Band Parametric EQ (PEQ)** with **AutoEQ / EqualizerAPO `.txt`** import, **Bauer Headphone Crossfeed**, **ReplayGain 2.0**, and **Synced Bilingual `.lrc` Lyrics**.
+  * Native **FLAC, ALAC, WAV, AIFF, MP3, AAC, DSD64/128/256 (`.dsf`/`.dff`)**, and **`.cue`** sheet playback directly over lock-free **WASAPI** (Shared & Exclusive with ultrasonic-preserving **multi-sample-rate DAC negotiation**).
+  * **Manual 10-Band 64-bit Parametric EQ (PEQ)** with live per-band controls, **Harman Reference** preset & **AutoEQ / EqualizerAPO `.txt`** import, **32-Tap Polyphase Kaiser-Sinc Resampler** (>100 dB stopband), **Bauer Headphone Crossfeed**, **ReplayGain 2.0**, and **Synced Bilingual `.lrc` Lyrics**.
 
 ---
 

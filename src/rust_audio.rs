@@ -1550,6 +1550,31 @@ impl Drop for WasapiSession {
     }
 }
 
+/// Builds an ordered list of hardware sample rates for WASAPI Exclusive Mode negotiation:
+/// 1. Exact `source_rate` (1:1 zero-resampling bit-exact match)
+/// 2. Lowest hardware rates `> source_rate` in ascending order (preserves ultrasonic bandwidth)
+/// 3. Highest hardware rates `< source_rate` in descending order (last-resort downsample)
+pub(crate) fn exclusive_rate_candidates(source_rate: u32) -> Vec<u32> {
+    const STANDARD_RATES: &[u32] = &[
+        44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+    ];
+    let mut out = Vec::with_capacity(STANDARD_RATES.len() + 1);
+    if source_rate >= 8_000 {
+        out.push(source_rate);
+    }
+    for &r in STANDARD_RATES {
+        if r > source_rate && !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    for &r in STANDARD_RATES.iter().rev() {
+        if r < source_rate && !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "windows")]
 fn open_wasapi_session(
     sample_rate: u32,
@@ -1592,58 +1617,80 @@ fn open_wasapi_session(
             cbSize: 0,
         };
 
-        // 1. Optional Exclusive Mode attempt
-        if want_exclusive && let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
-            let mut def_period: i64 = 100_000;
-            let _ = client.GetDevicePeriod(Some(&raw mut def_period), None);
-            let excl_dur = def_period.clamp(50_000, 150_000);
-            if client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_EXCLUSIVE,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    excl_dur,
-                    excl_dur,
-                    &raw const wfx,
-                    None,
-                )
-                .is_ok()
-                && let Ok(event_handle) = CreateEventW(None, false, false, None)
-            {
-                if client.SetEventHandle(event_handle).is_ok()
-                    && let Ok(buffer_frames) = client.GetBufferSize()
-                    && let Ok(render) = client.GetService::<IAudioRenderClient>()
+        // 1. Optional Exclusive Mode attempt with multi-sample-rate negotiation
+        //    (tries exact source rate first, then lowest rate >= source to preserve ultrasonic
+        //    bandwidth on USB DACs before ever falling back to downsampling or Shared Mode).
+        if want_exclusive {
+            for candidate_rate in exclusive_rate_candidates(sample_rate) {
+                let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                    break;
+                };
+                let cand_wfx = WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+                    nChannels: ch,
+                    nSamplesPerSec: candidate_rate,
+                    nAvgBytesPerSec: candidate_rate * u32::from(block_align),
+                    nBlockAlign: block_align,
+                    wBitsPerSample: 32,
+                    cbSize: 0,
+                };
+                if client
+                    .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &raw const cand_wfx, None)
+                    .is_err()
                 {
-                    let mut prefilled = 0_u64;
-                    if let Ok(init_ptr) = render.GetBuffer(buffer_frames) {
-                        std::ptr::write_bytes(
-                            init_ptr,
-                            0,
-                            (buffer_frames as usize) * usize::from(block_align),
-                        );
-                        if render.ReleaseBuffer(buffer_frames, 0).is_ok() {
-                            prefilled = u64::from(buffer_frames);
+                    continue;
+                }
+                let mut def_period: i64 = 100_000;
+                let _ = client.GetDevicePeriod(Some(&raw mut def_period), None);
+                let excl_dur = def_period.clamp(50_000, 150_000);
+                if client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_EXCLUSIVE,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        excl_dur,
+                        excl_dur,
+                        &raw const cand_wfx,
+                        None,
+                    )
+                    .is_ok()
+                    && let Ok(event_handle) = CreateEventW(None, false, false, None)
+                {
+                    if client.SetEventHandle(event_handle).is_ok()
+                        && let Ok(buffer_frames) = client.GetBufferSize()
+                        && let Ok(render) = client.GetService::<IAudioRenderClient>()
+                    {
+                        let mut prefilled = 0_u64;
+                        if let Ok(init_ptr) = render.GetBuffer(buffer_frames) {
+                            std::ptr::write_bytes(
+                                init_ptr,
+                                0,
+                                (buffer_frames as usize) * usize::from(block_align),
+                            );
+                            if render.ReleaseBuffer(buffer_frames, 0).is_ok() {
+                                prefilled = u64::from(buffer_frames);
+                            }
+                        }
+                        let (audio_clock, clock_freq) = query_wasapi_clock(&client);
+                        if client.Start().is_ok() {
+                            return Some(WasapiSession {
+                                client,
+                                render,
+                                audio_clock,
+                                clock_freq,
+                                total_written_dev_frames: prefilled,
+                                event_handle,
+                                buffer_frames,
+                                device_rate: candidate_rate,
+                                source_rate_bound: sample_rate,
+                                source_channels_bound: u32::from(ch),
+                                channels: u32::from(ch),
+                                exclusive: true,
+                                requested_exclusive: want_exclusive,
+                            });
                         }
                     }
-                    let (audio_clock, clock_freq) = query_wasapi_clock(&client);
-                    if client.Start().is_ok() {
-                        return Some(WasapiSession {
-                            client,
-                            render,
-                            audio_clock,
-                            clock_freq,
-                            total_written_dev_frames: prefilled,
-                            event_handle,
-                            buffer_frames,
-                            device_rate: sample_rate,
-                            source_rate_bound: sample_rate,
-                            source_channels_bound: u32::from(ch),
-                            channels: u32::from(ch),
-                            exclusive: true,
-                            requested_exclusive: want_exclusive,
-                        });
-                    }
+                    let _ = windows::Win32::Foundation::CloseHandle(event_handle);
                 }
-                let _ = windows::Win32::Foundation::CloseHandle(event_handle);
             }
         }
 
@@ -3697,6 +3744,160 @@ mod tests {
             .map_err(|_| "RustAudioEngine::new overflowed 512 KiB stack")?;
         if !ok {
             return Err("Fresh RustAudioEngine must start with has_media = false");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_exclusive_rate_candidates_preserves_ultrasonic_bandwidth() -> Result<(), &'static str> {
+        let c88 = exclusive_rate_candidates(88_200);
+        if c88.as_slice()
+            != [
+                88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 48_000, 44_100,
+            ]
+        {
+            return Err("88.2kHz must prefer >= source rates ascending before downsampling");
+        }
+        let c44 = exclusive_rate_candidates(44_100);
+        if c44.first().copied() != Some(44_100) || c44.get(1).copied() != Some(48_000) {
+            return Err("44.1kHz must try exact 44.1kHz first then 48kHz");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_manual_10band_peq_and_synthetic_e2e_audio_pipeline() -> Result<(), String> {
+        // Self-contained real-media E2E: build a unique temp dir with a real 48kHz stereo WAV & CUE,
+        // decode actual PCM via Symphonia, run 64-bit 10-band PEQ + Bauer Crossfeed, and when
+        // `SAKER_E2E_MEDIA_DIR` is set in CI also decode the FFmpeg-generated 96kHz FLAC & SRT!
+        let uniq = format!(
+            "saker_ci_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let wav_path = dir.join("album.wav");
+        let cue_path = dir.join("album.cue");
+
+        let samples: usize = 4_800 * 2;
+        let data_bytes = (samples * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000_u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..samples {
+            let v = (((i as f32 * 0.05).sin()) * 8000.0) as i16;
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&wav_path, &wav).map_err(|e| e.to_string())?;
+        let cue_txt = "PERFORMER \"Saker QA\"\nTITLE \"Synthetic Test\"\nFILE \"album.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Track One\"\n    INDEX 01 00:00:00\n";
+        std::fs::write(&cue_path, cue_txt).map_err(|e| e.to_string())?;
+
+        let sheet = crate::cue_sheet::parse_cue_file(&cue_path)?;
+        if sheet.tracks.len() != 1 || sheet.tracks[0].title != "Track One" {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("Synthetic CUE E2E failed to parse track".into());
+        }
+
+        let verify_symphonia_decode = |path: &Path,
+                                       expected_rate: u32|
+         -> Result<(u32, usize, f32), String> {
+            use symphonia::core::audio::SampleBuffer;
+            use symphonia::core::io::MediaSourceStreamOptions;
+            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+            let mut hint = Hint::new();
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                hint.with_extension(ext);
+            }
+            let probed = symphonia::default::get_probe()
+                .format(
+                    &hint,
+                    mss,
+                    &FormatOptions::default(),
+                    &MetadataOptions::default(),
+                )
+                .map_err(|e| format!("probe failed: {e}"))?;
+            let mut format = probed.format;
+            let track = format.default_track().ok_or("no default audio track")?;
+            let rate = track.codec_params.sample_rate.unwrap_or(0);
+            if rate != expected_rate {
+                return Err(format!("expected {expected_rate} Hz, got {rate} Hz"));
+            }
+            let track_id = track.id;
+            let mut dec = symphonia::default::get_codecs()
+                .make(&track.codec_params, &DecoderOptions::default())
+                .map_err(|e| format!("decoder init failed: {e}"))?;
+            let mut peq_cfg = crate::audio_dsp::PeqConfig::flat();
+            peq_cfg.bands[2].gain_db = 3.0;
+            peq_cfg.enabled = true;
+            let mut peq = crate::audio_dsp::BiquadPeq10::new();
+            peq.apply_config(&peq_cfg, rate);
+            let mut xfeed = crate::audio_dsp::BauerCrossfeed::new();
+            xfeed.configure(rate, true);
+
+            let mut total_frames = 0_usize;
+            let mut peak = 0.0_f32;
+            let mut sbuf: Option<SampleBuffer<f32>> = None;
+            while let Ok(pkt) = format.next_packet() {
+                if pkt.track_id() != track_id {
+                    continue;
+                }
+                let decoded = dec
+                    .decode(&pkt)
+                    .map_err(|e| format!("decode failed: {e}"))?;
+                let spec = *decoded.spec();
+                let ch = spec.channels.count().max(1);
+                let buf = sbuf.get_or_insert_with(|| {
+                    SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
+                });
+                buf.copy_interleaved_ref(decoded);
+                for chunk in buf.samples().chunks(ch) {
+                    let l = chunk[0];
+                    let r = if ch > 1 { chunk[1] } else { l };
+                    let out = xfeed.process_stereo(peq.process_stereo([l, r]));
+                    if !out[0].is_finite() || !out[1].is_finite() {
+                        return Err("non-finite DSP output".into());
+                    }
+                    peak = peak.max(out[0].abs()).max(out[1].abs());
+                    total_frames += 1;
+                }
+                if total_frames >= 2048 {
+                    break;
+                }
+            }
+            if total_frames == 0 || peak < 1e-4 {
+                return Err(format!(
+                    "decoded silent/empty audio (frames={total_frames}, peak={peak})"
+                ));
+            }
+            Ok((rate, total_frames, peak))
+        };
+
+        let wav_res = verify_symphonia_decode(&sheet.audio_path, 48_000);
+        let _ = std::fs::remove_dir_all(&dir);
+        wav_res?;
+
+        if let Ok(ci_dir) = std::env::var("SAKER_E2E_MEDIA_DIR") {
+            let ci_root = std::path::PathBuf::from(ci_dir);
+            verify_symphonia_decode(&ci_root.join("sample_96k.flac"), 96_000)?;
+            let srt_text = std::fs::read_to_string(ci_root.join("sample.srt"))
+                .map_err(|e| format!("missing CI sample.srt: {e}"))?;
+            if !srt_text.contains("00:00:00,100 --> 00:00:00,900") {
+                return Err("CI sample.srt missing expected cue timestamps".into());
+            }
         }
         Ok(())
     }

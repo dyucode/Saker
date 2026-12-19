@@ -806,6 +806,163 @@ impl PlayerView {
                                                 ),
                                         )
                                 })
+                                // Manual 10-Band PEQ Per-Band Gain Controls (live 64-bit biquad)
+                                .child({
+                                    let bands = cfg.peq.bands;
+                                    div()
+                                        .w_full()
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .border_b_1()
+                                        .border_color(rgba(0xFFFF_FF0C))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(4.0))
+                                        .children((0..10).map(|idx| {
+                                            let gain = bands[idx].gain_db;
+                                            let freq = bands[idx].freq_hz;
+                                            let freq_label = if freq >= 1000.0 {
+                                                let khz = freq / 1000.0;
+                                                if (khz - khz.round()).abs() < 0.05 {
+                                                    format!("{}k", khz.round() as u32)
+                                                } else {
+                                                    format!("{khz:.1}k")
+                                                }
+                                            } else {
+                                                format!("{}", freq.round() as u32)
+                                            };
+                                            let bar_ratio =
+                                                ((gain + 12.0) / 24.0).clamp(0.0, 1.0);
+                                            let db_str = if gain > 0.05 {
+                                                format!("+{gain:.0}")
+                                            } else if gain < -0.05 {
+                                                format!("{gain:.0}")
+                                            } else {
+                                                "0".to_string()
+                                            };
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .child(
+                                                    div()
+                                                        .id(("peq-band-up", idx))
+                                                        .cursor_pointer()
+                                                        .w(px(24.0))
+                                                        .h(px(18.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgba(0xFFFF_FF10))
+                                                        .hover(|s| s.bg(rgba(0xFFB5_4730)))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(TEXT_SECONDARY))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                let b = &mut this.config.peq.bands
+                                                                    [idx];
+                                                                b.gain_db = (b.gain_db + 1.0)
+                                                                    .clamp(-12.0, 12.0);
+                                                                this.config.peq.enabled = true;
+                                                                this.config.peq.preset_name =
+                                                                    "Custom".to_string();
+                                                                save_config(&this.config);
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.update_audio_dsp(
+                                                                        this.config.replay_gain,
+                                                                        this.config.peq.clone(),
+                                                                        this.config.crossfeed,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child("+"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(42.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(rgba(0xFFFF_FF14))
+                                                        .relative()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .bottom_0()
+                                                                .left_0()
+                                                                .right_0()
+                                                                .h(px(42.0 * bar_ratio))
+                                                                .bg(if gain.abs() > 0.05 {
+                                                                    rgb(ACCENT_AMBER)
+                                                                } else {
+                                                                    rgba(0xFFFF_FF44)
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("peq-band-dn", idx))
+                                                        .cursor_pointer()
+                                                        .w(px(24.0))
+                                                        .h(px(18.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgba(0xFFFF_FF10))
+                                                        .hover(|s| s.bg(rgba(0xFFB5_4730)))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(TEXT_SECONDARY))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                let b = &mut this.config.peq.bands
+                                                                    [idx];
+                                                                b.gain_db = (b.gain_db - 1.0)
+                                                                    .clamp(-12.0, 12.0);
+                                                                this.config.peq.enabled = true;
+                                                                this.config.peq.preset_name =
+                                                                    "Custom".to_string();
+                                                                save_config(&this.config);
+                                                                if let Some(eng) = this.engine() {
+                                                                    eng.update_audio_dsp(
+                                                                        this.config.replay_gain,
+                                                                        this.config.peq.clone(),
+                                                                        this.config.crossfeed,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child("−"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(if gain.abs() > 0.05 {
+                                                            rgb(ACCENT_AMBER)
+                                                        } else {
+                                                            rgb(TEXT_MUTED)
+                                                        })
+                                                        .child(db_str),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .child(freq_label),
+                                                )
+                                        }))
+                                })
                                 .child(self.setting_toggle_row(
                                     "sw-crossfeed",
                                     icons::AUDIO_LINES,
@@ -1611,7 +1768,7 @@ impl PlayerView {
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
                         lang.tr("音频输出", "Audio Output"),
-                        "Windows WASAPI (Shared & Bit-Perfect Exclusive)",
+                        "Windows WASAPI (Shared & Exclusive · Auto-Rate Negotiation)",
                     ))
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(

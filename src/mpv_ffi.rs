@@ -599,6 +599,27 @@ impl MpvLib {
         }
     }
 
+    /// Async string property write (never stalls the UI thread on `libmpv`'s core lock).
+    /// # Safety
+    /// `handle` must be a valid, initialized `mpv_handle`.
+    pub unsafe fn set_prop_string_async(&self, handle: *mut c_void, name: &CStr, value: &str) {
+        let Ok(c_val) = CString::new(value) else {
+            return;
+        };
+        let mut ptr: *const c_char = c_val.as_ptr();
+        // SAFETY: `libmpv` copies the pointed-to UTF-8 string synchronously inside
+        // `mpv_set_property_async` before returning, while `c_val` is still live.
+        unsafe {
+            (self.mpv_set_property_async)(
+                handle,
+                0,
+                name.as_ptr(),
+                MPV_FORMAT_STRING,
+                (&raw mut ptr).cast::<c_void>(),
+            );
+        }
+    }
+
     /// # Safety
     /// `handle` must be a valid, initialized `mpv_handle`.
     pub unsafe fn get_prop_string(&self, handle: *mut c_void, name: &str) -> Option<String> {

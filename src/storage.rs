@@ -220,10 +220,13 @@ pub struct SakerConfig {
     /// Subtitle font scale multiplier (`0.45 .. 2.00`, default `0.78`), synced across both
     /// pure-Rust DirectWrite subtitles and `libmpv`.
     pub sub_scale: f32,
-    /// Subtitle vertical position percentage (`50 ..= 120`, default `100`): `< 100` moves up,
+    /// Subtitle vertical position percentage (`50 ..= 135`, default `100`): `< 100` moves up,
     /// `> 100` (e.g. `108`) shifts subtitles down into the bottom black letterbox bar across
     /// both `libmpv` (SRT / ASS / PGS) and pure-Rust DirectWrite subtitles.
     pub sub_pos: i32,
+    /// Subtitle text color in `#RRGGBB` hex format (default `#FAFBFD` pure cinema white),
+    /// applied to both pure-Rust subtitles and `libmpv` (`sub-color`).
+    pub sub_color: String,
     /// Audiophile `ReplayGain` loudness normalization mode (`off` / `track` / `album`, default `track`).
     pub replay_gain: crate::audio_dsp::ReplayGainMode,
     /// 10-band 64-bit Parametric EQ configuration (supports `AutoEQ` / `EqualizerAPO` `.txt` import).
@@ -266,6 +269,7 @@ impl Default for SakerConfig {
             sub_auto_fit: true,
             sub_scale: 0.78,
             sub_pos: 100,
+            sub_color: DEFAULT_SUB_COLOR.to_string(),
             replay_gain: crate::audio_dsp::ReplayGainMode::Track,
             peq: crate::audio_dsp::PeqConfig::flat(),
             crossfeed: false,
@@ -275,6 +279,31 @@ impl Default for SakerConfig {
             media_servers: Vec::new(),
         }
     }
+}
+
+/// Default cinema white subtitle color (`#FAFBFD`).
+pub const DEFAULT_SUB_COLOR: &str = "#FAFBFD";
+
+/// Cinema-calibrated subtitle color presets `(hex, zh_label, en_label, rgb_u32)`.
+pub const SUBTITLE_COLOR_PRESETS: &[(&str, &str, &str, u32)] = &[
+    ("#FAFBFD", "纯白", "White", 0x00FA_FBFD),
+    ("#FFE066", "影院黄", "Cinema Yellow", 0x00FF_E066),
+    ("#F5EFE6", "暖米白", "Warm Cream", 0x00F5_EFE6),
+    ("#FFB547", "琥珀金", "Amber", 0x00FF_B547),
+    ("#7DD3FC", "冰川蓝", "Ice Cyan", 0x007D_D3FC),
+    ("#86EFAC", "薄荷绿", "Mint", 0x0086_EFAC),
+];
+
+/// Parses a `#RRGGBB` hex string into a `0x00RR_GGBB` color integer, falling back to pure white.
+#[must_use]
+pub fn parse_sub_color_rgb(hex: &str) -> u32 {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() == 6
+        && let Ok(v) = u32::from_str_radix(trimmed, 16)
+    {
+        return v & 0x00FF_FFFF;
+    }
+    0x00FA_FBFD
 }
 
 /// Only persist confirmed selections. Stream indices can change on remux.
@@ -1362,6 +1391,34 @@ mod choice_tests {
                 return Err(format!("Round {round} restart persistence mismatch"));
             }
             history = reloaded;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn subtitle_color_and_position_config_roundtrip() -> Result<(), String> {
+        if parse_sub_color_rgb("#FFE066") != 0x00FF_E066 {
+            return Err("Failed to parse valid #FFE066 subtitle color".into());
+        }
+        if parse_sub_color_rgb("7dd3fc") != 0x007D_D3FC {
+            return Err("Failed to parse lowercase hex without #".into());
+        }
+        if parse_sub_color_rgb("invalid") != 0x00FA_FBFD {
+            return Err("Invalid subtitle color must fall back to pure white".into());
+        }
+        if SUBTITLE_COLOR_PRESETS.len() < 6 {
+            return Err("Expected at least 6 subtitle color presets".into());
+        }
+        let cfg = SakerConfig {
+            sub_color: "#FFE066".to_string(),
+            sub_pos: 108,
+            sub_auto_fit: false,
+            ..SakerConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+        let back: SakerConfig = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        if back.sub_color != "#FFE066" || back.sub_pos != 108 || back.sub_auto_fit {
+            return Err("Subtitle color/pos roundtrip mismatch".into());
         }
         Ok(())
     }

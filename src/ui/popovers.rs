@@ -372,6 +372,7 @@ impl PlayerView {
         &self,
         window: &Window,
         show_video_chrome: bool,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         use crate::rust_subtitle::SubtitleAlign;
 
@@ -388,11 +389,12 @@ impl PlayerView {
             (sub_layout.margin_y as f32).clamp(6.0, 48.0)
         };
         let sub_pos_offset = ((100 - sub_layout.pos.clamp(50, 135)) as f32) * (win_h * 0.008);
-        let min_margin = if show_video_chrome {
-            base_bottom_margin
-        } else {
-            6.0
-        };
+        let min_margin =
+            if show_video_chrome && !self.is_dragging_subtitle && !self.sub_direct_adjust_open {
+                base_bottom_margin
+            } else {
+                6.0
+            };
         let bottom_margin = (base_bottom_margin + sub_pos_offset).clamp(min_margin, win_h * 0.75);
         let top_margin = if show_video_chrome { 54.0 } else { 24.0 };
         let max_line_w = (win_w * 0.88).max(240.0);
@@ -401,8 +403,17 @@ impl PlayerView {
         let mid_cues = &self.sub_layout_cache.mid;
         let bot_cues = &self.sub_layout_cache.bot;
 
+        let user_sub_rgb = crate::storage::parse_sub_color_rgb(&self.config.sub_color);
+        let user_overrode_color = !self
+            .config
+            .sub_color
+            .eq_ignore_ascii_case(crate::storage::DEFAULT_SUB_COLOR);
         let render_cue_transparent = |cue: &CachedSubtitleCue, fpx: f32, max_w: f32| {
-            let text_col = cue.color_rgb.map_or(rgb(0x00FA_FBFD), rgb);
+            let text_col = if user_overrode_color {
+                rgb(user_sub_rgb)
+            } else {
+                cue.color_rgb.map_or(rgb(user_sub_rgb), rgb)
+            };
             let align_row = match cue.align {
                 SubtitleAlign::TopLeft | SubtitleAlign::MidLeft | SubtitleAlign::BottomLeft => {
                     div().w_full().flex().justify_start()
@@ -536,13 +547,22 @@ impl PlayerView {
             })
             .when(!bot_cues.is_empty(), |root| {
                 let mut col = div()
+                    .id("native-sub-drag-zone")
+                    .cursor_ns_resize()
                     .absolute()
                     .bottom(px(bottom_margin))
                     .left(px(28.0))
                     .right(px(28.0))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0));
+                    .gap(px(6.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            this.begin_subtitle_drag(f32::from(ev.position.y), cx);
+                            cx.stop_propagation();
+                        }),
+                    );
                 for c in bot_cues {
                     col = col.child(render_cue_transparent(c, base_font_px, max_line_w));
                 }
@@ -580,6 +600,125 @@ impl PlayerView {
                 }
                 root
             })
+    }
+
+    /// Floating on-video subtitle direct-adjust pill: grab `↕` to drag subtitle vertical position
+    /// directly on the video canvas, or click any color swatch to recolor subtitles live.
+    pub(super) fn render_direct_subtitle_adjust_bar(
+        &self,
+        window: &Window,
+        show_video_chrome: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.config.lang();
+        let vp = window.viewport_size();
+        let win_h = f32::from(vp.height).max(240.0);
+        let sub_layout = self.effective_sub_layout();
+        let base_bottom = if show_video_chrome { 114.0 } else { 32.0 };
+        let offset = ((100 - sub_layout.pos.clamp(50, 135)) as f32) * (win_h * 0.008);
+        let pill_bottom = (base_bottom + offset).clamp(24.0, (win_h - 110.0).max(40.0));
+        let cur_hex = self.config.sub_color.clone();
+        let cur_pos = self.config.sub_pos.clamp(50, 135);
+
+        div()
+            .absolute()
+            .bottom(px(pill_bottom))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("direct-sub-adjust-pill")
+                    .occlude()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(999.0))
+                    .bg(rgba(0x0E13_1EE6))
+                    .border_1()
+                    .border_color(rgba(0xFFB5_4766))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("direct-sub-drag-handle")
+                            .cursor_ns_resize()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0xFFB5_4722))
+                            .hover(|s| s.bg(rgba(0xFFB5_4738)))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(ACCENT_AMBER))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    this.begin_subtitle_drag(f32::from(ev.position.y), cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(format!(
+                                "↕ {} {}%",
+                                lang.tr("上下拖动字幕", "Drag Subtitle"),
+                                cur_pos
+                            )),
+                    )
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFF_FF24)))
+                    .children(
+                        crate::storage::SUBTITLE_COLOR_PRESETS
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, (hex, _, _, col_rgb))| {
+                                let h = (*hex).to_string();
+                                let active = cur_hex.eq_ignore_ascii_case(hex);
+                                div()
+                                    .id(("direct-sub-color", idx))
+                                    .cursor_pointer()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(*col_rgb))
+                                    .border_2()
+                                    .border_color(if active {
+                                        rgb(ACCENT_AMBER)
+                                    } else {
+                                        rgba(0x0000_0088)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.apply_subtitle_color(&h, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                            }),
+                    )
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFF_FF24)))
+                    .child(
+                        div()
+                            .id("direct-sub-adjust-done")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0xFFFF_FF14))
+                            .hover(|s| s.bg(rgba(0xFFFF_FF28)))
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.sub_direct_adjust_open = false;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lang.tr("完成", "Done")),
+                    ),
+            )
     }
 
     // =========================================================================
@@ -1590,17 +1729,67 @@ impl PlayerView {
                             )
                     }),
             )
-            // Online Subtitle Search & 1-Click Mount (P1-2)
+            // Subtitle Color Picker + Direct On-Video Drag & Recolor Bar
             .child(
                 div()
-                    .px(px(4.0))
-                    .pt(px(4.0))
+                    .px(px(6.0))
+                    .pt(px(6.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .id("online-sub-search-btn")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(lang.tr("字幕颜色", "Subtitle Color")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .children(
+                                        crate::storage::SUBTITLE_COLOR_PRESETS
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(idx, (hex, _, _, col_rgb))| {
+                                                let h = (*hex).to_string();
+                                                let active = self
+                                                    .config
+                                                    .sub_color
+                                                    .eq_ignore_ascii_case(hex);
+                                                div()
+                                                    .id(("popover-sub-color", idx))
+                                                    .cursor_pointer()
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(*col_rgb))
+                                                    .border_2()
+                                                    .border_color(if active {
+                                                        rgb(ACCENT_AMBER)
+                                                    } else {
+                                                        rgba(0xFFFF_FF30)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.apply_subtitle_color(&h, cx);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("direct-sub-adjust-open-btn")
                             .cursor_pointer()
                             .h(px(28.0))
                             .px(px(8.0))
@@ -1616,92 +1805,18 @@ impl PlayerView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.trigger_online_subtitle_search(cx);
+                                    this.sub_direct_adjust_open = !this.sub_direct_adjust_open;
+                                    this.active_popover = ActivePopover::None;
                                     cx.stop_propagation();
+                                    cx.notify();
                                 }),
                             )
                             .child(icon(icons::SUBTITLES, 12.0, rgb(ACCENT_AMBER)))
-                            .child(if self.online_sub_loading {
-                                lang.tr("正在检索在线字幕…", "Searching online subtitles…")
-                            } else {
-                                lang.tr("在线检索并挂载字幕", "Search Online Subtitles")
-                            }),
-                    )
-                    .when(!self.online_sub_hits.is_empty(), |col| {
-                        col.children(self.online_sub_hits.iter().take(5).enumerate().map(
-                            |(i, hit)| {
-                                let hit_cloned = hit.clone();
-                                let lbl = format!("[{}] {}", hit.language, hit.title);
-                                div()
-                                    .id(("online-sub-hit", i))
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgba(0xFFFF_FF0C))
-                                    .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let h = hit_cloned.clone();
-                                            let win = this.win_handle;
-                                            let (tx, rx) = async_channel::bounded(1);
-                                            let _ = std::thread::Builder::new()
-                                                .name("saker-sub-dl".into())
-                                                .spawn(move || {
-                                                    let r =
-                                                        crate::online_subtitles::download_subtitle_to_cache(
-                                                            &h,
-                                                        );
-                                                    let _ = tx.send_blocking(r);
-                                                });
-                                            cx.spawn(async move |this, cx| {
-                                                if let Ok(res) = rx.recv().await {
-                                                    let _ = update_view_safe(
-                                                        win,
-                                                        &this,
-                                                        cx,
-                                                        |view, cx| match res {
-                                                            Ok(path) => {
-                                                                let p = path.to_string_lossy();
-                                                                if let Some(eng) = view.engine() {
-                                                                    eng.add_subtitle(&p);
-                                                                }
-                                                                view.active_popover =
-                                                                    ActivePopover::None;
-                                                                let msg = view.config.lang().tr(
-                                                                    "已挂载在线字幕",
-                                                                    "Online subtitle loaded",
-                                                                );
-                                                                view.show_osd(
-                                                                    icons::SUBTITLES,
-                                                                    msg,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                            Err(e) => {
-                                                                view.show_osd(
-                                                                    icons::SUBTITLES,
-                                                                    e,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    )
-                                                    .await;
-                                                }
-                                            })
-                                            .detach();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(SharedString::from(lbl))
-                            },
-                        ))
-                    }),
+                            .child(lang.tr(
+                                "在画面上直接拖动位置 / 换色 (或 Alt+拖动)",
+                                "Drag Position & Color on Video (or Alt+Drag)",
+                            )),
+                    ),
             )
             // Bottom Footer: Playback Speed Quick Pills
             .child(
