@@ -49,11 +49,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           ffmpeg -y -f lavfi -i sine=frequency=880:sample_rate=96000 -t 1 -c:a flac (Join-Path $e2eDir "sample_96k.flac") -loglevel error
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          @"
-1
-00:00:00,100 --> 00:00:00,900
-Saker CI Real-Media E2E Subtitle
-"@ | Set-Content -Path (Join-Path $e2eDir "sample.srt") -Encoding UTF8
+          "1`n00:00:00,100 --> 00:00:00,900`nSaker CI Real-Media E2E Subtitle`n" | Set-Content -Path (Join-Path $e2eDir "sample.srt") -Encoding UTF8
           $env:SAKER_E2E_MEDIA_DIR = $e2eDir
           cargo test test_manual_10band_peq_and_synthetic_e2e_audio_pipeline -- --nocapture
 
