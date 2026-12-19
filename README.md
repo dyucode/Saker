@@ -23,7 +23,7 @@
 <a href="https://github.com/dyucode/Saker/tree/linux"><img src="assets/readme/platform-linux.svg" width="32%" alt="Saker for Linux · NVIDIA Jetson — Stable ARM64 — Download .deb package"/></a>
 <a href="https://github.com/dyucode/Saker/releases/tag/v1.5.1-macos"><img src="assets/readme/platform-macos.svg" width="32%" alt="Saker for macOS — Stable v1.5.1 — Download DMG (31 MB)"/></a>
 
-**Windows** (this branch) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [All Releases](https://github.com/dyucode/Saker/releases) · [简体中文](docs/README.zh-CN.md) · [Roadmap](docs/ROADMAP.md)
+**Windows** (this branch) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [All Releases](https://github.com/dyucode/Saker/releases) · [Roadmap](docs/ROADMAP.md)
 
 </div>
 
@@ -67,7 +67,7 @@ Open a local 4K/8K movie, a mounted NAS share, or a lossless FLAC/DSD album — 
 * **Built for Movie Collectors & NAS Libraries**:
   * **Full HDR & Spatial Audio**: HDR10, HLG, and Dolby Vision detection/tone-mapping, plus HDMI WASAPI Exclusive bitstream passthrough for **Dolby Atmos, TrueHD, and DTS:X**.
   * **Subtitles You Can Touch**: Drag subtitles directly on the video canvas (or `Alt+Drag` anywhere) to reposition pixel-smoothly, switch between **6 cinema subtitle colors** live, and let **Smart Black-Bar Auto-Fit** keep text (`SRT`/`ASS`) and **Blu-ray `PGS` bitmap subtitles** cleanly inside the bottom letterbox bar — plus bilingual dual subtitles.
-  * **Cross-Episode Smart Series Memory**: Automatically inherits your chosen audio language, Simplified/Traditional subtitle preference, and subtitle timing across episodes (`S01E01` → `S01E02`, `第01集` → `第02集`) while strictly avoiding commentary tracks.
+  * **Cross-Episode Smart Series Memory**: Automatically inherits your chosen audio language, subtitle variant preference, and subtitle timing across episodes (`S01E01` → `S01E02`, `EP01` → `EP02`) while strictly avoiding commentary tracks.
   * **Fast by Design (Zero UI-Thread Stalls)**: Track/chapter queries, NAS `.cue` parsing, and mpv property writes all run asynchronously off the UI thread — so opening menus or switching episodes on 64-track 4K UHD Remuxes over NAS stays instant.
 * **Built-In Audiophile Pure-Rust Music Engine**:
   * Native **FLAC, ALAC, WAV, AIFF, MP3, AAC, DSD64/128/256 (`.dsf`/`.dff`)**, and **`.cue`** sheet playback directly over lock-free **WASAPI** (Shared & Exclusive with ultrasonic-preserving **multi-sample-rate DAC negotiation**).
@@ -78,10 +78,16 @@ Open a local 4K/8K movie, a mounted NAS share, or a lossless FLAC/DSD album — 
 ## Real-World Hardware Benchmarks
 
 <div align="center">
-  <img src="assets/readme/benchmarks-comparison.svg" alt="Saker vs VLC, PotPlayer, MPC-HC, and mpv.net Hardware Benchmarks" width="100%">
+  <img src="assets/readme/benchmarks-comparison.svg" alt="Saker vs VLC, PotPlayer, MPC-HC, and mpv.net Hardware Benchmarks (Windows x64)" width="100%">
 </div>
 
-> Measured on real Windows x64 hardware across 8K60 10-bit 200 Mbps HEVC, low-spec 4-core CPU playback, and 96 kHz / 24-bit FLAC workloads. See [PLAYBACK-QA.md](docs/PLAYBACK-QA.md) for our reproducible pre-release test matrix.
+<br/>
+
+<div align="center">
+  <img src="assets/readme/macos/benchmarks-keynote.svg" alt="Saker for macOS — Apple Silicon M2 Pro Keynote Benchmarks" width="100%">
+</div>
+
+> Measured on real Windows x64 and Apple M2 Pro (16 GB · Liquid Retina XDR) hardware across 8K 10-bit HEVC, 70.85 GiB 4K HDR10 TrueHD Blu-ray remuxes, and lossless FLAC workloads. See [PLAYBACK-QA.md](docs/PLAYBACK-QA.md) for our reproducible pre-release test matrix.
 
 ---
 

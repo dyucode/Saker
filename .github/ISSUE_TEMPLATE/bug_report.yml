@@ -1,35 +1,34 @@
-name: Playback or interface problem · 播放或界面问题
-description: Tell us what happened and when. 可直接用中文填写。
-title: "[Bug] "
+name: Playback or interface problem
+description: Report a playback, audio, subtitle, or UI issue.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Please remove personal file paths and server addresses. 请隐去私人文件路径和服务器地址。
+        Please remove personal file paths and private server addresses before submitting.
   - type: textarea
-    id: summary
+    id: what-happened
     attributes:
-      label: What happened? · 实际结果与预期
-      placeholder: I paused and jumped to 02:29. The picture changed but the second subtitle disappeared.
+      label: What happened?
+      description: Describe the expected behavior and what actually happened.
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: How can we reproduce it? · 复现步骤
-      description: Include the timestamp, local or network playback, track choices and any device change.
+      label: How can we reproduce it?
+      description: Step-by-step reproduction instructions.
     validations:
       required: true
   - type: input
-    id: environment
+    id: env
     attributes:
-      label: Saker version and OS · 版本与系统
-      placeholder: v1.0.0 portable / Windows 11 x64
+      label: Saker version and OS
+      placeholder: "e.g. Saker 1.5.1, macOS 15 on M2 Pro / Windows 11 x64"
     validations:
       required: true
   - type: textarea
-    id: playback
+    id: media
     attributes:
-      label: Playback details · 播放信息
-      description: Press I if available. Include codec, renderer, GPU, display scale or audio device type as relevant.
+      label: Playback details
+      description: Container, video/audio codec, resolution, local vs NAS/SMB, output device.

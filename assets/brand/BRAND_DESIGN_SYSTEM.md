@@ -1,7 +1,7 @@
 # Saker — Brand & Product Design System (`v1.0.0` Frozen Index)
 
-> **Brand Positioning**: **Saker** (猎隼) — Zero-Wakeup, Zero-Copy 4K HDR10 & Lossless Music Native Player built with **Pure Rust 2024**, **Zed GPUI 0.2.2**, and **`libmpv`** (`vo=gpu-next`).
-> **Design Philosophy**: **「暗室光学 · Zero-Presence Cinema」** — 播放时 `0.0%` UI CPU 彻底隐身，交互时如光学精密仪器般利落。
+> **Brand Positioning**: **Saker** — Zero-Wakeup, Zero-Copy 4K/8K HDR10 & Lossless Music Native Player built with **Rust**, native OS UI, and hardware zero-copy media pipelines.
+> **Design Philosophy**: **Darkroom Optical · Zero-Presence Cinema** — `0.0%` idle UI overhead during playback, razor-sharp optical precision when interacting.
 > **Full Frozen Architecture & UI Spec**: See [**`docs/DESIGN_SYSTEM_V1.md`**](../../docs/DESIGN_SYSTEM_V1.md).
 
 ---
