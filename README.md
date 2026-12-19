@@ -47,7 +47,13 @@ Swift & AppKit UI · Apple Zero-Copy `AVSampleBufferDisplayLayer` · Pure-Rust N
 
 ## Measured on Apple M2 Pro
 
-All benchmarks measured live on **Apple M2 Pro (16 GB, Liquid Retina XDR)** against IINA under identical SMB NAS & local playback workloads:
+<p align="center">
+  <img src="assets/readme/macos/benchmarks-keynote.svg" alt="Saker macOS — Apple Silicon M2 Pro Keynote Benchmarks" width="100%">
+</p>
+
+<details>
+<summary><b>Raw Benchmark Data Table (M2 Pro · 16 GB · Liquid Retina XDR)</b></summary>
+<br>
 
 | Workload | Engine Path | Saker macOS | IINA | Advantage |
 | :--- | :--- | ---: | ---: | :---: |
@@ -55,6 +61,8 @@ All benchmarks measured live on **Apple M2 Pro (16 GB, Liquid Retina XDR)** agai
 | **8K (`7680×4320`) 30fps 80 Mbps 10-bit HEVC + AC-3 5.1** | `AVSampleBufferDisplayLayer` Zero-Copy | **15.4% CPU · 613 MB** | — | **Hardware VideoToolbox 8K** |
 | **4K HEVC MP4** | Apple `AVFoundation` | **3.20% CPU · 34 MB** | 9.95% CPU · 629 MB | **3.1× lower CPU · 18.5× less RAM** |
 | **NAS Lossless FLAC** | Pure-Rust NEON · CoreAudio AUHAL | **1.65% CPU · 40 MB · 0.0 wake/s** | 6.03% CPU · 182 MB | **3.7× lower CPU · 4.5× less RAM** |
+
+</details>
 
 ---
 

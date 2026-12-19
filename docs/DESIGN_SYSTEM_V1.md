@@ -1,9 +1,9 @@
 # Saker v1.0.0 — Frozen Design System & Visual Architecture Archive
 
 > **Document Status**: **FROZEN (`v1.0.0` Baseline)**
-> **Product Identity**: **Saker** (猎隼) — Zero-Wakeup, Zero-Copy 4K HDR10 & Lossless Music Native Player
+> **Product Identity**: **Saker** — Zero-Wakeup, Zero-Copy 4K HDR10 & Lossless Music Native Player
 > **Core Stack**: Pure Rust 2024 · Zed GPUI `0.2.2` (Direct3D 11 / DirectComposition) · `libmpv` (`vo=gpu-next` + `d3d11va`) · Windows WASAPI
-> **Design Language**: **Darkroom Optical · Zero-Presence Cinema (暗室光学 · 零存在感影院)**
+> **Design Language**: **Darkroom Optical · Zero-Presence Cinema**
 
 ---
 
@@ -80,15 +80,15 @@ flowchart LR
 - **Top Chrome (`36px`)**: Frameless drag strip (`5px` top resize inset) + right Win11 caption cluster (`⚙` `36×36`, `—` `44×36`, `□` `44×36`, `✕` `44×36`).
 - **Brand Hero Row**:
   - Left: `72×72` (`58×58` compact) `#0E121B` squircle (`18px` radius, `1px` `#FFFFFF22` border, subtle shadow) housing `46×46` `#FFB547` Saker mark + `Saker` Display Semibold wordmark + clickable `1.0.0` version pill (opens `About & Updates`).
-  - Right: Pill action buttons (`h: 34px`, `rounded: 999px`, `#FFFFFF14` fill → `#FFFFFF24` hover) for **`打开… / Open…`** and **`打开链接… / Open URL…`**.
+  - Right: Pill action buttons (`h: 34px`, `rounded: 999px`, `#FFFFFF14` fill → `#FFFFFF24` hover) for **`Open…`** and **`Open URL…`**.
 - **Resume & History Stack**:
-  - Top-most unfinished item renders as a dedicated **`SURFACE_RESUME` (`#1A2030`)** capsule (`h: 40px`, `rounded: 10px`, `#FFB547` history icon + `继续播放 / Resume` tag + filename + tabular timestamp).
+  - Top-most unfinished item renders as a dedicated **`SURFACE_RESUME` (`#1A2030`)** capsule (`h: 40px`, `rounded: 10px`, `#FFB547` history icon + `Resume` tag + filename + tabular timestamp).
   - Remaining recent items render in a clean borderless vertical list (`h: 34px`, `rounded: 8px`, subtle `#FFFFFF0F` hover row + inline `✕` remove button). No heavy cards, grids, or decorative dividers.
 
 ### Stage 2 — Zero-Copy Video Cinema Stage (`1180×680` Default) & Picture-in-Picture (`480×270`)
 - **Top Gradient Header (`h: 88px` gradient, `36px` interactive bar)**:
-  - Left `←` Back button (`30×30`, `.occlude()`) → `5px`-inset `WindowControlArea::Drag` title & active chapter suffix → right PiP `返回 / Restore` amber pill (when in PiP) + Win11 caption buttons (`.occlude()`).
-  - In PiP (`480×270`), `⚙`, `—`, and `□` hide automatically so the compact header displays only `←`, title, `返回 / Restore`, and `✕`.
+  - Left `←` Back button (`30×30`, `.occlude()`) → `5px`-inset `WindowControlArea::Drag` title & active chapter suffix → right PiP `Restore` amber pill (when in PiP) + Win11 caption buttons (`.occlude()`).
+  - In PiP (`480×270`), `⚙`, `—`, and `□` hide automatically so the compact header displays only `←`, title, `Restore`, and `✕`.
 - **Floating Obsidian Glass OSC (`video-osc-capsule`)**:
   - Max width `560px` (`win_w - 28px`, clamped `280..560px`; `win_w - 24px` in PiP), `rounded: 16px`, `bg: GLASS_OBSIDIAN`, `border: 1px GLASS_BORDER`, `pb: 20px` (`12px` in PiP), `.occlude()`.
   - **Row 1 (Transport & Side Clusters)**:
@@ -125,7 +125,7 @@ flowchart LR
 | **PiP Window Dragging** | In `is_pip`, `video-hit-surface` (`5px` resize inset) exposes `WindowControlArea::Drag` (`HTCAPTION`); single-press drags the window natively anywhere on the video canvas, double-click exits PiP. Entering PiP from Fullscreen exits GPUI fullscreen (`32ms` style settle) before applying `480×270` `HWND_TOPMOST`. |
 | **Global Pointer Capture** | Window-level `DispatchPhase::Capture` listeners (`gpui::canvas` + `window.on_mouse_event`) guarantee continuous seekbar, volume, and `Stats for Nerds` dragging even across `.occlude()` foreground capsules. |
 | **Modal & Thread Safety** | All modals (`Settings`, `Open URL`) inset their backdrop to `top: 36px` so Win11 caption controls remain reachable. Native file dialogs (`rfd` STA COM) and `ShellExecuteW` URL launches run strictly on dedicated OS threads; async UI updates route exclusively through non-panicking `update_view_safe` (`cx.update_window`). |
-| **System Language Default** | `SakerConfig.language == None` queries `GetUserPreferredUILanguages`: defaults to **`简体中文`** strictly on Simplified Chinese OS locales (`zh-CN`, `zh-Hans*`, `zh-SG`), and **`English`** on all other locales (`en-*`, `zh-TW`, `zh-HK`, `ja-JP`, etc.). |
+| **System Language Default** | `SakerConfig.language == None` queries the OS locale and defaults to **English** across international locales while supporting localized UI strings when configured. |
 
 ---
 

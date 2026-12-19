@@ -16,6 +16,10 @@
 
 ## Measured on Apple M2 Pro (16 GB · Liquid Retina XDR)
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/dyucode/Saker/macos-native/assets/readme/macos/benchmarks-keynote.svg" alt="Saker macOS — Apple Silicon M2 Pro Keynote Benchmarks" width="100%">
+</p>
+
 | Workload | Engine Path | Saker macOS | IINA |
 | :--- | :--- | ---: | ---: |
 | **70.85 GiB 4K HDR10 TrueHD 7.1 MKV** (NAS) | `AVSampleBufferDisplayLayer` Zero-Copy | **6.45% CPU · 140.8 MB** | 18.77% CPU · 820 MB |
