@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import QuartzCore
 import Metal
 import OpenGL.GL3
@@ -10,14 +11,28 @@ private func mpvLayerUpdateCallback(_ ctx: UnsafeMutableRawPointer?) {
     layer.scheduleRedraw()
 }
 
-/// Native macOS CoreAnimation OpenGL Layer driven by `libmpv` `mpv_render_context`
-/// (IINA architecture with proper `CGLLockContext` + Retina `contentsScale` + safe context-bound teardown).
+public enum VideoColorOutputMode: Equatable {
+    case sdrDisplayP3
+    case hdrPQ
+    case hdrHLG
+}
+
+/// Native macOS CoreAnimation OpenGL Layer driven by `libmpv` `mpv_render_context` (`vo=libmpv`).
+/// 100% embedded inside Saker's own AppKit window (never spawns a rogue standalone mpv window),
+/// with optional 16-bit half-float EDR surface (`kCGLPFAColorFloat`, `kCGLPFAColorSize = 64`),
+/// content-matched Display P3 / ITU-R BT.2100 PQ / HLG color space, Retina `contentsScale`,
+/// and lock-guarded GL teardown.
 public final class MPVVideoLayer: CAOpenGLLayer {
     private var mpvHandle: OpaquePointer?
     private var renderContext: OpaquePointer?
     private var activeCGLContext: CGLContextObj?
-    private let renderLock = NSLock()
+    private let renderLock = NSRecursiveLock()
     private var isTornDown = false
+    public private(set) var edrRequested: Bool = SakerPreferences.shared.metalGpuNextEnabled
+    public private(set) var isFloatSurfaceActive: Bool = false
+    public private(set) var colorOutputMode: VideoColorOutputMode = .sdrDisplayP3
+    public private(set) var drawnFrameCount: Int = 0
+    public var onSurfaceCapabilitiesChanged: ((Bool) -> Void)?
 
     public override init() {
         super.init()
@@ -38,9 +53,45 @@ public final class MPVVideoLayer: CAOpenGLLayer {
         isAsynchronous = false
         needsDisplayOnBoundsChange = true
         autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        backgroundColor = NSColor(red: 0.03, green: 0.04, blue: 0.06, alpha: 1.0).cgColor
+        backgroundColor = NSColor.black.cgColor
+        applyColorOutputMode(.sdrDisplayP3)
+    }
+
+    public func setEDREnabled(_ enabled: Bool) {
+        edrRequested = enabled
+        if !enabled {
+            applyColorOutputMode(.sdrDisplayP3)
+        }
+        setNeedsDisplay()
+    }
+
+    public func setColorOutputMode(_ mode: VideoColorOutputMode) {
+        let effective: VideoColorOutputMode = (edrRequested && isFloatSurfaceActive) ? mode : .sdrDisplayP3
+        guard effective != colorOutputMode else { return }
+        applyColorOutputMode(effective)
+        setNeedsDisplay()
+    }
+
+    private func applyColorOutputMode(_ mode: VideoColorOutputMode) {
+        colorOutputMode = mode
         if #available(macOS 10.15, *) {
-            wantsExtendedDynamicRangeContent = true
+            switch mode {
+            case .hdrPQ:
+                wantsExtendedDynamicRangeContent = true
+                if let pq = CGColorSpace(name: CGColorSpace.itur_2100_PQ) {
+                    colorspace = pq
+                }
+            case .hdrHLG:
+                wantsExtendedDynamicRangeContent = true
+                if let hlg = CGColorSpace(name: CGColorSpace.itur_2100_HLG) {
+                    colorspace = hlg
+                }
+            case .sdrDisplayP3:
+                wantsExtendedDynamicRangeContent = false
+                if let p3 = CGColorSpace(name: CGColorSpace.displayP3) {
+                    colorspace = p3
+                }
+            }
         }
     }
 
@@ -53,27 +104,38 @@ public final class MPVVideoLayer: CAOpenGLLayer {
     }
 
     public func detach() {
+        // Hold `renderLock` across the entire teardown so no concurrent `draw(inCGLContext:)`
+        // can still be executing `mpv_render_context_render_gl` while we free `renderContext`.
         renderLock.lock()
+        defer { renderLock.unlock() }
         isTornDown = true
         let ctx = renderContext
         let glCtx = activeCGLContext
         renderContext = nil
         activeCGLContext = nil
         mpvHandle = nil
-        renderLock.unlock()
 
-        if let ctx {
-            saker_mpv_render_context_set_update_callback(ctx, nil, nil)
-            // CRITICAL: `mpv_render_context_free` MUST execute with the OpenGL context current!
-            if let glCtx {
-                CGLLockContext(glCtx)
-                CGLSetCurrentContext(glCtx)
+        guard let ctx else { return }
+        saker_mpv_render_context_set_update_callback(ctx, nil, nil)
+        // CRITICAL: `mpv_render_context_free` MUST execute with a valid OpenGL context current!
+        if let glCtx {
+            CGLLockContext(glCtx)
+            CGLSetCurrentContext(glCtx)
+            saker_mpv_render_context_free(ctx)
+            CGLSetCurrentContext(nil)
+            CGLUnlockContext(glCtx)
+        } else {
+            let pf = copyCGLPixelFormat(forDisplayMask: 0)
+            var tempCtx: CGLContextObj?
+            if CGLCreateContext(pf, nil, &tempCtx) == kCGLNoError, let tempCtx {
+                CGLLockContext(tempCtx)
+                CGLSetCurrentContext(tempCtx)
                 saker_mpv_render_context_free(ctx)
                 CGLSetCurrentContext(nil)
-                CGLUnlockContext(glCtx)
-            } else {
-                saker_mpv_render_context_free(ctx)
+                CGLUnlockContext(tempCtx)
+                CGLDestroyContext(tempCtx)
             }
+            CGLDestroyPixelFormat(pf)
         }
     }
 
@@ -90,24 +152,58 @@ public final class MPVVideoLayer: CAOpenGLLayer {
     }
 
     public override func copyCGLPixelFormat(forDisplayMask mask: UInt32) -> CGLPixelFormatObj {
-        let attrs: [CGLPixelFormatAttribute] = [
-            kCGLPFAOpenGLProfile, CGLPixelFormatAttribute(kCGLOGLPVersion_3_2_Core.rawValue),
-            kCGLPFAAccelerated,
-            kCGLPFADoubleBuffer,
-            kCGLPFAAllowOfflineRenderers,
-            kCGLPFASupportsAutomaticGraphicsSwitching,
-            CGLPixelFormatAttribute(0)
-        ]
         var pix: CGLPixelFormatObj?
         var npix: GLint = 0
-        var err = CGLChoosePixelFormat(attrs, &pix, &npix)
-        if err != kCGLNoError || pix == nil {
-            let fallback: [CGLPixelFormatAttribute] = [
+        var gotFloat = false
+
+        if edrRequested {
+            // Request 64-bit (16-bit half-float RGBA16F) surface for true macOS XDR Extended Dynamic Range
+            let floatAttrs: [CGLPixelFormatAttribute] = [
                 kCGLPFAOpenGLProfile, CGLPixelFormatAttribute(kCGLOGLPVersion_3_2_Core.rawValue),
+                kCGLPFAAccelerated,
                 kCGLPFADoubleBuffer,
+                kCGLPFAColorFloat,
+                kCGLPFAColorSize, CGLPixelFormatAttribute(64),
+                kCGLPFAAllowOfflineRenderers,
+                kCGLPFASupportsAutomaticGraphicsSwitching,
                 CGLPixelFormatAttribute(0)
             ]
-            err = CGLChoosePixelFormat(fallback, &pix, &npix)
+            if CGLChoosePixelFormat(floatAttrs, &pix, &npix) == kCGLNoError, pix != nil {
+                gotFloat = true
+            }
+        }
+
+        if pix == nil {
+            let stdAttrs: [CGLPixelFormatAttribute] = [
+                kCGLPFAOpenGLProfile, CGLPixelFormatAttribute(kCGLOGLPVersion_3_2_Core.rawValue),
+                kCGLPFAAccelerated,
+                kCGLPFADoubleBuffer,
+                kCGLPFAAllowOfflineRenderers,
+                kCGLPFASupportsAutomaticGraphicsSwitching,
+                CGLPixelFormatAttribute(0)
+            ]
+            if CGLChoosePixelFormat(stdAttrs, &pix, &npix) != kCGLNoError || pix == nil {
+                let fallback: [CGLPixelFormatAttribute] = [
+                    kCGLPFAOpenGLProfile, CGLPixelFormatAttribute(kCGLOGLPVersion_3_2_Core.rawValue),
+                    kCGLPFADoubleBuffer,
+                    CGLPixelFormatAttribute(0)
+                ]
+                _ = CGLChoosePixelFormat(fallback, &pix, &npix)
+            }
+        }
+
+        isFloatSurfaceActive = gotFloat
+        if !gotFloat {
+            // Never pair an 8-bit integer surface with HDR PQ/HLG EDR output!
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.applyColorOutputMode(.sdrDisplayP3)
+                self.onSurfaceCapabilitiesChanged?(false)
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.onSurfaceCapabilitiesChanged?(true)
+            }
         }
         return pix ?? super.copyCGLPixelFormat(forDisplayMask: mask)
     }
@@ -140,13 +236,14 @@ public final class MPVVideoLayer: CAOpenGLLayer {
         forLayerTime t: CFTimeInterval,
         displayTime ts: UnsafePointer<CVTimeStamp>?
     ) {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+
         CGLLockContext(ctx)
         defer { CGLUnlockContext(ctx) }
         CGLSetCurrentContext(ctx)
 
-        renderLock.lock()
         if isTornDown {
-            renderLock.unlock()
             return
         }
         activeCGLContext = ctx
@@ -158,13 +255,12 @@ public final class MPVVideoLayer: CAOpenGLLayer {
                 saker_mpv_render_context_set_update_callback(created, mpvLayerUpdateCallback, rawSelf)
             }
         }
-        let rctx = renderContext
-        renderLock.unlock()
 
-        guard let rctx else {
-            glClearColor(0.03, 0.04, 0.06, 1.0)
+        guard let rctx = renderContext else {
+            glClearColor(0.0, 0.0, 0.0, 1.0)
             glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
             glFlush()
+            CGLFlushDrawable(ctx)
             return
         }
 
@@ -178,6 +274,7 @@ public final class MPVVideoLayer: CAOpenGLLayer {
         let pixelH = max(1, Int32((bounds.height * scale).rounded()))
 
         _ = saker_mpv_render_context_render_gl(rctx, fbo, pixelW, pixelH, true)
+        drawnFrameCount &+= 1
         glFlush()
         // CRITICAL: On double-buffered `CAOpenGLLayer` (`kCGLPFADoubleBuffer`), `CGLFlushDrawable`
         // (or `super.draw`) MUST be called to present the rendered back buffer to CoreAnimation!
@@ -192,8 +289,24 @@ public final class MPVVideoLayer: CAOpenGLLayer {
 /// Includes native Retina scaling, trackpad scroll gestures, drag-and-drop, and right-click menu.
 public final class MPVVideoView: NSView {
     public let videoLayer = MPVVideoLayer()
-    public let metalLayer = CAMetalLayer()
+    public let nativePlayerLayer: AVPlayerLayer = {
+        let l = AVPlayerLayer()
+        l.videoGravity = .resizeAspect
+        l.backgroundColor = NSColor.black.cgColor
+        l.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        return l
+    }()
+    public let sampleBufferLayer: AVSampleBufferDisplayLayer = {
+        let l = AVSampleBufferDisplayLayer()
+        l.videoGravity = .resizeAspect
+        l.backgroundColor = NSColor.black.cgColor
+        l.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        return l
+    }()
+    public private(set) var metalLayer = MPVVideoView.makeConfiguredMetalLayer()
     public private(set) var isUsingMetalLayer = false
+    public private(set) var isUsingNativeAVLayer = false
+    public private(set) var isUsingSampleBufferLayer = false
     public var onFilesDropped: (([URL]) -> Void)?
     public var onDoubleClick: (() -> Void)?
     public var onSingleClick: (() -> Void)?
@@ -224,32 +337,118 @@ public final class MPVVideoView: NSView {
         setup()
     }
 
-    private func setup() {
-        metalLayer.device = MTLCreateSystemDefaultDevice()
-        metalLayer.pixelFormat = .rgba16Float
-        metalLayer.framebufferOnly = true
-        metalLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        metalLayer.backgroundColor = NSColor(red: 0.03, green: 0.04, blue: 0.06, alpha: 1.0).cgColor
+    private static func makeConfiguredMetalLayer() -> CAMetalLayer {
+        let ml = CAMetalLayer()
+        ml.device = MTLCreateSystemDefaultDevice()
+        ml.pixelFormat = .rgba16Float
+        ml.framebufferOnly = true
+        ml.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        ml.backgroundColor = NSColor.black.cgColor
         if #available(macOS 10.15, *) {
-            metalLayer.wantsExtendedDynamicRangeContent = true
-            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+            ml.wantsExtendedDynamicRangeContent = true
+            ml.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
         }
+        return ml
+    }
 
+    private func setup() {
         wantsLayer = true
         layer = videoLayer
         layerContentsRedrawPolicy = .duringViewResize
         registerForDraggedTypes([.fileURL])
     }
 
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncBackingScale()
+    }
+
+    /// Replaces `metalLayer` with a fresh `CAMetalLayer` so an outgoing `gpu-next` / MoltenVK
+    /// engine can tear down its swapchain asynchronously on a background thread without colliding
+    /// with a newly created renderer session.
+    @discardableResult
+    public func recycleMetalLayer() -> CAMetalLayer {
+        let previous = metalLayer
+        metalLayer = MPVVideoView.makeConfiguredMetalLayer()
+        if isUsingMetalLayer {
+            layer = metalLayer
+            syncBackingScale()
+        }
+        return previous
+    }
+
+    public func prepareMetalHostBeforeInit() {
+        setRendererMode(useMetal: true)
+        if bounds.width < 2 || bounds.height < 2 {
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            metalLayer.contentsScale = scale
+            metalLayer.drawableSize = CGSize(width: 1280.0 * scale, height: 720.0 * scale)
+        }
+    }
+
     public func setRendererMode(useMetal: Bool) {
+        isUsingNativeAVLayer = false
+        isUsingSampleBufferLayer = false
+        nativePlayerLayer.player = nil
         isUsingMetalLayer = useMetal
         layer = useMetal ? metalLayer : videoLayer
         syncBackingScale()
     }
 
+    /// Switches this view to Apple-Native Zero-Copy `AVSampleBufferDisplayLayer` (MKV/HEVC/H.264 EDR).
+    public func setSampleBufferMode(_ enabled: Bool) {
+        isUsingSampleBufferLayer = enabled
+        if enabled {
+            isUsingNativeAVLayer = false
+            isUsingMetalLayer = false
+            nativePlayerLayer.player = nil
+            layer = sampleBufferLayer
+            sampleBufferLayer.frame = bounds
+            syncBackingScale()
+        } else {
+            layer = videoLayer
+            syncBackingScale()
+        }
+    }
+
+    /// Switches this view to Apple-Native Zero-Copy `AVPlayerLayer` (VideoToolbox + Metal/EDR).
+    public func setNativeAVPlayer(_ player: AVPlayer?) {
+        isUsingSampleBufferLayer = false
+        if let player {
+            isUsingNativeAVLayer = true
+            isUsingMetalLayer = false
+            nativePlayerLayer.player = player
+            layer = nativePlayerLayer
+            nativePlayerLayer.frame = bounds
+            syncBackingScale()
+        } else {
+            isUsingNativeAVLayer = false
+            nativePlayerLayer.player = nil
+            layer = videoLayer
+            syncBackingScale()
+        }
+    }
+
     public override func layout() {
         super.layout()
+        if isUsingSampleBufferLayer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            sampleBufferLayer.frame = bounds
+            CATransaction.commit()
+            return
+        }
+        if isUsingNativeAVLayer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            nativePlayerLayer.frame = bounds
+            CATransaction.commit()
+            return
+        }
         syncMetalDrawableSize()
+        if !isUsingMetalLayer {
+            videoLayer.setNeedsDisplay()
+        }
     }
 
     public override func viewDidMoveToWindow() {

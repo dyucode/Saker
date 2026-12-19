@@ -20,13 +20,21 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
+            name: "CFFmpegBridge",
+            path: "Sources/CFFmpegBridge",
+            publicHeadersPath: "include",
+            cSettings: [
+                .unsafeFlags(["-I/opt/homebrew/include", "-I/usr/local/include"])
+            ]
+        ),
+        .target(
             name: "CSakerCore",
             path: "Sources/CSakerCore",
             publicHeadersPath: "include"
         ),
         .executableTarget(
             name: "SakerMac",
-            dependencies: ["CMPV", "CSakerCore"],
+            dependencies: ["CMPV", "CFFmpegBridge", "CSakerCore"],
             path: "Sources/SakerMac",
             linkerSettings: [
                 .unsafeFlags(["-L\(rustCoreLibDir)", "-lsaker_core"]),

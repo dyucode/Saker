@@ -72,8 +72,168 @@ public enum SakerMediaRules {
         return videoExtensions.contains(ext)
     }
 
+    public static func isSubtitlePath(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return subtitleExtensions.contains(ext)
+    }
+
     public static func isMediaPath(_ path: String) -> Bool {
         isVideoPath(path) || isAudioPath(path)
+    }
+
+    /// Detects whether `path` resides on a remote/network mount (SMB/NFS/AFP/WebDAV) or HTTP(S) URL.
+    /// Call from background I/O queues so slow SMB mounts never stall `@MainActor`.
+    public static func isNetworkVolumePath(_ path: String) -> Bool {
+        if path.contains("://") { return true }
+        let url = URL(fileURLWithPath: path)
+        if let vals = try? url.resourceValues(forKeys: [.volumeIsLocalKey]),
+           let isLocal = vals.volumeIsLocal {
+            return !isLocal
+        }
+        return false
+    }
+
+    /// Extracts a clean human-readable fallback title (and optional artist) from a media filename,
+    /// stripping file extensions (e.g. `.flac`, `.mkv`) and splitting `"Artist - Title"` patterns.
+    public static func parseCleanTitleAndArtist(fromPath path: String) -> (title: String, artist: String) {
+        if path.contains("://") {
+            return (URL(string: path)?.lastPathComponent ?? path, "")
+        }
+        let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stem.isEmpty else {
+            return (URL(fileURLWithPath: path).lastPathComponent, "")
+        }
+        if isAudioPath(path) {
+            for sep in [" - ", " – ", " — "] {
+                if let range = stem.range(of: sep) {
+                    let left = String(stem[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    let right = String(stem[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                    // Ignore leading track numbers like "01 - Song" as artist
+                    let leftIsNumber = !left.isEmpty && left.allSatisfy { $0.isNumber || $0 == "." }
+                    if leftIsNumber && !right.isEmpty {
+                        return (right, "")
+                    }
+                    if !left.isEmpty && !right.isEmpty {
+                        return (right, left)
+                    }
+                }
+            }
+            return (stem, "")
+        }
+        return (cleanVideoDisplayTitle(stem), "")
+    }
+
+    /// Cleans scene-release video filenames (e.g. `Batman.vs.Superman.Dawn.Of.Justice.2016.2160p 4K UltraHD BluRay Atmos7.1 HDR`)
+    /// into Apple TV-style human titles (`Batman vs Superman Dawn Of Justice (2016)`), while leaving
+    /// short/clean titles and episode markers (`S01E01`, `第01集`) completely intact.
+    public static func cleanVideoDisplayTitle(_ rawStem: String) -> String {
+        let trimmed = rawStem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rawStem }
+        // Only normalize dots/underscores when the filename actually looks like a scene/dot-delimited release
+        let dotCount = trimmed.filter { $0 == "." }.count
+        let normalized: String
+        if dotCount >= 2 || trimmed.contains("_") {
+            normalized = trimmed
+                .replacingOccurrences(of: ".", with: " ")
+                .replacingOccurrences(of: "_", with: " ")
+        } else {
+            normalized = trimmed
+        }
+        let tokens = normalized.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard tokens.count >= 3 else { return trimmed }
+
+        let techNoisePrefixes = [
+            "2160p", "1080p", "720p", "480p", "4k", "8k", "uhd", "ultrahd",
+            "bluray", "blu-ray", "bdrip", "bdremux", "remux", "web-dl", "webdl", "webrip",
+            "hdr", "hdr10", "hdr10+", "dv", "dovi", "dolby", "hlg", "sdr",
+            "atmos", "truehd", "dts", "dts-hd", "ddp", "dd+", "eac3", "ac3", "flac", "aac",
+            "x265", "x264", "h265", "h264", "hevc", "av1", "10bit", "8bit"
+        ]
+        var kept: [String] = []
+        for tok in tokens {
+            let low = tok.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]()"))
+            let isTech = techNoisePrefixes.contains { low == $0 || low.hasPrefix($0) && low.count <= $0.count + 4 && low.dropFirst($0.count).allSatisfy { $0.isNumber || $0 == "." || $0 == "+" || $0 == "-" } }
+            if isTech {
+                // Stop once technical release tags begin (as long as we already have a real title!)
+                if !kept.isEmpty { break }
+                continue
+            }
+            if kept.count >= 1, low.count == 4, let yr = Int(low), (1920...2099).contains(yr) {
+                kept.append("(\(yr))")
+                // Keep any trailing episode tag (`S01E02`) right after year, drop technical release suffix
+                continue
+            }
+            kept.append(tok)
+        }
+        let result = kept.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? trimmed : result
+    }
+
+    /// Expands one or more file/folder URLs (from `NSOpenPanel`, Finder multi-open, or drag-and-drop)
+    /// into a naturally sorted list of playable media paths.
+    public static func expandMediaURLs(_ urls: [URL]) -> [String] {
+        var collected: [String] = []
+        let fm = FileManager.default
+        for url in urls {
+            if !url.isFileURL {
+                collected.append(url.absoluteString)
+                continue
+            }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                let folderItems = collectMediaInDirectory(url, maxDepth: 2)
+                collected.append(contentsOf: folderItems)
+            } else if isMediaPath(url.path) {
+                collected.append(url.path)
+            }
+        }
+        // Deduplicate while preserving order (symlink-normalized)
+        var seen = Set<String>()
+        return collected.filter {
+            let canonical = URL(fileURLWithPath: $0).resolvingSymlinksInPath().path
+            return seen.insert(canonical).inserted
+        }
+    }
+
+    private static func collectMediaInDirectory(_ dir: URL, maxDepth: Int) -> [String] {
+        guard maxDepth >= 0,
+              let entries = try? FileManager.default.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: [.isDirectoryKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+        let sorted = entries.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        let directCues = sorted.filter { isCuePath($0.path) }
+        // If a CD rip folder has a single `.cue` image + single lossless file, prefer the `.cue` entry
+        var cueAudioTargets = Set<String>()
+        for cueURL in directCues {
+            if let sheet = RustCoreBridge.parseCueFile(cueURL.path) {
+                cueAudioTargets.insert(sheet.audioPath)
+                cueAudioTargets.insert(URL(fileURLWithPath: sheet.audioPath).resolvingSymlinksInPath().path)
+            }
+        }
+
+        var result: [String] = []
+        for entry in sorted {
+            let isSubDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isSubDir {
+                if maxDepth > 0 {
+                    result.append(contentsOf: collectMediaInDirectory(entry, maxDepth: maxDepth - 1))
+                }
+            } else {
+                let resolvedEntry = entry.resolvingSymlinksInPath().path
+                if isMediaPath(entry.path)
+                    && !cueAudioTargets.contains(entry.path)
+                    && !cueAudioTargets.contains(resolvedEntry) {
+                    result.append(entry.path)
+                }
+            }
+        }
+        return result
     }
 
     public static func isBitmapSubtitleCodec(_ codec: String) -> Bool {
@@ -277,6 +437,17 @@ public final class SakerPreferences {
         get { defaults.object(forKey: "saker.subPos") as? Int ?? 100 }
         set { defaults.set(min(max(newValue, 50), 135), forKey: "saker.subPos") }
     }
+    /// Cinema subtitle style preset:
+    /// `0` = Cinema White (`#F8FAFC`), `1` = HDR Soft (`#CFD6E0`, 1000-nit XDR eye-safe),
+    /// `2` = Cinema Gold (`#FDE047`), `3` = Translucent Glass Box (`#78000000` backdrop).
+    public var subStylePreset: Int {
+        get { defaults.object(forKey: "saker.subStylePreset") as? Int ?? 0 }
+        set { defaults.set(min(max(newValue, 0), 3), forKey: "saker.subStylePreset") }
+    }
+    public var subBold: Bool {
+        get { defaults.object(forKey: "saker.subBold") as? Bool ?? false }
+        set { defaults.set(newValue, forKey: "saker.subBold") }
+    }
     public var hwdecEnabled: Bool {
         get { defaults.object(forKey: "saker.hwdecEnabled") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "saker.hwdecEnabled") }
@@ -306,63 +477,141 @@ public final class SakerPreferences {
         set { defaults.set(newValue, forKey: "saker.autoEqProfilePath") }
     }
     public var metalGpuNextEnabled: Bool {
-        get { defaults.object(forKey: "saker.metalGpuNext") as? Bool ?? false }
+        get { defaults.object(forKey: "saker.metalGpuNext") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "saker.metalGpuNext") }
+    }
+    /// `0 = Off (Bit-Exact eligible)`, `1 = Track`, `2 = Album`
+    public var replayGainMode: Int {
+        get { defaults.object(forKey: "saker.replayGainMode") as? Int ?? 0 }
+        set { defaults.set(min(max(newValue, 0), 2), forKey: "saker.replayGainMode") }
+    }
+    public var visualizerEnabled: Bool {
+        get { defaults.object(forKey: "saker.visualizerEnabled") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "saker.visualizerEnabled") }
+    }
+    public var resumePlaybackEnabled: Bool {
+        get { defaults.object(forKey: "saker.resumePlayback") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "saker.resumePlayback") }
+    }
+    public var preferredAudioLangs: String {
+        get { defaults.string(forKey: "saker.preferredAudioLangs") ?? "zh,zh-CN,chi,zho,jpn,ja,en" }
+        set { defaults.set(newValue, forKey: "saker.preferredAudioLangs") }
+    }
+    public var preferredSubLangs: String {
+        get { defaults.string(forKey: "saker.preferredSubLangs") ?? "zh,zh-CN,chi,zho,chs,sc,en" }
+        set { defaults.set(newValue, forKey: "saker.preferredSubLangs") }
     }
 }
 
 public final class HistoryStore {
     public static let shared = HistoryStore()
     private let fileURL: URL
+    private let seriesFileURL: URL
+    private let storeLock = NSLock()
     private let ioQueue = DispatchQueue(label: "saker.history.io", qos: .utility)
-    public private(set) var items: [HistoryItem] = []
+    private var _items: [HistoryItem] = []
+    private var _seriesMap: [String: HistoryItem] = [:]
+    private var writeGeneration: UInt64 = 0
 
-    private init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        let dir = appSupport.appendingPathComponent("Saker", isDirectory: true)
+    public var items: [HistoryItem] {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        return _items
+    }
+
+    public init(directoryURL: URL? = nil) {
+        let dir: URL
+        if let directoryURL {
+            dir = directoryURL
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+            dir = appSupport.appendingPathComponent("Saker", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("history.json")
+        self.seriesFileURL = dir.appendingPathComponent("series_prefs.json")
         self.load()
     }
 
     public func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([HistoryItem].self, from: data) else {
-            return
+        let decodedItems: [HistoryItem]? = {
+            guard let data = try? Data(contentsOf: fileURL) else { return nil }
+            return try? JSONDecoder().decode([HistoryItem].self, from: data)
+        }()
+        let decodedSeries: [String: HistoryItem]? = {
+            guard let data = try? Data(contentsOf: seriesFileURL) else { return nil }
+            return try? JSONDecoder().decode([String: HistoryItem].self, from: data)
+        }()
+        storeLock.lock()
+        if let decodedItems {
+            _items = decodedItems
+                .filter { !SakerMediaRules.isSubtitlePath($0.path) }
+                .sorted { $0.lastOpened > $1.lastOpened }
         }
-        items = decoded.sorted { $0.lastOpened > $1.lastOpened }
+        if let decodedSeries {
+            _seriesMap = decodedSeries
+        }
+        storeLock.unlock()
     }
 
     public func saveProgress(path: String, title: String, position: Double, duration: Double, isAudio: Bool, tracks: [MediaTrack] = [], subDelay: Double = 0) {
-        guard !path.isEmpty else { return }
+        guard !path.isEmpty, !SakerMediaRules.isSubtitlePath(path) else { return }
         let cleanPos = (duration > 15 && position > duration - 8) ? 0.0 : max(0.0, position)
         let subtitles = tracks.filter { $0.kind == "sub" }
         let selectedSub = subtitles.first(where: { $0.selected })
         let subKey = !subtitles.isEmpty && selectedSub == nil ? "" : selectedSub?.resumeKey
-        items.removeAll { $0.path == path }
-        items.insert(
-            HistoryItem(
-                path: path,
-                title: title.isEmpty ? URL(fileURLWithPath: path).lastPathComponent : title,
-                position: cleanPos,
-                duration: max(0.0, duration),
-                lastOpened: Date(),
-                isAudio: isAudio,
-                audioKey: tracks.first(where: { $0.kind == "audio" && $0.selected })?.resumeKey,
-                subtitleKey: subKey,
-                subtitleDelay: subDelay.isFinite ? subDelay : nil
-            ),
-            at: 0
+        let entry = HistoryItem(
+            path: path,
+            title: title.isEmpty ? URL(fileURLWithPath: path).lastPathComponent : title,
+            position: cleanPos,
+            duration: max(0.0, duration),
+            lastOpened: Date(),
+            isAudio: isAudio,
+            audioKey: tracks.first(where: { $0.kind == "audio" && $0.selected })?.resumeKey,
+            subtitleKey: subKey,
+            subtitleDelay: subDelay.isFinite ? subDelay : nil
         )
-        if items.count > 25 {
-            items = Array(items.prefix(25))
+
+        storeLock.lock()
+        _items.removeAll { $0.path == path }
+        _items.insert(entry, at: 0)
+        if _items.count > 300 {
+            _items = Array(_items.prefix(300))
         }
-        persist()
+        // Persist series-level track/subtitle preferences in a dedicated dictionary so playing
+        // hundreds of music files never evicts TV/anime cross-episode preferences!
+        if !isAudio,
+           let sKey = SakerMediaRules.extractSeriesKey(path),
+           (entry.audioKey != nil || entry.subtitleKey != nil || (entry.subtitleDelay ?? 0) != 0) {
+            _seriesMap[sKey] = entry
+        }
+        writeGeneration &+= 1
+        let gen = writeGeneration
+        let snapItems = _items
+        let snapSeries = _seriesMap
+        storeLock.unlock()
+
+        persist(items: snapItems, series: snapSeries, generation: gen)
+    }
+
+    public func removeItem(path: String) {
+        storeLock.lock()
+        _items.removeAll { $0.path == path }
+        writeGeneration &+= 1
+        let gen = writeGeneration
+        let snapItems = _items
+        let snapSeries = _seriesMap
+        storeLock.unlock()
+        persist(items: snapItems, series: snapSeries, generation: gen)
     }
 
     public func resumePosition(for path: String) -> Double? {
-        guard let item = items.first(where: { $0.path == path }), item.position >= 3.0 else {
+        guard SakerPreferences.shared.resumePlaybackEnabled else { return nil }
+        storeLock.lock()
+        let item = _items.first(where: { $0.path == path })
+        storeLock.unlock()
+        guard let item, item.position >= 3.0 else {
             return nil
         }
         return item.position
@@ -371,27 +620,46 @@ public final class HistoryStore {
     /// Returns exact per-file saved track preferences if present, otherwise inherits from the most
     /// recent episode in the same TV/anime series (`SakerMediaRules.extractSeriesKey`).
     public func inheritedPreferences(for path: String) -> HistoryItem? {
-        if let exact = items.first(where: { $0.path == path }) {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        if let exact = _items.first(where: { $0.path == path }) {
             return exact
         }
         guard let key = SakerMediaRules.extractSeriesKey(path) else { return nil }
-        return items.first { item in
+        if let dedicated = _seriesMap[key] {
+            return dedicated
+        }
+        return _items.first { item in
             (item.audioKey != nil || item.subtitleKey != nil || (item.subtitleDelay ?? 0) != 0)
                 && SakerMediaRules.extractSeriesKey(item.path) == key
         }
     }
 
     public func clearAll() {
-        items.removeAll()
-        persist()
+        storeLock.lock()
+        _items.removeAll()
+        _seriesMap.removeAll()
+        writeGeneration &+= 1
+        let gen = writeGeneration
+        storeLock.unlock()
+        persist(items: [], series: [:], generation: gen)
     }
 
-    private func persist() {
-        let snapshot = items
+    private func persist(items: [HistoryItem], series: [String: HistoryItem], generation: UInt64) {
         let url = fileURL
-        ioQueue.async {
-            if let data = try? JSONEncoder().encode(snapshot) {
+        let sUrl = seriesFileURL
+        ioQueue.async { [weak self] in
+            if let self {
+                self.storeLock.lock()
+                let latestGen = self.writeGeneration
+                self.storeLock.unlock()
+                if generation < latestGen { return }
+            }
+            if let data = try? JSONEncoder().encode(items) {
                 try? data.write(to: url, options: .atomic)
+            }
+            if let sData = try? JSONEncoder().encode(series) {
+                try? sData.write(to: sUrl, options: .atomic)
             }
         }
     }

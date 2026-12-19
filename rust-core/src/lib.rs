@@ -10,15 +10,17 @@ pub mod rust_audio_engine;
 pub mod rust_dsd;
 pub mod rust_hdr_meta;
 
-use crate::audio_dsp::PEQ_BANDS;
+use crate::audio_dsp::{PEQ_BANDS, VIS_BANDS};
 use crate::cue_sheet::parse_cue_file;
 use crate::rust_audio_engine::RustAudioEngine;
 use std::ffi::{CStr, c_char};
 use std::path::Path;
 
 pub const MAX_FFI_CUE_TRACKS: usize = 64;
+pub const MAX_FFI_AUDIO_PATH: usize = 4096;
 
 #[repr(C)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SakerCoreAudioSnapshot {
     pub active: bool,
     pub paused: bool,
@@ -28,9 +30,17 @@ pub struct SakerCoreAudioSnapshot {
     pub sample_rate: u32,
     pub device_rate: u32,
     pub channels: u32,
+    pub bits_per_sample: u32,
+    pub underruns: u64,
     pub exclusive_active: bool,
     pub bit_exact: bool,
+    pub backend_auhal: bool,
+    pub track_generation: u64,
     pub codec: [u8; 32],
+    pub current_path: [u8; 512],
+    pub track_title: [u8; 256],
+    pub track_artist: [u8; 256],
+    pub track_album: [u8; 256],
     pub lyric_line: [u8; 256],
     pub lyric_translation: [u8; 256],
 }
@@ -57,9 +67,23 @@ pub struct SakerCoreCueTrack {
 pub struct SakerCoreCueSheet {
     pub album_title: [u8; 128],
     pub album_performer: [u8; 128],
-    pub audio_path: [u8; 1024],
+    pub audio_path: [u8; MAX_FFI_AUDIO_PATH],
     pub track_count: u32,
     pub tracks: [SakerCoreCueTrack; MAX_FFI_CUE_TRACKS],
+}
+
+#[repr(C)]
+pub struct SakerCoreVisualizerSnapshot {
+    pub bands: [f32; VIS_BANDS],
+    pub vu_left: f32,
+    pub vu_right: f32,
+}
+
+#[repr(C)]
+pub struct SakerCoreLyricLine {
+    pub time_secs: f64,
+    pub text: [u8; 256],
+    pub translation: [u8; 256],
 }
 
 #[repr(C)]
@@ -69,7 +93,9 @@ pub struct SakerCoreSubAutoFit {
     pub margin_y: i32,
 }
 
-fn copy_c_buf(src: &str, dst: &mut [u8]) {
+/// Copies `src` into NUL-terminated UTF-8 buffer `dst`, returning `true` if `src` fit completely
+/// without truncation.
+fn copy_c_buf(src: &str, dst: &mut [u8]) -> bool {
     dst.fill(0);
     let max_copy = dst.len().saturating_sub(1);
     let bytes = src.as_bytes();
@@ -79,6 +105,7 @@ fn copy_c_buf(src: &str, dst: &mut [u8]) {
         len -= 1;
     }
     dst[..len].copy_from_slice(&bytes[..len]);
+    bytes.len() <= max_copy
 }
 
 #[unsafe(no_mangle)]
@@ -142,6 +169,40 @@ pub unsafe extern "C" fn saker_core_audio_load(
         return;
     };
     eng.load(p.to_string(), start_secs);
+}
+
+/// Pre-queues the next track for true 0ms gapless handoff when the active track hits EOF.
+///
+/// # Safety
+/// `engine` must be a valid pointer; `path` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_queue_next(
+    engine: *mut RustAudioEngine,
+    path: *const c_char,
+) {
+    if engine.is_null() || path.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees valid pointers.
+    let (eng, Ok(p)) = (
+        unsafe { &*engine },
+        unsafe { CStr::from_ptr(path) }.to_str(),
+    ) else {
+        return;
+    };
+    eng.queue_next(p.to_string());
+}
+
+/// Clears any pre-queued gapless next track in `engine`.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer from `saker_core_audio_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_clear_next(engine: *mut RustAudioEngine) {
+    if !engine.is_null() {
+        // SAFETY: Valid engine pointer.
+        unsafe { &*engine }.clear_next();
+    }
 }
 
 /// Stops playback in `engine`.
@@ -274,7 +335,7 @@ pub unsafe extern "C" fn saker_core_audio_load_autoeq_file(
     if !out_name.is_null() && out_name_cap > 0 {
         // SAFETY: Caller provides writable buffer of `out_name_cap` bytes.
         let slice = unsafe { std::slice::from_raw_parts_mut(out_name, out_name_cap) };
-        copy_c_buf(&name, slice);
+        let _ = copy_c_buf(&name, slice);
     }
     true
 }
@@ -306,7 +367,7 @@ pub unsafe extern "C" fn saker_core_audio_get_peq_state(
         band_gains: gains,
         preset_name: [0; 64],
     };
-    copy_c_buf(&cfg.preset_name, &mut state.preset_name);
+    let _ = copy_c_buf(&cfg.preset_name, &mut state.preset_name);
     // SAFETY: `out` is a valid writable pointer.
     unsafe {
         *out = state;
@@ -344,7 +405,75 @@ pub unsafe extern "C" fn saker_core_audio_set_exclusive(
     }
 }
 
-/// Parses a Red Book `.cue` sheet (UTF-8 / BOM) and resolves its companion lossless audio image.
+/// Sets `ReplayGain` mode (`0 = Off (Bit-Exact)`, `1 = Track`, `2 = Album`).
+///
+/// # Safety
+/// `engine` must be null or a valid pointer from `saker_core_audio_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_set_replaygain_mode(
+    engine: *mut RustAudioEngine,
+    mode: u8,
+) {
+    if !engine.is_null() {
+        // SAFETY: Valid engine pointer.
+        unsafe { &*engine }.set_replaygain_mode(mode);
+    }
+}
+
+/// Gets active `ReplayGain` mode (`0 = Off`, `1 = Track`, `2 = Album`).
+///
+/// # Safety
+/// `engine` must be null or a valid pointer from `saker_core_audio_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_get_replaygain_mode(engine: *mut RustAudioEngine) -> u8 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Valid engine pointer.
+    unsafe { &*engine }.replaygain_mode()
+}
+
+/// Enables/disables the zero-allocation 24-band FFT spectrum & stereo VU visualizer (`0% CPU` when off).
+///
+/// # Safety
+/// `engine` must be null or a valid pointer from `saker_core_audio_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_set_visualizer_enabled(
+    engine: *mut RustAudioEngine,
+    enabled: bool,
+) {
+    if !engine.is_null() {
+        // SAFETY: Valid engine pointer.
+        unsafe { &*engine }.set_visualizer_enabled(enabled);
+    }
+}
+
+/// Reads the latest 24-band FFT spectrum and stereo VU meter levels into `out`.
+///
+/// # Safety
+/// `engine` and `out` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_get_visualizer(
+    engine: *mut RustAudioEngine,
+    out: *mut SakerCoreVisualizerSnapshot,
+) -> bool {
+    if engine.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid pointers.
+    let (bands, vu_left, vu_right) = unsafe { &*engine }.visualizer_snapshot();
+    // SAFETY: `out` is a valid writable pointer.
+    unsafe {
+        *out = SakerCoreVisualizerSnapshot {
+            bands,
+            vu_left,
+            vu_right,
+        };
+    }
+    true
+}
+
+/// Parses a Red Book `.cue` sheet (UTF-8 / BOM / GBK / Big5 / Shift-JIS) and resolves its companion lossless audio image.
 ///
 /// # Safety
 /// `path` must be a valid NUL-terminated C string; `out` must be a valid writable pointer.
@@ -370,12 +499,13 @@ pub unsafe extern "C" fn saker_core_parse_cue_file(
         std::ptr::write_bytes(out, 0, 1);
         &mut *out
     };
-    copy_c_buf(&sheet.album_title, &mut dst_sheet.album_title);
-    copy_c_buf(&sheet.album_performer, &mut dst_sheet.album_performer);
-    copy_c_buf(
-        &sheet.audio_path.to_string_lossy(),
-        &mut dst_sheet.audio_path,
-    );
+    let _ = copy_c_buf(&sheet.album_title, &mut dst_sheet.album_title);
+    let _ = copy_c_buf(&sheet.album_performer, &mut dst_sheet.album_performer);
+    let audio_str = sheet.audio_path.to_string_lossy();
+    if !copy_c_buf(&audio_str, &mut dst_sheet.audio_path) {
+        // Never allow a truncated audio file path to be returned silently
+        return false;
+    }
 
     let count = sheet.tracks.len().min(MAX_FFI_CUE_TRACKS);
     dst_sheet.track_count = count as u32;
@@ -387,8 +517,8 @@ pub unsafe extern "C" fn saker_core_parse_cue_file(
     {
         dst.number = src.number;
         dst.start_secs = src.start_secs;
-        copy_c_buf(&src.title, &mut dst.title);
-        copy_c_buf(&src.performer, &mut dst.performer);
+        let _ = copy_c_buf(&src.title, &mut dst.title);
+        let _ = copy_c_buf(&src.performer, &mut dst.performer);
     }
     true
 }
@@ -416,18 +546,74 @@ pub unsafe extern "C" fn saker_core_audio_get_snapshot(
         sample_rate: snap.sample_rate,
         device_rate: snap.device_rate,
         channels: snap.channels,
+        bits_per_sample: snap.bits_per_sample,
+        underruns: snap.underruns,
         exclusive_active: snap.exclusive_active,
         bit_exact: snap.bit_exact,
+        backend_auhal: snap.backend_auhal,
+        track_generation: snap.track_generation,
         codec: [0; 32],
+        current_path: [0; 512],
+        track_title: [0; 256],
+        track_artist: [0; 256],
+        track_album: [0; 256],
         lyric_line: [0; 256],
         lyric_translation: [0; 256],
     };
-    copy_c_buf(&snap.codec, &mut c_snap.codec);
-    copy_c_buf(&snap.lyric_line, &mut c_snap.lyric_line);
-    copy_c_buf(&snap.lyric_translation, &mut c_snap.lyric_translation);
+    let _ = copy_c_buf(&snap.codec, &mut c_snap.codec);
+    let _ = copy_c_buf(&snap.current_path, &mut c_snap.current_path);
+    let _ = copy_c_buf(&snap.track_title, &mut c_snap.track_title);
+    let _ = copy_c_buf(&snap.track_artist, &mut c_snap.track_artist);
+    let _ = copy_c_buf(&snap.track_album, &mut c_snap.track_album);
+    let _ = copy_c_buf(&snap.lyric_line, &mut c_snap.lyric_line);
+    let _ = copy_c_buf(&snap.lyric_translation, &mut c_snap.lyric_translation);
     // SAFETY: `out` is a valid writable pointer.
     unsafe {
         *out = c_snap;
+    }
+    true
+}
+
+/// Returns the total number of parsed synced lyric lines for the currently loaded track.
+///
+/// # Safety
+/// `engine` must be null or a valid pointer from `saker_core_audio_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_get_lyrics_count(engine: *mut RustAudioEngine) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Valid engine pointer.
+    unsafe { &*engine }.lyrics_count().min(4096) as u32
+}
+
+/// Reads the synced lyric line at `index` into `out`.
+///
+/// # Safety
+/// `engine` and `out` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn saker_core_audio_get_lyric_line(
+    engine: *mut RustAudioEngine,
+    index: u32,
+    out: *mut SakerCoreLyricLine,
+) -> bool {
+    if engine.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid pointers.
+    let Some((ts, text, trans)) = unsafe { &*engine }.lyric_line(index as usize) else {
+        return false;
+    };
+    let mut line = SakerCoreLyricLine {
+        time_secs: ts,
+        text: [0; 256],
+        translation: [0; 256],
+    };
+    let _ = copy_c_buf(&text, &mut line.text);
+    let _ = copy_c_buf(&trans, &mut line.translation);
+    // SAFETY: `out` is a valid writable pointer.
+    unsafe {
+        *out = line;
     }
     true
 }

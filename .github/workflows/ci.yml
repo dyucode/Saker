@@ -81,8 +81,8 @@ jobs:
           fi
           echo "Static analysis gate PASSED (0 C warnings, 0 forbidden Swift crash patterns)."
 
-      - name: Install Homebrew mpv & dylibbundler
-        run: brew install mpv dylibbundler
+      - name: Install Homebrew mpv, molten-vk & dylibbundler
+        run: brew install mpv molten-vk dylibbundler
 
       - name: Generate Real 1080p MP4/SRT & 96kHz FLAC/LRC E2E Fixtures
         run: |
@@ -142,6 +142,10 @@ jobs:
           test -x "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker"
           test -f "$MOUNT_DIR/Saker.app/Contents/Resources/Saker.icns"
           test -f "$MOUNT_DIR/Saker.app/Contents/Frameworks/libmpv.2.dylib"
+          test -f "$MOUNT_DIR/Saker.app/Contents/Frameworks/libMoltenVK.dylib"
+          test -f "$MOUNT_DIR/Saker.app/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json"
+          test -L "$MOUNT_DIR/Applications"
+          python3 -c "import ctypes; ctypes.CDLL('$MOUNT_DIR/Saker.app/Contents/Frameworks/libmpv.2.dylib'); ctypes.CDLL('$MOUNT_DIR/Saker.app/Contents/Frameworks/libMoltenVK.dylib')"
           RUST_SYMS="$(nm "$MOUNT_DIR/Saker.app/Contents/MacOS/Saker" | grep "saker_core_audio_create" || true)"
           if [ -z "$RUST_SYMS" ]; then
             echo "::error::Pure-Rust symbol saker_core_audio_create missing from DMG binary!"

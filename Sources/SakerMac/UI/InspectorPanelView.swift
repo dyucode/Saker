@@ -4,6 +4,7 @@ import AppKit
 public final class InspectorPanelView: NSVisualEffectView {
     public override var mouseDownCanMoveWindow: Bool { false }
     public var onSelectSubTrack: ((Int64) -> Void)?
+    public var onSelectSecondarySubTrack: ((Int64) -> Void)?
     public var onSelectAudioTrack: ((Int64) -> Void)?
     public var onToggleAutoSubFit: ((Bool) -> Void)?
     public var onSetSubScale: ((Double) -> Void)?
@@ -11,11 +12,23 @@ public final class InspectorPanelView: NSVisualEffectView {
     public var onSnapSubBlackBar: (() -> Void)?
     public var onAdjustSubDelay: ((Double) -> Void)?
     public var onLoadExternalSub: (() -> Void)?
+    public var onOpenInteractiveSubEditor: (() -> Void)?
+    public var onSetSubStylePreset: ((Int) -> Void)?
+    public var onToggleSubBold: ((Bool) -> Void)?
+    public var onSetShaderPreset: ((Int) -> Void)?
     public var onSetSpeed: ((Double) -> Void)?
     public var onToggleHwdec: ((Bool) -> Void)?
     public var onToggleDeband: ((Bool) -> Void)?
     public var onToggleMetalRenderer: ((Bool) -> Void)?
+    public var onSetAspectRatio: ((String) -> Void)?
+    public var onRotateVideo: (() -> Void)?
+    public var onCycleABLoop: (() -> Void)?
+    public var onFrameStep: ((Bool) -> Void)?
+    public var onSetVideoColorEQ: ((Int, Int, Int, Int) -> Void)?
+    public var onAdjustAudioDelay: ((Double) -> Void)?
     public var onToggleDacExclusive: ((Bool) -> Void)?
+    public var onSetReplayGainMode: ((Int) -> Void)?
+    public var onToggleVisualizer: ((Bool) -> Void)?
     public var onSetPeqPreset: ((Int) -> Void)?
     public var onSetPeqBand: ((Int, Float) -> Void)?
     public var onImportAutoEq: (() -> Void)?
@@ -31,10 +44,15 @@ public final class InspectorPanelView: NSVisualEffectView {
     private var peqState: RustPeqState?
     private var cueSheet: CueSheetData?
     private var activeCueTrackNumber: UInt32 = 0
+    private var usingRustAudioEngine: Bool = false
+    private var bitExactActive: Bool = false
     private var audioRouteStatus: String = ""
     private var videoRendererStatus: String = ""
     private var peqValueLabels: [Int: NSTextField] = [:]
+    private var colorEqSliders: [Int: NSSlider] = [:]
+    private var colorEqLabels: [Int: NSTextField] = [:]
     private var speedHeaderLabel: NSTextField?
+    private var audioDelayHeaderLabel: NSTextField?
     private var subScaleHeaderLabel: NSTextField?
     private var subPosHeaderLabel: NSTextField?
     private var subDelayHeaderLabel: NSTextField?
@@ -58,13 +76,14 @@ public final class InspectorPanelView: NSVisualEffectView {
     }
 
     private func configure() {
-        material = .sidebar
+        material = .hudWindow
         blendingMode = .withinWindow
-        state = .active
+        state = .inactive
         appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
+        layer?.backgroundColor = SakerTheme.obsidian.withAlphaComponent(0.95).cgColor
         layer?.borderWidth = 1
-        layer?.borderColor = SakerTheme.hairline.cgColor
+        layer?.borderColor = SakerTheme.borderHairline.cgColor
         translatesAutoresizingMaskIntoConstraints = false
 
         segControl.selectedSegment = 0
@@ -72,7 +91,9 @@ public final class InspectorPanelView: NSVisualEffectView {
         segControl.action = #selector(handleTabChange)
         segControl.translatesAutoresizingMaskIntoConstraints = false
 
-        let closeBtn = SakerTheme.symbolButton(symbol: "xmark", size: 12, tint: SakerTheme.textSecondary, tooltip: "Close", target: self, action: #selector(handleClose))
+        let closeBtn = SakerTheme.falconButton(icon: .close, size: 13, tint: SakerTheme.textMuted, tooltip: "Close", target: self, action: #selector(handleClose))
+        closeBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        closeBtn.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
         contentStack.orientation = .vertical
         contentStack.alignment = .leading
@@ -125,18 +146,32 @@ public final class InspectorPanelView: NSVisualEffectView {
         peq: RustPeqState? = nil,
         cue: CueSheetData? = nil,
         activeCueTrack: UInt32 = 0,
+        usingRustAudio: Bool = false,
+        bitExact: Bool = false,
         audioRoute: String = "",
         rendererStatus: String = ""
     ) {
         let changed = state.filePath != latestState.filePath
             || state.tracks != latestState.tracks
+            || state.secondarySubId != latestState.secondarySubId
             || state.chapters != latestState.chapters
             || abs(state.speed - latestState.speed) > 0.001
             || abs(state.subDelay - latestState.subDelay) > 0.001
+            || abs(state.audioDelay - latestState.audioDelay) > 0.001
+            || state.aspectOverride != latestState.aspectOverride
+            || state.videoRotate != latestState.videoRotate
+            || state.abLoopA != latestState.abLoopA
+            || state.abLoopB != latestState.abLoopB
+            || state.brightness != latestState.brightness
+            || state.contrast != latestState.contrast
+            || state.saturation != latestState.saturation
+            || state.gamma != latestState.gamma
             || playlist != playlistPaths
             || peq != peqState
             || cue != cueSheet
             || activeCueTrack != activeCueTrackNumber
+            || usingRustAudio != usingRustAudioEngine
+            || bitExact != bitExactActive
             || audioRoute != audioRouteStatus
             || rendererStatus != videoRendererStatus
         self.latestState = state
@@ -144,6 +179,8 @@ public final class InspectorPanelView: NSVisualEffectView {
         if let peq { self.peqState = peq }
         self.cueSheet = cue
         self.activeCueTrackNumber = activeCueTrack
+        self.usingRustAudioEngine = usingRustAudio
+        self.bitExactActive = bitExact
         self.audioRouteStatus = audioRoute
         self.videoRendererStatus = rendererStatus
         if changed && !isHidden {
@@ -160,7 +197,10 @@ public final class InspectorPanelView: NSVisualEffectView {
 
     private func rebuildContent() {
         peqValueLabels.removeAll()
+        colorEqSliders.removeAll()
+        colorEqLabels.removeAll()
         speedHeaderLabel = nil
+        audioDelayHeaderLabel = nil
         subScaleHeaderLabel = nil
         subPosHeaderLabel = nil
         subDelayHeaderLabel = nil
@@ -183,15 +223,26 @@ public final class InspectorPanelView: NSVisualEffectView {
     }
 
     private func captionLabel(_ text: String) -> NSTextField {
-        let lbl = NSTextField(labelWithString: text)
+        let lbl = NSTextField(wrappingLabelWithString: text)
         lbl.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         lbl.textColor = SakerTheme.textSecondary
-        lbl.lineBreakMode = .byTruncatingMiddle
+        lbl.maximumNumberOfLines = 3
+        lbl.preferredMaxLayoutWidth = 278
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return lbl
     }
 
     private func buildSubtitlesTab() {
         let prefs = SakerPreferences.shared
+
+        let interactiveBtn = SakerTheme.pillButton(
+            title: L10n.tr("在画面上直接拖动 / 缩放字幕…", "Adjust Subtitles Directly on Video…"),
+            accent: true,
+            target: self,
+            action: #selector(handleOpenInteractiveSubEditor)
+        )
+        interactiveBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        contentStack.addArrangedSubview(interactiveBtn)
 
         let autoBtn = NSButton(
             checkboxWithTitle: L10n.tr("黑边自动适配 (SRT / ASS / 蓝光 PGS)", "Auto-Fit Black Bar (SRT / ASS / Blu-ray PGS)"),
@@ -204,53 +255,97 @@ public final class InspectorPanelView: NSVisualEffectView {
         let scaleHdr = sectionHeader(String(format: L10n.tr("字幕大小 (%.2f×)", "Subtitle Size (%.2f×)"), prefs.subScale))
         subScaleHeaderLabel = scaleHdr
         contentStack.addArrangedSubview(scaleHdr)
-        let sizeRow = NSStackView(views: [
-            makeMiniBtn("-", tag: -1, action: #selector(handleSubScaleStep(_:))),
-            makeMiniBtn(L10n.tr("小", "S"), tag: 66, action: #selector(handleSubScalePreset(_:))),
-            makeMiniBtn(L10n.tr("中", "M"), tag: 86, action: #selector(handleSubScalePreset(_:))),
-            makeMiniBtn(L10n.tr("大", "L"), tag: 115, action: #selector(handleSubScalePreset(_:))),
-            makeMiniBtn("+", tag: 1, action: #selector(handleSubScaleStep(_:)))
-        ])
-        sizeRow.orientation = .horizontal
-        sizeRow.spacing = 6
-        contentStack.addArrangedSubview(sizeRow)
+        let scaleSlider = NSSlider(value: prefs.subScale, minValue: 0.45, maxValue: 2.0, target: self, action: #selector(handleSubScaleSlider(_:)))
+        scaleSlider.isContinuous = true
+        contentStack.addArrangedSubview(scaleSlider)
 
         let posHdr = sectionHeader("\(L10n.tr("字幕位置", "Subtitle Position")) (\(prefs.subPos)%)")
         subPosHeaderLabel = posHdr
-        contentStack.addArrangedSubview(posHdr)
-        let posRow = NSStackView(views: [
-            makeMiniBtn("↑", tag: -2, action: #selector(handleSubPosStep(_:))),
-            makeMiniBtn("100%", tag: 100, action: #selector(handleSubPosPreset(_:))),
-            makeMiniBtn("↓", tag: 2, action: #selector(handleSubPosStep(_:))),
-            makeMiniBtn(L10n.tr("黑边", "Black Bar"), tag: 0, action: #selector(handleBlackBarSnap))
-        ])
-        posRow.orientation = .horizontal
-        posRow.spacing = 6
-        contentStack.addArrangedSubview(posRow)
+        let snapBtn = makeMiniBtn(L10n.tr("黑边", "Black Bar"), tag: 0, action: #selector(handleBlackBarSnap))
+        let posHdrRow = NSStackView(views: [posHdr, NSView(), snapBtn])
+        posHdrRow.orientation = .horizontal
+        posHdrRow.alignment = .centerY
+        contentStack.addArrangedSubview(posHdrRow)
+        let posSlider = NSSlider(value: Double(prefs.subPos), minValue: 50, maxValue: 135, target: self, action: #selector(handleSubPosSlider(_:)))
+        posSlider.isContinuous = true
+        contentStack.addArrangedSubview(posSlider)
 
         let delayHdr = sectionHeader(String(format: L10n.tr("字幕延迟 (%+.1fs)", "Subtitle Delay (%+.1fs)"), latestState.subDelay))
         subDelayHeaderLabel = delayHdr
         contentStack.addArrangedSubview(delayHdr)
         let delayRow = NSStackView(views: [
+            makeMiniBtn("-0.5s", tag: -5, action: #selector(handleSubDelay(_:))),
             makeMiniBtn("-0.1s", tag: -1, action: #selector(handleSubDelay(_:))),
             makeMiniBtn("0.0s", tag: 0, action: #selector(handleSubDelay(_:))),
-            makeMiniBtn("+0.1s", tag: 1, action: #selector(handleSubDelay(_:)))
+            makeMiniBtn("+0.1s", tag: 1, action: #selector(handleSubDelay(_:))),
+            makeMiniBtn("+0.5s", tag: 5, action: #selector(handleSubDelay(_:)))
         ])
         delayRow.orientation = .horizontal
-        delayRow.spacing = 6
+        delayRow.spacing = 4
         contentStack.addArrangedSubview(delayRow)
+
+        contentStack.addArrangedSubview(sectionHeader(L10n.tr("影院字幕外观 (PingFang SC)", "Cinema Subtitle Style")))
+        let styleNames = [
+            L10n.tr("影院纯白", "White"),
+            L10n.tr("HDR 柔白", "HDR Soft"),
+            L10n.tr("电影暖黄", "Gold"),
+            L10n.tr("底框", "Box")
+        ]
+        let styleRow = NSStackView(views: styleNames.enumerated().map { idx, title in
+            let b = makeMiniBtn(title, tag: idx, action: #selector(handleSubStylePreset(_:)))
+            if prefs.subStylePreset == idx {
+                b.contentTintColor = SakerTheme.amber
+                b.layer?.borderColor = SakerTheme.amber.withAlphaComponent(0.75).cgColor
+            }
+            return b
+        })
+        styleRow.orientation = .horizontal
+        styleRow.spacing = 4
+        contentStack.addArrangedSubview(styleRow)
+
+        let boldBtn = NSButton(
+            checkboxWithTitle: L10n.tr("字幕加粗 (高对比清晰度)", "Bold Subtitle Typography"),
+            target: self,
+            action: #selector(handleSubBoldToggle(_:))
+        )
+        boldBtn.state = prefs.subBold ? .on : .off
+        contentStack.addArrangedSubview(boldBtn)
 
         let loadBtn = SakerTheme.pillButton(title: L10n.tr("加载外挂字幕…", "Load External Subtitle…"), accent: false, target: self, action: #selector(handleLoadExtSub))
         loadBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
         contentStack.addArrangedSubview(loadBtn)
+        contentStack.addArrangedSubview(captionLabel(L10n.tr(
+            "支持直接拖入 .srt / .ass / .ssa / .vtt / .sup，自动识别 UTF-8 / GBK / Big5 编码。",
+            "Drag & drop .srt / .ass / .ssa / .vtt / .sup; auto-detects UTF-8 / GBK / Big5."
+        )))
 
-        contentStack.addArrangedSubview(sectionHeader(L10n.tr("字幕轨道", "Subtitle Tracks")))
+        contentStack.addArrangedSubview(sectionHeader(L10n.tr("主字幕轨道", "Primary Subtitle")))
         let subTracks = latestState.tracks.filter { $0.kind == "sub" }
-        let offBtn = makeTrackButton(title: L10n.tr("关闭字幕", "Off"), selected: subTracks.allSatisfy { !$0.selected }, tag: 0, action: #selector(handleSelectSub(_:)))
+        let offBtn = makeTrackButton(title: L10n.tr("关闭主字幕", "Off"), selected: subTracks.allSatisfy { !$0.selected }, tag: 0, action: #selector(handleSelectSub(_:)))
         contentStack.addArrangedSubview(offBtn)
         for t in subTracks {
             let b = makeTrackButton(title: t.displayLabel, selected: t.selected, tag: Int(t.id), action: #selector(handleSelectSub(_:)))
             contentStack.addArrangedSubview(b)
+        }
+
+        if subTracks.count >= 2 {
+            contentStack.addArrangedSubview(sectionHeader(L10n.tr("双语副字幕 (顶部同屏)", "Secondary Subtitle (Dual)")))
+            let secOff = makeTrackButton(
+                title: L10n.tr("关闭副字幕", "Off"),
+                selected: latestState.secondarySubId <= 0,
+                tag: 0,
+                action: #selector(handleSelectSecondarySub(_:))
+            )
+            contentStack.addArrangedSubview(secOff)
+            for t in subTracks {
+                let b = makeTrackButton(
+                    title: t.displayLabel,
+                    selected: latestState.secondarySubId == t.id,
+                    tag: Int(t.id),
+                    action: #selector(handleSelectSecondarySub(_:))
+                )
+                contentStack.addArrangedSubview(b)
+            }
         }
     }
 
@@ -276,35 +371,161 @@ public final class InspectorPanelView: NSVisualEffectView {
         debBtn.state = prefs.debandEnabled ? .on : .off
         contentStack.addArrangedSubview(debBtn)
 
-        let metalBtn = NSButton(checkboxWithTitle: L10n.tr("Metal EDR 渲染 (gpu-next · XDR HDR)", "Metal EDR Engine (gpu-next · XDR HDR)"), target: self, action: #selector(handleMetalToggle(_:)))
+        let metalBtn = NSButton(checkboxWithTitle: L10n.tr("XDR 扩展动态范围输出 (16-bit EDR)", "Extended Dynamic Range (16-bit EDR)"), target: self, action: #selector(handleMetalToggle(_:)))
         metalBtn.state = prefs.metalGpuNextEnabled ? .on : .off
         contentStack.addArrangedSubview(metalBtn)
         if !videoRendererStatus.isEmpty {
             contentStack.addArrangedSubview(captionLabel(videoRendererStatus))
         }
 
+        // Video Transforms, Frame Step, A-B Loop, Audio Delay & Color EQ (Windows x64 Parity)
+        if !usingRustAudioEngine && !latestState.isAudioOnly {
+            contentStack.addArrangedSubview(sectionHeader(L10n.tr("画面比例、旋转与逐帧 / A-B 循环", "Aspect, Rotate, Frame & A-B Loop")))
+            let aspectOpts: [(String, Int)] = [(L10n.tr("自动", "Auto"), 0), ("16:9", 1), ("2.39", 2), ("4:3", 3), ("1:1", 4)]
+            let aspectRow = NSStackView(views: aspectOpts.map { makeMiniBtn($0.0, tag: $0.1, action: #selector(handleAspect(_:))) })
+            aspectRow.orientation = .horizontal
+            aspectRow.spacing = 4
+            contentStack.addArrangedSubview(aspectRow)
+
+            let abLabel: String = {
+                if latestState.abLoopA != nil && latestState.abLoopB != nil { return "A-B ✓" }
+                if latestState.abLoopA != nil { return "A → ?" }
+                return "A-B"
+            }()
+            let toolRow = NSStackView(views: [
+                makeMiniBtn(L10n.tr("旋转 \(latestState.videoRotate)°", "Rot \(latestState.videoRotate)°"), tag: 0, action: #selector(handleRotate)),
+                makeMiniBtn(abLabel, tag: 0, action: #selector(handleABLoop)),
+                makeMiniBtn(L10n.tr("上一帧", "◀ Frame"), tag: -1, action: #selector(handleFrameStep(_:))),
+                makeMiniBtn(L10n.tr("下一帧", "Frame ▶"), tag: 1, action: #selector(handleFrameStep(_:)))
+            ])
+            toolRow.orientation = .horizontal
+            toolRow.spacing = 4
+            contentStack.addArrangedSubview(toolRow)
+
+            let aDelayHdr = sectionHeader(String(format: L10n.tr("音频延迟 (%+.1fs)", "Audio Delay (%+.1fs)"), latestState.audioDelay))
+            audioDelayHeaderLabel = aDelayHdr
+            contentStack.addArrangedSubview(aDelayHdr)
+            let aDelayRow = NSStackView(views: [
+                makeMiniBtn("-0.1s", tag: -1, action: #selector(handleAudioDelay(_:))),
+                makeMiniBtn("0.0s", tag: 0, action: #selector(handleAudioDelay(_:))),
+                makeMiniBtn("+0.1s", tag: 1, action: #selector(handleAudioDelay(_:)))
+            ])
+            aDelayRow.orientation = .horizontal
+            aDelayRow.spacing = 6
+            contentStack.addArrangedSubview(aDelayRow)
+
+            let eqHdrRow = NSStackView()
+            eqHdrRow.orientation = .horizontal
+            eqHdrRow.alignment = .centerY
+            eqHdrRow.spacing = 8
+            eqHdrRow.addArrangedSubview(sectionHeader(L10n.tr("视频色彩调节 (Color EQ)", "Video Color EQ")))
+            let resetEqBtn = makeMiniBtn(L10n.tr("重置", "Reset"), tag: 0, action: #selector(handleResetColorEQ))
+            eqHdrRow.addArrangedSubview(resetEqBtn)
+            contentStack.addArrangedSubview(eqHdrRow)
+
+            let colorParams: [(String, Int, Int)] = [
+                (L10n.tr("亮度", "Bright"), 0, latestState.brightness),
+                (L10n.tr("对比", "Contr"), 1, latestState.contrast),
+                (L10n.tr("饱和", "Satur"), 2, latestState.saturation),
+                (L10n.tr("伽马", "Gamma"), 3, latestState.gamma)
+            ]
+            for (label, tag, val) in colorParams {
+                let nameLbl = NSTextField(labelWithString: label)
+                nameLbl.font = .systemFont(ofSize: 10.5, weight: .medium)
+                nameLbl.textColor = SakerTheme.textSecondary
+                nameLbl.alignment = .right
+                nameLbl.translatesAutoresizingMaskIntoConstraints = false
+                nameLbl.widthAnchor.constraint(equalToConstant: 42).isActive = true
+
+                let sl = NSSlider(value: Double(val), minValue: -50, maxValue: 50, target: self, action: #selector(handleColorEQSlider(_:)))
+                sl.tag = tag
+                sl.controlSize = .mini
+                sl.isContinuous = true
+                sl.translatesAutoresizingMaskIntoConstraints = false
+                sl.widthAnchor.constraint(equalToConstant: 158).isActive = true
+                colorEqSliders[tag] = sl
+
+                let valLbl = NSTextField(labelWithString: String(format: "%+d", val))
+                valLbl.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+                valLbl.textColor = val != 0 ? SakerTheme.amber : SakerTheme.textSecondary
+                valLbl.alignment = .right
+                valLbl.translatesAutoresizingMaskIntoConstraints = false
+                valLbl.widthAnchor.constraint(equalToConstant: 36).isActive = true
+                colorEqLabels[tag] = valLbl
+
+                let row = NSStackView(views: [nameLbl, sl, valLbl])
+                row.orientation = .horizontal
+                row.alignment = .centerY
+                row.spacing = 6
+                contentStack.addArrangedSubview(row)
+            }
+
+            contentStack.addArrangedSubview(sectionHeader(L10n.tr("实时视频锐化 / 超分滤镜", "Video Sharpen / Upscale Filter")))
+            let shaderRow = NSStackView(views: [
+                makeMiniBtn(L10n.tr("关闭", "Off"), tag: 0, action: #selector(handleShaderPreset(_:))),
+                makeMiniBtn(L10n.tr("影院锐化", "Cinema"), tag: 1, action: #selector(handleShaderPreset(_:))),
+                makeMiniBtn("Anime", tag: 2, action: #selector(handleShaderPreset(_:)))
+            ])
+            shaderRow.orientation = .horizontal
+            shaderRow.spacing = 6
+            contentStack.addArrangedSubview(shaderRow)
+        }
+
         // CoreAudio HAL USB DAC Exclusive Mode (P2)
         contentStack.addArrangedSubview(sectionHeader(L10n.tr("纯 Rust 发烧音频输出 (CoreAudio HAL)", "Pure-Rust Hi-Fi Output (CoreAudio HAL)")))
         let exclBtn = NSButton(
-            checkboxWithTitle: L10n.tr("USB DAC 独占模式 (Bit-Perfect / 自动采样率)", "USB DAC Exclusive (Bit-Perfect / Auto-Rate)"),
+            checkboxWithTitle: L10n.tr("USB DAC 独占 / 自动匹配硬件采样率", "USB DAC Exclusive / Auto Hardware Rate"),
             target: self,
             action: #selector(handleDacExclusive(_:))
         )
         exclBtn.state = prefs.dacExclusiveMode ? .on : .off
+        exclBtn.isEnabled = usingRustAudioEngine || latestState.filePath.isEmpty
         contentStack.addArrangedSubview(exclBtn)
-        if !audioRouteStatus.isEmpty {
+        if !usingRustAudioEngine && !latestState.filePath.isEmpty {
+            contentStack.addArrangedSubview(captionLabel(L10n.tr("当前为视频 / libmpv 音轨（纯 Rust 独占与交叉馈送仅无损音乐生效）", "Video / libmpv stream (Rust Exclusive & Crossfeed apply to lossless music)")))
+        } else if !audioRouteStatus.isEmpty {
             contentStack.addArrangedSubview(captionLabel(audioRouteStatus))
         }
 
-        // Pure-Rust 64-Bit 10-Band PEQ + AutoEQ Importer (P1)
+        let rgSeg = NSSegmentedControl(
+            labels: [
+                L10n.tr("RG 关", "RG Off"),
+                L10n.tr("单曲增益", "Track RG"),
+                L10n.tr("专辑增益", "Album RG")
+            ],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(handleReplayGainSeg(_:))
+        )
+        rgSeg.selectedSegment = min(max(prefs.replayGainMode, 0), 2)
+        rgSeg.controlSize = .small
+        rgSeg.isEnabled = usingRustAudioEngine || latestState.filePath.isEmpty
+        contentStack.addArrangedSubview(rgSeg)
+
+        let visBtn = NSButton(
+            checkboxWithTitle: L10n.tr("24 段实时 FFT 频谱与 VU 表", "24-Band Live FFT Spectrum & VU Meter"),
+            target: self,
+            action: #selector(handleVisualizerToggle(_:))
+        )
+        visBtn.state = prefs.visualizerEnabled ? .on : .off
+        visBtn.isEnabled = usingRustAudioEngine || latestState.filePath.isEmpty
+        contentStack.addArrangedSubview(visBtn)
+
+        // Pure-Rust 64-Bit 10-Band PEQ + AutoEQ Importer (also bridged to libmpv video audio!)
         let activePeqName: String = {
             if let st = peqState, st.enabled {
                 let name = st.presetName.isEmpty ? "Custom" : st.presetName
                 return String(format: "%@ · Preamp %+.1f dB", name, st.preampDb)
             }
-            return L10n.tr("直通 (Bit-Exact)", "Bypass (Bit-Exact)")
+            if usingRustAudioEngine && bitExactActive {
+                return L10n.tr("均衡器关闭 · 真独占 Bit-Exact 1:1", "PEQ Off · Verified Bit-Exact 1:1")
+            }
+            if usingRustAudioEngine {
+                return L10n.tr("均衡器关闭 · 系统混音软件直通", "PEQ Off · Direct Software Passthrough")
+            }
+            return L10n.tr("均衡器关闭 (PEQ Off)", "Equalizer Off")
         }()
-        contentStack.addArrangedSubview(sectionHeader(L10n.tr("纯 Rust 64 位 10 段均衡器 (PEQ)", "Pure-Rust 64-bit 10-Band PEQ")))
+        contentStack.addArrangedSubview(sectionHeader(L10n.tr("10 段参数均衡器 (PEQ · 音乐与视频通用)", "10-Band Parametric EQ (Music & Video)")))
         contentStack.addArrangedSubview(captionLabel(activePeqName))
 
         let peqPresets: [(String, Int)] = [
@@ -373,6 +594,7 @@ public final class InspectorPanelView: NSVisualEffectView {
 
         let cfBtn = NSButton(checkboxWithTitle: L10n.tr("Bauer 耳机交叉馈送 (Crossfeed)", "Bauer Headphone Crossfeed"), target: self, action: #selector(handleCrossfeed(_:)))
         cfBtn.state = prefs.crossfeedEnabled ? .on : .off
+        cfBtn.isEnabled = usingRustAudioEngine || latestState.filePath.isEmpty
         contentStack.addArrangedSubview(cfBtn)
 
         contentStack.addArrangedSubview(sectionHeader(L10n.tr("音频轨道", "Audio Tracks")))
@@ -445,6 +667,19 @@ public final class InspectorPanelView: NSVisualEffectView {
 
     @objc private func handleTabChange() { setTab(segControl.selectedSegment) }
     @objc private func handleClose() { onClose?() }
+    @objc private func handleOpenInteractiveSubEditor() { onOpenInteractiveSubEditor?() }
+    @objc private func handleSubScaleSlider(_ sender: NSSlider) {
+        let next = min(max((sender.doubleValue * 100.0).rounded() / 100.0, 0.45), 2.0)
+        SakerPreferences.shared.subScale = next
+        subScaleHeaderLabel?.stringValue = String(format: L10n.tr("字幕大小 (%.2f×)", "Subtitle Size (%.2f×)"), next)
+        onSetSubScale?(next)
+    }
+    @objc private func handleSubPosSlider(_ sender: NSSlider) {
+        let next = min(max(Int(sender.doubleValue.rounded()), 50), 135)
+        SakerPreferences.shared.subPos = next
+        subPosHeaderLabel?.stringValue = "\(L10n.tr("字幕位置", "Subtitle Position")) (\(next)%)"
+        onSetSubPos?(next)
+    }
     @objc private func handleAutoFitToggle(_ sender: NSButton) { onToggleAutoSubFit?(sender.state == .on) }
     @objc private func handleSubScaleStep(_ sender: NSButton) {
         let next = min(max(SakerPreferences.shared.subScale + (sender.tag > 0 ? 0.06 : -0.06), 0.45), 2.0)
@@ -481,6 +716,7 @@ public final class InspectorPanelView: NSVisualEffectView {
     }
     @objc private func handleLoadExtSub() { onLoadExternalSub?() }
     @objc private func handleSelectSub(_ sender: NSButton) { onSelectSubTrack?(Int64(sender.tag)) }
+    @objc private func handleSelectSecondarySub(_ sender: NSButton) { onSelectSecondarySubTrack?(Int64(sender.tag)) }
     @objc private func handleSelectAudio(_ sender: NSButton) { onSelectAudioTrack?(Int64(sender.tag)) }
     @objc private func handleSpeed(_ sender: NSButton) {
         let spd = Double(sender.tag) / 100.0
@@ -495,10 +731,61 @@ public final class InspectorPanelView: NSVisualEffectView {
         SakerPreferences.shared.metalGpuNextEnabled = on
         onToggleMetalRenderer?(on)
     }
+    @objc private func handleAspect(_ sender: NSButton) {
+        let ratios = ["-1", "16:9", "2.39:1", "4:3", "1:1"]
+        let r = ratios.indices.contains(sender.tag) ? ratios[sender.tag] : "-1"
+        latestState.aspectOverride = r
+        onSetAspectRatio?(r)
+    }
+    @objc private func handleRotate() { onRotateVideo?() }
+    @objc private func handleABLoop() { onCycleABLoop?() }
+    @objc private func handleFrameStep(_ sender: NSButton) { onFrameStep?(sender.tag > 0) }
+    @objc private func handleAudioDelay(_ sender: NSButton) {
+        let next = sender.tag == 0 ? 0.0 : (latestState.audioDelay + Double(sender.tag) * 0.1)
+        latestState.audioDelay = next
+        audioDelayHeaderLabel?.stringValue = String(format: L10n.tr("音频延迟 (%+.1fs)", "Audio Delay (%+.1fs)"), next)
+        onAdjustAudioDelay?(next)
+    }
+    @objc private func handleColorEQSlider(_ sender: NSSlider) {
+        let v = Int(sender.doubleValue.rounded())
+        switch sender.tag {
+        case 0: latestState.brightness = v
+        case 1: latestState.contrast = v
+        case 2: latestState.saturation = v
+        default: latestState.gamma = v
+        }
+        if let lbl = colorEqLabels[sender.tag] {
+            lbl.stringValue = String(format: "%+d", v)
+            lbl.textColor = v != 0 ? SakerTheme.amber : SakerTheme.textSecondary
+        }
+        onSetVideoColorEQ?(latestState.brightness, latestState.contrast, latestState.saturation, latestState.gamma)
+    }
+    @objc private func handleResetColorEQ() {
+        latestState.brightness = 0
+        latestState.contrast = 0
+        latestState.saturation = 0
+        latestState.gamma = 0
+        for tag in 0...3 {
+            colorEqSliders[tag]?.doubleValue = 0
+            colorEqLabels[tag]?.stringValue = "+0"
+            colorEqLabels[tag]?.textColor = SakerTheme.textSecondary
+        }
+        onSetVideoColorEQ?(0, 0, 0, 0)
+    }
     @objc private func handleDacExclusive(_ sender: NSButton) {
         let on = sender.state == .on
         SakerPreferences.shared.dacExclusiveMode = on
         onToggleDacExclusive?(on)
+    }
+    @objc private func handleReplayGainSeg(_ sender: NSSegmentedControl) {
+        let mode = sender.selectedSegment
+        SakerPreferences.shared.replayGainMode = mode
+        onSetReplayGainMode?(mode)
+    }
+    @objc private func handleVisualizerToggle(_ sender: NSButton) {
+        let on = sender.state == .on
+        SakerPreferences.shared.visualizerEnabled = on
+        onToggleVisualizer?(on)
     }
     @objc private func handlePeqPreset(_ sender: NSButton) {
         SakerPreferences.shared.autoEqProfilePath = ""
@@ -537,5 +824,18 @@ public final class InspectorPanelView: NSVisualEffectView {
         if playlistPaths.indices.contains(sender.tag) {
             onOpenPlaylistItem?(playlistPaths[sender.tag])
         }
+    }
+    @objc private func handleSubStylePreset(_ sender: NSButton) {
+        SakerPreferences.shared.subStylePreset = sender.tag
+        onSetSubStylePreset?(sender.tag)
+        rebuildContent()
+    }
+    @objc private func handleSubBoldToggle(_ sender: NSButton) {
+        let on = sender.state == .on
+        SakerPreferences.shared.subBold = on
+        onToggleSubBold?(on)
+    }
+    @objc private func handleShaderPreset(_ sender: NSButton) {
+        onSetShaderPreset?(sender.tag)
     }
 }

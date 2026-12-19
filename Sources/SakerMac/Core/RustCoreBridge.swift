@@ -10,9 +10,17 @@ public struct RustAudioSnapshot: Equatable {
     public let sampleRate: UInt32
     public let deviceRate: UInt32
     public let channels: UInt32
+    public let bitsPerSample: UInt32
+    public let underruns: UInt64
     public let exclusiveActive: Bool
     public let bitExact: Bool
+    public let backendAuHal: Bool
+    public let trackGeneration: UInt64
     public let codec: String
+    public let currentPath: String
+    public let trackTitle: String
+    public let trackArtist: String
+    public let trackAlbum: String
     public let lyricLine: String
     public let lyricTranslation: String
 }
@@ -23,6 +31,18 @@ public struct RustPeqState: Equatable {
     public let bandFreqs: [Float]
     public let bandGains: [Float]
     public let presetName: String
+}
+
+public struct RustVisualizerSnapshot: Equatable {
+    public let bands: [Float]
+    public let vuLeft: Float
+    public let vuRight: Float
+}
+
+public struct SyncedLyricLine: Equatable {
+    public let timeSeconds: Double
+    public let text: String
+    public let translation: String
 }
 
 public struct CueTrackItem: Identifiable, Equatable {
@@ -113,6 +133,8 @@ public final class RustAudioController {
         let prefs = SakerPreferences.shared
         setVolume(prefs.volume)
         setExclusive(prefs.dacExclusiveMode)
+        setReplayGainMode(prefs.replayGainMode)
+        setVisualizerEnabled(prefs.visualizerEnabled)
         if !prefs.autoEqProfilePath.isEmpty,
            FileManager.default.fileExists(atPath: prefs.autoEqProfilePath),
            loadAutoEqFile(prefs.autoEqProfilePath) != nil {
@@ -139,6 +161,37 @@ public final class RustAudioController {
         path.withCString { cPath in
             saker_core_audio_load(h, cPath, startSeconds)
         }
+    }
+
+    public func queueNext(path: String) {
+        guard let h = handle else { return }
+        path.withCString { cPath in
+            saker_core_audio_queue_next(h, cPath)
+        }
+    }
+
+    public func clearNext() {
+        guard let h = handle else { return }
+        saker_core_audio_clear_next(h)
+    }
+
+    public func syncedLyrics() -> [SyncedLyricLine] {
+        guard let h = handle else { return [] }
+        let count = Int(saker_core_audio_get_lyrics_count(h))
+        guard count > 0 else { return [] }
+        var lines: [SyncedLyricLine] = []
+        lines.reserveCapacity(count)
+        var raw = SakerCoreLyricLine()
+        for i in 0..<count {
+            if saker_core_audio_get_lyric_line(h, UInt32(i), &raw) {
+                lines.append(SyncedLyricLine(
+                    timeSeconds: raw.time_secs,
+                    text: decodeFixedCString(raw.text),
+                    translation: decodeFixedCString(raw.translation)
+                ))
+            }
+        }
+        return lines
     }
 
     public func stop() {
@@ -219,6 +272,29 @@ public final class RustAudioController {
         saker_core_audio_set_exclusive(h, enabled)
     }
 
+    public func setReplayGainMode(_ mode: Int) {
+        guard let h = handle else { return }
+        saker_core_audio_set_replaygain_mode(h, UInt8(min(max(mode, 0), 2)))
+    }
+
+    public func replayGainMode() -> Int {
+        guard let h = handle else { return 0 }
+        return Int(saker_core_audio_get_replaygain_mode(h))
+    }
+
+    public func setVisualizerEnabled(_ enabled: Bool) {
+        guard let h = handle else { return }
+        saker_core_audio_set_visualizer_enabled(h, enabled)
+    }
+
+    public func pollVisualizer() -> RustVisualizerSnapshot? {
+        guard let h = handle else { return nil }
+        var raw = SakerCoreVisualizerSnapshot()
+        guard saker_core_audio_get_visualizer(h, &raw) else { return nil }
+        let bands = withUnsafeBytes(of: raw.bands) { Array($0.bindMemory(to: Float.self)) }
+        return RustVisualizerSnapshot(bands: bands, vuLeft: raw.vu_left, vuRight: raw.vu_right)
+    }
+
     public func pollSnapshot() -> RustAudioSnapshot? {
         guard let h = handle else { return nil }
         var raw = SakerCoreAudioSnapshot()
@@ -233,9 +309,17 @@ public final class RustAudioController {
             sampleRate: raw.sample_rate,
             deviceRate: raw.device_rate,
             channels: raw.channels,
+            bitsPerSample: raw.bits_per_sample,
+            underruns: raw.underruns,
             exclusiveActive: raw.exclusive_active,
             bitExact: raw.bit_exact,
+            backendAuHal: raw.backend_auhal,
+            trackGeneration: raw.track_generation,
             codec: decodeFixedCString(raw.codec),
+            currentPath: decodeFixedCString(raw.current_path),
+            trackTitle: decodeFixedCString(raw.track_title),
+            trackArtist: decodeFixedCString(raw.track_artist),
+            trackAlbum: decodeFixedCString(raw.track_album),
             lyricLine: decodeFixedCString(raw.lyric_line),
             lyricTranslation: decodeFixedCString(raw.lyric_translation)
         )

@@ -1,6 +1,7 @@
 #include "mpv_bridge.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -30,6 +31,7 @@ typedef int (*fn_mpv_render_context_render)(mpv_render_context *, mpv_render_par
 typedef void (*fn_mpv_render_context_report_swap)(mpv_render_context *);
 typedef void (*fn_mpv_render_context_free)(mpv_render_context *);
 
+static pthread_mutex_t g_load_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void *g_lib = NULL;
 static fn_mpv_create p_create = NULL;
 static fn_mpv_initialize p_initialize = NULL;
@@ -56,7 +58,9 @@ static fn_mpv_render_context_free p_render_free = NULL;
 static void *gl_get_proc_address(void *ctx, const char *name) {
     (void)ctx;
 #ifdef __APPLE__
+    static pthread_mutex_t gl_mutex = PTHREAD_MUTEX_INITIALIZER;
     static CFBundleRef gl_bundle = NULL;
+    pthread_mutex_lock(&gl_mutex);
     if (!gl_bundle) {
         CFURLRef url = CFURLCreateWithFileSystemPath(
             kCFAllocatorDefault,
@@ -69,10 +73,12 @@ static void *gl_get_proc_address(void *ctx, const char *name) {
             CFRelease(url);
         }
     }
-    if (!gl_bundle || !name) return NULL;
+    CFBundleRef bundle = gl_bundle;
+    pthread_mutex_unlock(&gl_mutex);
+    if (!bundle || !name) return NULL;
     CFStringRef sym_name = CFStringCreateWithCString(kCFAllocatorDefault, name, kCFStringEncodingASCII);
     if (!sym_name) return NULL;
-    void *sym = CFBundleGetFunctionPointerForName(gl_bundle, sym_name);
+    void *sym = CFBundleGetFunctionPointerForName(bundle, sym_name);
     CFRelease(sym_name);
     return sym;
 #else
@@ -86,12 +92,17 @@ static void *gl_get_proc_address(void *ctx, const char *name) {
     if (!var) { \
         if (err_buf && err_buf_len > 0) snprintf(err_buf, err_buf_len, "Missing symbol: %s", name); \
         dlclose(lib); \
+        pthread_mutex_unlock(&g_load_mutex); \
         return false; \
     } \
 } while (0)
 
 bool saker_mpv_load(const char *preferred_path, char *err_buf, size_t err_buf_len) {
-    if (g_lib) return true;
+    pthread_mutex_lock(&g_load_mutex);
+    if (g_lib) {
+        pthread_mutex_unlock(&g_load_mutex);
+        return true;
+    }
 
     const char *candidates[6] = {
         preferred_path,
@@ -116,6 +127,7 @@ bool saker_mpv_load(const char *preferred_path, char *err_buf, size_t err_buf_le
         if (err_buf && err_buf_len > 0) {
             snprintf(err_buf, err_buf_len, "Failed to load libmpv.2.dylib: %s", last_err);
         }
+        pthread_mutex_unlock(&g_load_mutex);
         return false;
     }
 
@@ -142,6 +154,7 @@ bool saker_mpv_load(const char *preferred_path, char *err_buf, size_t err_buf_le
     LOAD_SYM(p_render_free, "mpv_render_context_free");
 
     g_lib = lib;
+    pthread_mutex_unlock(&g_load_mutex);
     return true;
 }
 

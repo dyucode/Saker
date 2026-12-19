@@ -1,0 +1,4 @@
+module CFFmpegBridge {
+    header "ffmpeg_bridge.h"
+    export *
+}

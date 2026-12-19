@@ -10,6 +10,7 @@ name = "saker_core"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+encoding_rs = "0.8"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 symphonia = { version = "0.5", default-features = false, features = [

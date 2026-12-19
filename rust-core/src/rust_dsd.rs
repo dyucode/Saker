@@ -317,6 +317,94 @@ impl DsdStreamDecoder {
         self.pcm_frames_emitted += out.len() as u64;
         (out.len(), start_pts)
     }
+
+    /// Reads raw 16-bit DSD stereo chunks directly from DSF/DFF (zero FIR decimation) and packs
+    /// them into `DoP` v1.1 24-bit signed integer frames (`0x05` / `0xFA` alternating marker in
+    /// bits `[23..16]`, MSB-first 16-bit DSD payload in bits `[15..0]`).
+    /// Returns the number of `DoP` frames written (`0` on EOF).
+    pub fn decode_dop_chunk(
+        &mut self,
+        packer: &mut DopV11Packer,
+        out: &mut Vec<[i32; 2]>,
+        max_frames: usize,
+    ) -> usize {
+        out.clear();
+        let ch = (self.header.channels as usize).max(1);
+        while out.len() < max_frames {
+            match self.header.format {
+                DsdFormat::Dsf { block_size } => {
+                    if self.block_cursor >= self.block_valid {
+                        let need = block_size.saturating_mul(ch);
+                        if self.byte_pos >= self.header.data_bytes || need == 0 {
+                            break;
+                        }
+                        let rem = (self.header.data_bytes - self.byte_pos) as usize;
+                        if rem < need {
+                            break;
+                        }
+                        if self.file.read_exact(&mut self.block_buf[..need]).is_err() {
+                            break;
+                        }
+                        self.byte_pos += need as u64;
+                        self.block_cursor = 0;
+                        self.block_valid = block_size;
+                    }
+                    if self.block_valid - self.block_cursor < 2 {
+                        self.block_cursor = self.block_valid;
+                        continue;
+                    }
+                    let lb = self.block_cursor;
+                    let rb = if ch >= 2 { block_size + lb } else { lb };
+                    // Sony DSF stores bits LSB-first; DoP v1.1 requires MSB-first (first bit in time = bit 15)
+                    let l16 = u16::from_be_bytes([
+                        self.block_buf[lb].reverse_bits(),
+                        self.block_buf[lb + 1].reverse_bits(),
+                    ]);
+                    let r16 = u16::from_be_bytes([
+                        self.block_buf[rb].reverse_bits(),
+                        self.block_buf[rb + 1].reverse_bits(),
+                    ]);
+                    self.block_cursor += 2;
+                    out.push(packer.pack_stereo_frame(l16, r16));
+                }
+                DsdFormat::Dff => {
+                    let frame_bytes = 2 * ch;
+                    if self.block_cursor + frame_bytes > self.block_valid {
+                        if self.byte_pos >= self.header.data_bytes {
+                            break;
+                        }
+                        let rem = (self.header.data_bytes - self.byte_pos) as usize;
+                        let want = self.block_buf.len().min(rem);
+                        let aligned = (want / frame_bytes) * frame_bytes;
+                        if aligned == 0 {
+                            break;
+                        }
+                        if self
+                            .file
+                            .read_exact(&mut self.block_buf[..aligned])
+                            .is_err()
+                        {
+                            break;
+                        }
+                        self.byte_pos += aligned as u64;
+                        self.block_cursor = 0;
+                        self.block_valid = aligned;
+                    }
+                    let base = self.block_cursor;
+                    let r_off = usize::from(ch >= 2);
+                    // Philips DSDIFF (.dff) stores bits MSB-first already
+                    let l16 = u16::from_be_bytes([self.block_buf[base], self.block_buf[base + ch]]);
+                    let r16 = u16::from_be_bytes([
+                        self.block_buf[base + r_off],
+                        self.block_buf[base + ch + r_off],
+                    ]);
+                    self.block_cursor += frame_bytes;
+                    out.push(packer.pack_stereo_frame(l16, r16));
+                }
+            }
+        }
+        out.len()
+    }
 }
 
 fn dsd_decimation_for_rate(dsd_rate: u32) -> (u32, usize, &'static str) {
@@ -486,9 +574,63 @@ fn parse_dff_header(file: &mut File) -> Result<DsdHeader, String> {
     })
 }
 
+/// Pure-Rust `DoP` v1.1 (DSD over PCM) 24-bit marker packer for USB DAC hardware bitstream output.
+/// Encapsulates 16 raw DSD bits per channel into 24-bit signed PCM with alternating `0x05` / `0xFA`
+/// marker bytes in bits `[23..16]` at `176.4 kHz` (DSD64) or `352.8 kHz` (DSD128).
+#[derive(Debug, Default)]
+pub struct DopV11Packer {
+    toggle: bool,
+}
+
+impl DopV11Packer {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { toggle: false }
+    }
+
+    /// Maps native DSD 1-bit clock rate to required `DoP` v1.1 24-bit PCM container sample rate.
+    #[must_use]
+    pub const fn required_pcm_rate(dsd_rate: u32) -> Option<u32> {
+        match dsd_rate {
+            2_822_400 => Some(176_400),
+            5_644_800 => Some(352_800),
+            11_289_600 => Some(705_600),
+            _ => None,
+        }
+    }
+
+    /// Packs 16-bit DSD left/right payloads into one `DoP` v1.1 stereo 24-bit PCM frame (stored in `i32`).
+    #[inline]
+    pub fn pack_stereo_frame(&mut self, left_16: u16, right_16: u16) -> [i32; 2] {
+        let marker: u32 = if self.toggle { 0xFA } else { 0x05 };
+        self.toggle = !self.toggle;
+        let pack = |payload: u16| -> i32 {
+            let raw24 = (marker << 16) | u32::from(payload);
+            // Sign-extend 24-bit value into 32-bit container (`<< 8 >> 8`)
+            ((raw24 << 8) as i32) >> 8
+        };
+        [pack(left_16), pack(right_16)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_dop_v11_marker_alternation_and_rate_mapping() {
+        assert_eq!(DopV11Packer::required_pcm_rate(2_822_400), Some(176_400));
+        assert_eq!(DopV11Packer::required_pcm_rate(5_644_800), Some(352_800));
+        assert_eq!(DopV11Packer::required_pcm_rate(48_000), None);
+
+        let mut packer = DopV11Packer::new();
+        let f0 = packer.pack_stereo_frame(0x1234, 0xABCD);
+        let f1 = packer.pack_stereo_frame(0x5678, 0x00FF);
+        assert_eq!((f0[0] as u32) & 0x00FF_FFFF, 0x0005_1234);
+        assert_eq!((f0[1] as u32) & 0x00FF_FFFF, 0x0005_ABCD);
+        assert_eq!((f1[0] as u32) & 0x00FF_FFFF, 0x00FA_5678);
+        assert_eq!((f1[1] as u32) & 0x00FF_FFFF, 0x00FA_00FF);
+    }
 
     #[test]
     fn test_dsd64_dsf_parser_and_64tap_fir_decimation() -> Result<(), &'static str> {
@@ -536,6 +678,22 @@ mod tests {
         let steady = out[n - 1];
         if (steady[0] - 0.89).abs() > 0.05 || steady[1].abs() > 0.02 {
             return Err("DSD64 64-tap FIR decimation DC/silence accuracy mismatch");
+        }
+        // Verify DoP v1.1 raw bitstream extraction & DSF LSB->MSB reversal
+        dec.seek_secs(0.0);
+        let mut dop_packer = DopV11Packer::new();
+        let mut dop_out = Vec::new();
+        let dn = dec.decode_dop_chunk(&mut dop_packer, &mut dop_out, 4);
+        if dn != 4 {
+            return Err("Expected 4 DoP frames from DSF");
+        }
+        // 0xFF reversed is 0xFF; 0x55 reversed is 0xAA. Alternating markers: 0x05 then 0xFA.
+        if ((dop_out[0][0] as u32) & 0x00FF_FFFF) != 0x0005_FFFF
+            || ((dop_out[0][1] as u32) & 0x00FF_FFFF) != 0x0005_AAAA
+            || ((dop_out[1][0] as u32) & 0x00FF_FFFF) != 0x00FA_FFFF
+            || ((dop_out[1][1] as u32) & 0x00FF_FFFF) != 0x00FA_AAAA
+        {
+            return Err("DoP v1.1 DSF bit-reversal or marker mismatch");
         }
         Ok(())
     }

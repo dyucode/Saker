@@ -24,14 +24,69 @@ pub struct CueSheet {
     pub tracks: Vec<CueTrack>,
 }
 
-/// Decodes raw text bytes using UTF-8 first, falling back gracefully to lossy UTF-8.
+/// Decodes raw text bytes using BOM / strict UTF-8 first, then automatically detects legacy CJK
+/// encodings (`GB18030` / `GBK` / `CP936`, `Big5`, `Shift_JIS`) and `Windows-1252` so Chinese and
+/// Japanese lossless CD rips (`.cue` / `.lrc`) never render `U+FFFD` mojibake.
 #[must_use]
 pub fn decode_text_auto(bytes: &[u8]) -> String {
-    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if let Ok(utf8) = std::str::from_utf8(stripped) {
+    if let Some(stripped) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF])
+        && let Ok(utf8) = std::str::from_utf8(stripped)
+    {
         return utf8.to_string();
     }
-    String::from_utf8_lossy(stripped).into_owned()
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _, _) = encoding_rs::UTF_16LE.decode(bytes);
+        return cow.into_owned();
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+
+    let candidates = [
+        encoding_rs::GB18030,
+        encoding_rs::BIG5,
+        encoding_rs::SHIFT_JIS,
+        encoding_rs::WINDOWS_1252,
+    ];
+
+    let mut best_text: Option<String> = None;
+    let mut best_score = i64::MIN;
+
+    for enc in candidates {
+        let (cow, _, had_errors) = enc.decode(bytes);
+        let score = score_decoded_cjk_text(&cow, had_errors, enc == encoding_rs::GB18030);
+        if score > best_score {
+            best_score = score;
+            best_text = Some(cow.into_owned());
+        }
+    }
+
+    best_text.unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn score_decoded_cjk_text(text: &str, had_errors: bool, prefer_gb: bool) -> i64 {
+    let mut score: i64 = if had_errors { -50_000 } else { 1_000 };
+    if prefer_gb {
+        score += 25; // Tie-breaker favoring GB18030/GBK over Big5/Shift_JIS when both decode cleanly
+    }
+    for ch in text.chars() {
+        let u = ch as u32;
+        if ch == '\u{FFFD}' || (ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t') {
+            score -= 2_000;
+        } else if (0x4E00..=0x9FFF).contains(&u) {
+            // Common CJK Unified Ideographs
+            score += 40;
+        } else if (0x3040..=0x30FF).contains(&u) {
+            // Japanese Hiragana & Katakana
+            score += 45;
+        } else if ch.is_ascii_graphic() || ch == ' ' || ch == '\n' || ch == '\r' {
+            score += 5;
+        } else if (0xE000..=0xF8FF).contains(&u) {
+            // Private Use Area almost always indicates wrong legacy codepage
+            score -= 800;
+        }
+    }
+    score
 }
 
 /// Parses a `.cue` file from disk and resolves its companion lossless audio file.
@@ -221,6 +276,25 @@ FILE "CDImage.flac" WAVE
             || sheet.tracks[2].performer != "Pink Floyd (Live)"
         {
             return Err("performer inheritance/override mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_gbk_cp936_chinese_cue_and_lrc_decoding() -> Result<(), &'static str> {
+        let cue_utf8 = "PERFORMER \"周杰伦\"\nTITLE \"范特西\"\nFILE \"Fantasy.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"爱在西元前\"\n    INDEX 01 00:00:00\n";
+        let (gbk_bytes, _, _) = encoding_rs::GBK.encode(cue_utf8);
+        let decoded = decode_text_auto(&gbk_bytes);
+        if decoded.contains('\u{FFFD}') {
+            return Err("GBK decoded text must not contain U+FFFD replacement characters");
+        }
+        let sheet = parse_cue_str(&decoded, Path::new("."), Path::new("Fantasy.cue"))
+            .map_err(|_| "Failed to parse GBK decoded CUE sheet")?;
+        if sheet.album_performer != "周杰伦"
+            || sheet.album_title != "范特西"
+            || sheet.tracks[0].title != "爱在西元前"
+        {
+            return Err("GBK CUE metadata did not match expected Chinese characters");
         }
         Ok(())
     }

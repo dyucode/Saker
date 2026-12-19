@@ -20,9 +20,17 @@ typedef struct SakerCoreAudioSnapshot {
     uint32_t sample_rate;
     uint32_t device_rate;
     uint32_t channels;
+    uint32_t bits_per_sample;
+    uint64_t underruns;
     bool exclusive_active;
     bool bit_exact;
+    bool backend_auhal;
+    uint64_t track_generation;
     uint8_t codec[32];
+    uint8_t current_path[512];
+    uint8_t track_title[256];
+    uint8_t track_artist[256];
+    uint8_t track_album[256];
     uint8_t lyric_line[256];
     uint8_t lyric_translation[256];
 } SakerCoreAudioSnapshot;
@@ -45,10 +53,22 @@ typedef struct SakerCoreCueTrack {
 typedef struct SakerCoreCueSheet {
     uint8_t album_title[128];
     uint8_t album_performer[128];
-    uint8_t audio_path[1024];
+    uint8_t audio_path[4096];
     uint32_t track_count;
     SakerCoreCueTrack tracks[64];
 } SakerCoreCueSheet;
+
+typedef struct SakerCoreVisualizerSnapshot {
+    float bands[24];
+    float vu_left;
+    float vu_right;
+} SakerCoreVisualizerSnapshot;
+
+typedef struct SakerCoreLyricLine {
+    double time_secs;
+    uint8_t text[256];
+    uint8_t translation[256];
+} SakerCoreLyricLine;
 
 typedef struct SakerCoreSubAutoFit {
     double scale;
@@ -62,6 +82,8 @@ bool saker_core_supports_audio_path(const char *path);
 RustAudioEngine *saker_core_audio_create(void);
 void saker_core_audio_destroy(RustAudioEngine *engine);
 void saker_core_audio_load(RustAudioEngine *engine, const char *path, double start_secs);
+void saker_core_audio_queue_next(RustAudioEngine *engine, const char *path);
+void saker_core_audio_clear_next(RustAudioEngine *engine);
 void saker_core_audio_stop(RustAudioEngine *engine);
 void saker_core_audio_set_paused(RustAudioEngine *engine, bool paused);
 void saker_core_audio_seek(RustAudioEngine *engine, double secs);
@@ -79,7 +101,13 @@ bool saker_core_audio_load_autoeq_file(
 bool saker_core_audio_get_peq_state(RustAudioEngine *engine, SakerCorePeqState *out);
 void saker_core_audio_set_crossfeed(RustAudioEngine *engine, bool enabled);
 void saker_core_audio_set_exclusive(RustAudioEngine *engine, bool enabled);
+void saker_core_audio_set_replaygain_mode(RustAudioEngine *engine, uint8_t mode);
+uint8_t saker_core_audio_get_replaygain_mode(RustAudioEngine *engine);
+void saker_core_audio_set_visualizer_enabled(RustAudioEngine *engine, bool enabled);
+bool saker_core_audio_get_visualizer(RustAudioEngine *engine, SakerCoreVisualizerSnapshot *out);
 bool saker_core_audio_get_snapshot(RustAudioEngine *engine, SakerCoreAudioSnapshot *out);
+uint32_t saker_core_audio_get_lyrics_count(RustAudioEngine *engine);
+bool saker_core_audio_get_lyric_line(RustAudioEngine *engine, uint32_t index, SakerCoreLyricLine *out);
 
 bool saker_core_parse_cue_file(const char *path, SakerCoreCueSheet *out);
 

@@ -2,8 +2,11 @@ import AppKit
 
 public final class WelcomeWindowController: NSWindowController {
     public var onOpenFileRequested: (() -> Void)?
+    public var onOpenFolderRequested: (() -> Void)?
     public var onOpenURLRequested: (() -> Void)?
+    public var onOpenNASRequested: (() -> Void)?
     public var onOpenPath: ((String) -> Void)?
+    public var onOpenURLs: (([URL]) -> Void)?
 
     private let recentStack = NSStackView()
     private let emptyLabel = NSTextField(
@@ -16,7 +19,7 @@ public final class WelcomeWindowController: NSWindowController {
 
     public init() {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 470),
             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -26,7 +29,7 @@ public final class WelcomeWindowController: NSWindowController {
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.appearance = NSAppearance(named: .darkAqua)
-        win.backgroundColor = .clear
+        win.backgroundColor = SakerTheme.canvasVoid
         win.center()
         super.init(window: win)
         buildUI()
@@ -42,17 +45,16 @@ public final class WelcomeWindowController: NSWindowController {
 
         let dropHost = DropContainerView()
         dropHost.onFilesDropped = { [weak self] urls in
-            if let first = urls.first {
+            if let handler = self?.onOpenURLs {
+                handler(urls)
+            } else if let first = urls.first {
                 self?.onOpenPath?(first.path)
             }
         }
 
-        let blur = NSVisualEffectView()
-        blur.material = .underWindowBackground
-        blur.blendingMode = .behindWindow
-        blur.state = .active
-        blur.translatesAutoresizingMaskIntoConstraints = false
-        dropHost.addSubview(blur)
+        let bg = DarkroomSurfaceView(topColor: SakerTheme.surfaceSlate, bottomColor: SakerTheme.canvasVoid)
+        bg.translatesAutoresizingMaskIntoConstraints = false
+        dropHost.addSubview(bg)
 
         let root = NSStackView()
         root.orientation = .vertical
@@ -71,46 +73,66 @@ public final class WelcomeWindowController: NSWindowController {
         let logoTile = NSView()
         logoTile.wantsLayer = true
         logoTile.layer?.cornerRadius = 16
-        logoTile.layer?.backgroundColor = NSColor(red: 0.08, green: 0.10, blue: 0.15, alpha: 0.95).cgColor
+        logoTile.layer?.backgroundColor = SakerTheme.obsidian.cgColor
         logoTile.layer?.borderWidth = 1
-        logoTile.layer?.borderColor = SakerTheme.hairline.cgColor
+        logoTile.layer?.borderColor = NSColor(white: 1.0, alpha: 0.14).cgColor
         logoTile.translatesAutoresizingMaskIntoConstraints = false
 
         let logoIcon = NSImageView()
-        if let sym = NSImage(systemSymbolName: "play.fill", accessibilityDescription: "Saker") {
-            logoIcon.image = sym.withSymbolConfiguration(.init(pointSize: 26, weight: .bold))
-        }
-        logoIcon.contentTintColor = SakerTheme.amber
+        logoIcon.image = SakerIcons.image(.play, size: 32, color: SakerTheme.amber)
         logoIcon.translatesAutoresizingMaskIntoConstraints = false
         logoTile.addSubview(logoIcon)
 
         let titleCol = NSStackView()
         titleCol.orientation = .vertical
         titleCol.alignment = .leading
-        titleCol.spacing = 3
+        titleCol.spacing = 4
+
+        let nameRow = NSStackView()
+        nameRow.orientation = .horizontal
+        nameRow.alignment = .centerY
+        nameRow.spacing = 8
 
         let nameLbl = NSTextField(labelWithString: "Saker")
-        nameLbl.font = .systemFont(ofSize: 28, weight: .bold)
+        nameLbl.font = .systemFont(ofSize: 27, weight: .bold)
         nameLbl.textColor = SakerTheme.textPrimary
 
-        let subLbl = NSTextField(labelWithString: L10n.tr("原生 macOS 8K HDR 与无损影院播放器", "Native macOS 8K HDR & Hi-Fi Cinema Player"))
-        subLbl.font = .systemFont(ofSize: 12.5, weight: .medium)
-        subLbl.textColor = SakerTheme.textSecondary
+        let isSakerBundle = Bundle.main.bundleIdentifier == "com.dyucode.saker"
+        let ver = (isSakerBundle ? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) : nil) ?? "1.5.1"
+        let verPill = NSTextField(labelWithString: " v\(ver) ")
+        verPill.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        verPill.textColor = SakerTheme.textMuted
+        verPill.wantsLayer = true
+        verPill.layer?.cornerRadius = 5
+        verPill.layer?.backgroundColor = SakerTheme.obsidian.cgColor
+        verPill.layer?.borderWidth = 1
+        verPill.layer?.borderColor = SakerTheme.borderHairline.cgColor
 
-        titleCol.addArrangedSubview(nameLbl)
+        nameRow.addArrangedSubview(nameLbl)
+        nameRow.addArrangedSubview(verPill)
+
+        let subLbl = NSTextField(labelWithString: L10n.tr("暗室光学 · 8K HDR 与无损 Hi-Fi 影院播放器", "Darkroom Optical · 8K HDR & Hi-Fi Cinema Player"))
+        subLbl.font = .systemFont(ofSize: 12.5, weight: .medium)
+        subLbl.textColor = SakerTheme.textMuted
+
+        titleCol.addArrangedSubview(nameRow)
         titleCol.addArrangedSubview(subLbl)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let openBtn = SakerTheme.pillButton(title: L10n.tr("打开文件…", "Open File…"), accent: true, target: self, action: #selector(handleOpenFile))
-        let urlBtn = SakerTheme.pillButton(title: L10n.tr("打开链接…", "Open URL…"), accent: false, target: self, action: #selector(handleOpenURL))
+        let folderBtn = SakerTheme.pillButton(title: L10n.tr("文件夹…", "Folder…"), accent: false, target: self, action: #selector(handleOpenFolder))
+        let urlBtn = SakerTheme.pillButton(title: L10n.tr("链接…", "URL…"), accent: false, target: self, action: #selector(handleOpenURL))
+        let nasBtn = SakerTheme.pillButton(title: "NAS", accent: false, target: self, action: #selector(handleOpenNAS))
 
         header.addArrangedSubview(logoTile)
         header.addArrangedSubview(titleCol)
         header.addArrangedSubview(spacer)
         header.addArrangedSubview(openBtn)
+        header.addArrangedSubview(folderBtn)
         header.addArrangedSubview(urlBtn)
+        header.addArrangedSubview(nasBtn)
 
         let divider = NSBox()
         divider.boxType = .separator
@@ -164,20 +186,24 @@ public final class WelcomeWindowController: NSWindowController {
         win.contentView = dropHost
 
         NSLayoutConstraint.activate([
-            blur.leadingAnchor.constraint(equalTo: dropHost.leadingAnchor),
-            blur.trailingAnchor.constraint(equalTo: dropHost.trailingAnchor),
-            blur.topAnchor.constraint(equalTo: dropHost.topAnchor),
-            blur.bottomAnchor.constraint(equalTo: dropHost.bottomAnchor),
+            bg.leadingAnchor.constraint(equalTo: dropHost.leadingAnchor),
+            bg.trailingAnchor.constraint(equalTo: dropHost.trailingAnchor),
+            bg.topAnchor.constraint(equalTo: dropHost.topAnchor),
+            bg.bottomAnchor.constraint(equalTo: dropHost.bottomAnchor),
 
-            logoTile.widthAnchor.constraint(equalToConstant: 56),
-            logoTile.heightAnchor.constraint(equalToConstant: 56),
-            logoIcon.centerXAnchor.constraint(equalTo: logoTile.centerXAnchor),
+            logoTile.widthAnchor.constraint(equalToConstant: 62),
+            logoTile.heightAnchor.constraint(equalToConstant: 62),
+            logoIcon.centerXAnchor.constraint(equalTo: logoTile.centerXAnchor, constant: 2.0),
             logoIcon.centerYAnchor.constraint(equalTo: logoTile.centerYAnchor),
 
-            openBtn.widthAnchor.constraint(equalToConstant: 96),
+            openBtn.widthAnchor.constraint(equalToConstant: 82),
             openBtn.heightAnchor.constraint(equalToConstant: 32),
-            urlBtn.widthAnchor.constraint(equalToConstant: 96),
+            folderBtn.widthAnchor.constraint(equalToConstant: 72),
+            folderBtn.heightAnchor.constraint(equalToConstant: 32),
+            urlBtn.widthAnchor.constraint(equalToConstant: 64),
             urlBtn.heightAnchor.constraint(equalToConstant: 32),
+            nasBtn.widthAnchor.constraint(equalToConstant: 56),
+            nasBtn.heightAnchor.constraint(equalToConstant: 32),
 
             root.leadingAnchor.constraint(equalTo: dropHost.leadingAnchor, constant: 32),
             root.trailingAnchor.constraint(equalTo: dropHost.trailingAnchor, constant: -32),
@@ -210,17 +236,28 @@ public final class WelcomeWindowController: NSWindowController {
             return
         }
 
-        for item in items.prefix(10) {
-            let row = RecentRowButton(item: item) { [weak self] path in
-                self?.onOpenPath?(path)
-            }
+        for (idx, item) in items.prefix(15).enumerated() {
+            let isResumeHero = (idx == 0 && item.position >= 3.0)
+            let row = RecentRowButton(
+                item: item,
+                isResumeHighlight: isResumeHero,
+                onClick: { [weak self] path in
+                    self?.onOpenPath?(path)
+                },
+                onRemove: { [weak self] path in
+                    HistoryStore.shared.removeItem(path: path)
+                    self?.reloadRecentFiles()
+                }
+            )
             recentStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: recentStack.widthAnchor).isActive = true
         }
     }
 
     @objc private func handleOpenFile() { onOpenFileRequested?() }
+    @objc private func handleOpenFolder() { onOpenFolderRequested?() }
     @objc private func handleOpenURL() { onOpenURLRequested?() }
+    @objc private func handleOpenNAS() { onOpenNASRequested?() }
     @objc private func handleClearRecent() {
         HistoryStore.shared.clearAll()
         reloadRecentFiles()
@@ -250,9 +287,24 @@ private final class DropContainerView: NSView {
 private final class RecentRowButton: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     private let path: String
+    private let isResumeHighlight: Bool
     private let onClick: (String) -> Void
+    private let onRemove: ((String) -> Void)?
     private var tracking: NSTrackingArea?
     private var isHovered = false
+    private let removeBtn = NSButton()
+
+    private var idleBgColor: CGColor {
+        isResumeHighlight
+            ? NSColor(red: 0.102, green: 0.125, blue: 0.188, alpha: 0.92).cgColor // #1A2030 SURFACE_RESUME
+            : NSColor(white: 1.0, alpha: 0.05).cgColor
+    }
+
+    private var hoverBgColor: CGColor {
+        isResumeHighlight
+            ? NSColor(red: 0.122, green: 0.153, blue: 0.220, alpha: 0.96).cgColor // #1F2738 SURFACE_RESUME_HOVER
+            : NSColor(white: 1.0, alpha: 0.11).cgColor
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -271,7 +323,8 @@ private final class RecentRowButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+        layer?.backgroundColor = hoverBgColor
+        removeBtn.alphaValue = 0.85
         if !isHovered {
             isHovered = true
             NSCursor.pointingHand.push()
@@ -279,31 +332,54 @@ private final class RecentRowButton: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.05).cgColor
+        layer?.backgroundColor = idleBgColor
+        removeBtn.alphaValue = 0.0
         if isHovered {
             isHovered = false
             NSCursor.pop()
         }
     }
 
-    init(item: HistoryItem, onClick: @escaping (String) -> Void) {
+    init(item: HistoryItem, isResumeHighlight: Bool = false, onClick: @escaping (String) -> Void, onRemove: ((String) -> Void)? = nil) {
         self.path = item.path
+        self.isResumeHighlight = isResumeHighlight
         self.onClick = onClick
+        self.onRemove = onRemove
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.05).cgColor
+        layer?.cornerRadius = isResumeHighlight ? 10 : 8
+        layer?.backgroundColor = idleBgColor
+        if isResumeHighlight {
+            layer?.borderWidth = 1
+            layer?.borderColor = SakerTheme.amber.withAlphaComponent(0.32).cgColor
+        }
         translatesAutoresizingMaskIntoConstraints = false
 
         let icon = NSImageView()
-        let sym = item.isAudio ? "music.note" : "film"
-        icon.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
-        icon.contentTintColor = SakerTheme.amber
+        let falconSym: SakerIcon = isResumeHighlight ? .history : (item.isAudio ? .music : .film)
+        icon.image = SakerIcons.image(falconSym, size: 15.0, color: SakerTheme.amber)
         icon.translatesAutoresizingMaskIntoConstraints = false
 
-        let titleLbl = NSTextField(labelWithString: item.title)
-        titleLbl.font = .systemFont(ofSize: 13, weight: .medium)
+        let resumeTag = NSTextField(labelWithString: L10n.tr("继续播放", "Resume"))
+        resumeTag.font = .systemFont(ofSize: 10.5, weight: .bold)
+        resumeTag.textColor = SakerTheme.amber
+        resumeTag.isHidden = !isResumeHighlight
+        resumeTag.setContentHuggingPriority(.required, for: .horizontal)
+        resumeTag.translatesAutoresizingMaskIntoConstraints = false
+
+        let displayTitle: String = {
+            let low = item.title.lowercased()
+            if item.isAudio, SakerMediaRules.audioExtensions.contains(where: { low.hasSuffix(".\($0)") }) {
+                let parsed = SakerMediaRules.parseCleanTitleAndArtist(fromPath: item.path)
+                return parsed.artist.isEmpty ? parsed.title : "\(parsed.artist) — \(parsed.title)"
+            }
+            if !item.isAudio {
+                return SakerMediaRules.cleanVideoDisplayTitle(item.title)
+            }
+            return item.title
+        }()
+        let titleLbl = NSTextField(labelWithString: displayTitle)
+        titleLbl.font = .systemFont(ofSize: 13, weight: isResumeHighlight ? .semibold : .medium)
         titleLbl.textColor = SakerTheme.textPrimary
         titleLbl.lineBreakMode = .byTruncatingMiddle
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
@@ -311,22 +387,45 @@ private final class RecentRowButton: NSView {
         let timeText = item.position >= 3.0 ? SakerMediaRules.formatTime(item.position) : ""
         let timeLbl = NSTextField(labelWithString: timeText)
         timeLbl.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
-        timeLbl.textColor = SakerTheme.textSecondary
+        timeLbl.textColor = isResumeHighlight ? SakerTheme.amber.withAlphaComponent(0.88) : SakerTheme.textSecondary
+        timeLbl.setContentHuggingPriority(.required, for: .horizontal)
         timeLbl.translatesAutoresizingMaskIntoConstraints = false
 
+        removeBtn.isBordered = false
+        removeBtn.bezelStyle = .inline
+        removeBtn.title = ""
+        removeBtn.image = SakerIcons.image(.close, size: 11.0, color: SakerTheme.textMuted)
+        removeBtn.toolTip = L10n.tr("从最近播放移除", "Remove from Recent")
+        removeBtn.target = self
+        removeBtn.action = #selector(handleRemove)
+        removeBtn.alphaValue = 0.0
+        removeBtn.translatesAutoresizingMaskIntoConstraints = false
+
         addSubview(icon)
+        addSubview(resumeTag)
         addSubview(titleLbl)
         addSubview(timeLbl)
+        addSubview(removeBtn)
+
+        let titleLeading: NSLayoutConstraint = isResumeHighlight
+            ? titleLbl.leadingAnchor.constraint(equalTo: resumeTag.trailingAnchor, constant: 8)
+            : titleLbl.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 36),
+            heightAnchor.constraint(equalToConstant: isResumeHighlight ? 42 : 36),
             icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLbl.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10),
+            resumeTag.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            resumeTag.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLeading,
             titleLbl.centerYAnchor.constraint(equalTo: centerYAnchor),
             titleLbl.trailingAnchor.constraint(lessThanOrEqualTo: timeLbl.leadingAnchor, constant: -10),
-            timeLbl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            timeLbl.centerYAnchor.constraint(equalTo: centerYAnchor)
+            timeLbl.trailingAnchor.constraint(equalTo: removeBtn.leadingAnchor, constant: -8),
+            timeLbl.centerYAnchor.constraint(equalTo: centerYAnchor),
+            removeBtn.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            removeBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
+            removeBtn.widthAnchor.constraint(equalToConstant: 18),
+            removeBtn.heightAnchor.constraint(equalToConstant: 18)
         ])
     }
 
@@ -334,5 +433,26 @@ private final class RecentRowButton: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onClick(path)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let m = NSMenu()
+        if !path.contains("://") {
+            let reveal = NSMenuItem(title: L10n.tr("在 Finder 中显示", "Show in Finder"), action: #selector(handleReveal), keyEquivalent: "")
+            reveal.target = self
+            m.addItem(reveal)
+        }
+        let remove = NSMenuItem(title: L10n.tr("从最近播放移除", "Remove from Recent"), action: #selector(handleRemove), keyEquivalent: "")
+        remove.target = self
+        m.addItem(remove)
+        return m
+    }
+
+    @objc private func handleReveal() {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    @objc private func handleRemove() {
+        onRemove?(path)
     }
 }

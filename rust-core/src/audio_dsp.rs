@@ -13,10 +13,21 @@
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const VIS_BANDS: usize = 24;
 const VIS_FFT_N: usize = 512;
+const VIS_FFT_HOP: usize = 2048;
+
+fn hann_window_512() -> &'static [f32; VIS_FFT_N] {
+    static HANN: OnceLock<[f32; VIS_FFT_N]> = OnceLock::new();
+    HANN.get_or_init(|| {
+        std::array::from_fn(|i| {
+            0.5 - 0.5 * (2.0 * std::f32::consts::PI * (i as f32) / (VIS_FFT_N as f32)).cos()
+        })
+    })
+}
 
 /// Zero-allocation, lock-free real-time 24-band logarithmic FFT spectrum + Stereo VU meter.
 /// Costs **0.00% CPU** (single relaxed atomic check) when disabled!
@@ -31,6 +42,7 @@ pub struct SharedAudioVisualizer {
 struct VisFftScratch {
     ring: [f32; VIS_FFT_N],
     write_pos: usize,
+    frames_since_fft: usize,
     re: [f32; VIS_FFT_N],
     im: [f32; VIS_FFT_N],
     smooth_bands: [f32; VIS_BANDS],
@@ -43,6 +55,7 @@ impl Default for VisFftScratch {
         Self {
             ring: [0.0; VIS_FFT_N],
             write_pos: 0,
+            frames_since_fft: VIS_FFT_HOP,
             re: [0.0; VIS_FFT_N],
             im: [0.0; VIS_FFT_N],
             smooth_bands: [0.0; VIS_BANDS],
@@ -89,7 +102,16 @@ impl SharedAudioVisualizer {
         )
     }
 
-    /// Ingests an interleaved WASAPI float32 DMA buffer (`try_lock` ensures 0 blocking on audio thread!).
+    /// Ingests stereo `[f32; 2]` PCM frames directly without intermediate allocation (`try_lock` = 0 blocking!).
+    pub fn ingest_stereo_frames(&self, frames: &[[f32; 2]], sample_rate: u32) {
+        if !self.enabled.load(Ordering::Relaxed) || frames.is_empty() {
+            return;
+        }
+        let flat: &[f32] = frames.as_flattened();
+        self.ingest_interleaved(flat, 2, sample_rate);
+    }
+
+    /// Ingests an interleaved float32 PCM buffer (`try_lock` ensures 0 blocking on audio thread!).
     pub fn ingest_interleaved(&self, samples: &[f32], channels: usize, sample_rate: u32) {
         if !self.enabled.load(Ordering::Relaxed) || channels == 0 || samples.len() < channels {
             return;
@@ -128,12 +150,17 @@ impl SharedAudioVisualizer {
         self.vu_l.store(st.smooth_l.to_bits(), Ordering::Relaxed);
         self.vu_r.store(st.smooth_r.to_bits(), Ordering::Relaxed);
 
-        // Copy ring in chronological order with Hann window and run in-place 512-pt radix-2 FFT
+        st.frames_since_fft += frames;
+        if st.frames_since_fft < VIS_FFT_HOP {
+            return;
+        }
+        st.frames_since_fft = 0;
+
+        // Copy ring in chronological order with precomputed Hann window and run in-place 512-pt FFT
+        let hann = hann_window_512();
         let wp = st.write_pos;
-        for i in 0..VIS_FFT_N {
+        for (i, &w) in hann.iter().enumerate() {
             let s = st.ring[(wp + i) & (VIS_FFT_N - 1)];
-            let w =
-                0.5 - 0.5 * (2.0 * std::f32::consts::PI * (i as f32) / (VIS_FFT_N as f32)).cos();
             st.re[i] = s * w;
             st.im[i] = 0.0;
         }
