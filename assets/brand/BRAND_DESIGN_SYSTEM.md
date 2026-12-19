@@ -62,5 +62,5 @@
 
 - **Trademark Distinctiveness**: `Saker` (paired with *Native Cinema Player*) has zero conflict with existing desktop video/music player trademarks.
 - **Zero Font Redistribution**: Invokes OS-installed `Segoe UI Variable Display/Text`, `Noto Sans SC`, `Microsoft YaHei UI`, and `Consolas` with OpenType `tnum` — zero `.ttf`/`.ttc` files bundled.
-- **DMCA-Safe Showcase Media**: All banners and screenshots exclusively reference CC-BY Blender Open Movies (*Tears of Steel*, *Cosmos Laundromat*) or Public Domain audio.
+- **Showcase Media Provenance**: Banners, motion loops, and screenshots display original project-generated Saker showcase artwork (documented in [`docs/SHOWCASE_CREDITS.md`](../../docs/SHOWCASE_CREDITS.md)), CC-BY Blender Open Movies (*Tears of Steel*, *Cosmos Laundromat*), or Public Domain audio.
 - **Complete Attribution**: Full `libmpv` (`GPL-3.0`), Zed `gpui` (`Apache-2.0`), and `Lucide`/`Feather` (`ISC`/`MIT`) notices are shipped in [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
