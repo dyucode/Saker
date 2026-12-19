@@ -21,7 +21,7 @@
 
 <a href="https://apps.microsoft.com/detail/9nh790wzfmj3"><img src="../assets/readme/platform-windows.svg" width="32%" alt="Saker Windows 版 — 稳定版 — 微软商店下载"/></a>
 <a href="https://github.com/dyucode/Saker/tree/linux"><img src="../assets/readme/platform-linux.svg" width="32%" alt="Saker Linux · Jetson 版 — 稳定版 ARM64 — 下载 .deb"/></a>
-<a href="https://github.com/dyucode/Saker/tree/macos-native"><img src="../assets/readme/platform-macos.svg" width="32%" alt="Saker macOS 版 — 开发中"/></a>
+<a href="https://github.com/dyucode/Saker/releases/tag/v1.5.1-macos"><img src="../assets/readme/platform-macos.svg" width="32%" alt="Saker macOS 版 — 稳定版 v1.5.1 — 下载 DMG (31 MB)"/></a>
 
 **Windows**（当前分支） · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [全部版本](https://github.com/dyucode/Saker/releases) · [English README](../README.md) · [路线图](ROADMAP.md)
 
@@ -101,14 +101,14 @@
 
 | | **Windows** | **Linux · NVIDIA Jetson** | **macOS** |
 | :--- | :--- | :--- | :--- |
-| **状态** | 稳定版 · 微软商店 | 稳定版 · ARM64 `.deb` | 开发中 |
+| **状态** | 稳定版 · 微软商店 | 稳定版 · ARM64 `.deb` | 稳定版 · Apple Silicon DMG |
 | **分支** | [`main`](https://github.com/dyucode/Saker/tree/main) | [`linux`](https://github.com/dyucode/Saker/tree/linux) | [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) |
 | **界面** | Rust + GPUI | Rust + GTK4 / libadwaita | Swift + AppKit |
-| **硬件解码** | D3D11VA · 最高 8K60 | NVDEC（`nvv4l2decoder`）· 4K60 | VideoToolbox（经 libmpv） |
-| **渲染** | D3D11 DirectComposition | NV12 双纹理 OpenGL | libmpv 视频视图 |
-| **音频** | 纯 Rust WASAPI · 全景声 / DTS:X 直通 | GStreamer / PipeWire · libmpv | Rust + CoreAudio |
-| **兼容引擎** | libmpv | libmpv（RMVB、WMV、FLV、AVI…） | — |
-| **安装方式** | [微软商店](https://apps.microsoft.com/detail/9nh790wzfmj3) · [安装包 / 便携版](https://github.com/dyucode/Saker/releases/latest) | [`.deb` 安装包](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) | 源码构建（macOS 13+） |
+| **硬件解码** | D3D11VA · 最高 8K60 | NVDEC（`nvv4l2decoder`）· 4K60 | VideoToolbox · 最高 8K 10-bit HEVC |
+| **渲染** | D3D11 DirectComposition | NV12 双纹理 OpenGL | `AVSampleBufferDisplayLayer` / `AVFoundation` |
+| **音频** | 纯 Rust WASAPI · 全景声 / DTS:X 直通 | GStreamer / PipeWire · libmpv | 纯 Rust NEON · CoreAudio AUHAL · 24-bit DoP |
+| **兼容引擎** | libmpv | libmpv（RMVB、WMV、FLV、AVI…） | libmpv（字幕、着色器、PEQ） |
+| **安装方式** | [微软商店](https://apps.microsoft.com/detail/9nh790wzfmj3) · [安装包 / 便携版](https://github.com/dyucode/Saker/releases/latest) | [`.deb` 安装包](https://github.com/dyucode/Saker/releases?q=linux&expanded=true) | [Apple Silicon DMG（31 MB）](https://github.com/dyucode/Saker/releases/tag/v1.5.1-macos) |
 
 ---
 
@@ -155,9 +155,12 @@ sudo apt install ./saker_*_arm64.deb
 
 源码、实测数据与构建说明见 [`linux`](https://github.com/dyucode/Saker/tree/linux) 分支。
 
-### macOS（Apple Silicon）
+### macOS · Apple Silicon（v1.5.1）
 
-原生 Swift + AppKit 版本正在 [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) 分支开发中。
+已在 **Apple M2 Pro（macOS 13+）** 实机验证：采用 Apple 原生零拷贝 `AVSampleBufferDisplayLayer`（支持 4K/8K 10-bit HEVC HDR10 + TrueHD/AC-3/EAC-3/FLAC）、纯 Rust NEON CoreAudio AUHAL + 24-bit DoP v1.1，以及画布内直控交互式字幕。
+
+- 直接下载自包含安装包 [**Saker-1.5.1-macos-arm64.dmg（31 MB）**](https://github.com/dyucode/Saker/releases/download/v1.5.1-macos/Saker-1.5.1-macos-arm64.dmg)（[发布说明与校验](https://github.com/dyucode/Saker/releases/tag/v1.5.1-macos)），将 **Saker.app** 拖入 **Applications** 即可使用。
+- 源码、M2 Pro 基准测试数据与构建说明见 [`macos-native`](https://github.com/dyucode/Saker/tree/macos-native) 分支。
 
 ---
 
