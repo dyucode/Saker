@@ -23,9 +23,9 @@ use crate::storage::{
 };
 use crate::thumbnailer::ThumbnailEngine;
 use crate::updater::{
-    APP_VERSION, AvailableUpdate, RELEASES_PAGE_URL, REPO_HOME_URL, UpdateCheckResult,
-    UpdateDownloadEvent, check_github_updates_blocking, download_and_verify_update_blocking,
-    launch_silent_installer, open_external_url,
+    APP_VERSION, AvailableUpdate, DISCUSSIONS_PAGE_URL, ISSUES_PAGE_URL, RELEASES_PAGE_URL,
+    REPO_HOME_URL, UpdateCheckResult, UpdateDownloadEvent, check_github_updates_blocking,
+    download_and_verify_update_blocking, launch_silent_installer, open_external_url,
 };
 use crate::video_host::{
     NativeVideoHost, WakeSignal, bring_hwnd_to_front, format_local_stats_date, hide_hwnd_and_quit,
@@ -176,6 +176,7 @@ enum ActivePopover {
     Settings,
     OpenUrl,
     ContextMenu,
+    Diagnostics,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,6 +467,8 @@ pub struct PlayerView {
     remote_browse_items: Vec<crate::media_server::RemoteMediaItem>,
     remote_browse_loading: bool,
     remote_browse_error: Option<String>,
+    last_fallback_note: Option<&'static str>,
+    cached_diagnostics: Option<crate::diagnostics::DiagnosticReport>,
 }
 
 impl PlayerView {
@@ -678,6 +681,8 @@ impl PlayerView {
             remote_browse_items: Vec::new(),
             remote_browse_loading: false,
             remote_browse_error: None,
+            last_fallback_note: None,
+            cached_diagnostics: None,
         };
 
         // Lazy engine rule: ONLY load libmpv + D3D11 backdrop right away if launched with a file!
@@ -975,6 +980,7 @@ impl PlayerView {
                         // Unconditionally consume RustVideo -> Mpv fallback even if failure happened
                         // before the first UI snapshot sync (prevents silent black screen on fast fail).
                         if !hot_has_media && let Some(fb) = eng.take_mpv_fallback_request() {
+                            view.last_fallback_note = Some("RustVideo->libmpv");
                             // Respect the exact recovery position from the failed session (including 0.0s
                             // if the user started from the beginning) instead of re-applying stale history!
                             let resume = if fb.position > 0.5 {
@@ -1016,6 +1022,7 @@ impl PlayerView {
                                         .tr("无法播放该媒体", "Failed to play media");
                                     let err_msg =
                                         format!("{prefix} ({})", view.snapshot.last_error);
+                                    view.init_error = Some(err_msg.clone());
                                     view.show_osd(icons::CLOSE, err_msg, cx);
                                 }
                             } else if !hot_audio {
@@ -1873,6 +1880,92 @@ impl PlayerView {
         self.handles.engine.lock().clone()
     }
 
+    pub(super) fn open_diagnostics_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cached_diagnostics = Some(self.build_current_diagnostics(window));
+        self.active_popover = ActivePopover::Diagnostics;
+        window.focus(&self.focus_handle);
+        self.sync_subtitle_margin();
+        cx.notify();
+    }
+
+    pub(super) fn refresh_diagnostics_modal(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cached_diagnostics = Some(self.build_current_diagnostics(window));
+        cx.notify();
+    }
+
+    pub(super) fn close_diagnostics_modal(&mut self, cx: &mut Context<Self>) {
+        self.active_popover = ActivePopover::None;
+        self.cached_diagnostics = None;
+        self.sync_subtitle_margin();
+        cx.notify();
+    }
+
+    #[must_use]
+    pub(super) fn build_current_diagnostics(
+        &self,
+        window: &Window,
+    ) -> crate::diagnostics::DiagnosticReport {
+        use crate::diagnostics::{
+            ActiveEngineKind, DiagnosticInput, WindowDisplayMode, build_diagnostic_report,
+        };
+
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width).round() as i32;
+        let vp_h = f32::from(vp.height).round() as i32;
+        let dpi_scale = window.scale_factor();
+        let window_mode = if self.is_pip {
+            WindowDisplayMode::PictureInPicture
+        } else if window.is_fullscreen() {
+            WindowDisplayMode::Fullscreen
+        } else {
+            WindowDisplayMode::Windowed
+        };
+
+        let eng_opt = self.engine();
+        let engine_kind = match eng_opt.as_ref() {
+            None => ActiveEngineKind::Idle,
+            Some(MediaBackend::RustVideo(_)) => ActiveEngineKind::RustVideo,
+            Some(MediaBackend::RustAudio(_)) => ActiveEngineKind::RustAudio,
+            Some(MediaBackend::Mpv(_)) => ActiveEngineKind::Mpv,
+        };
+        let active_sub_is_bitmap = eng_opt
+            .as_ref()
+            .is_some_and(MediaBackend::active_subtitle_is_bitmap);
+        let sub_delay_ms = eng_opt.as_ref().map_or(0, MediaBackend::sub_delay_ms);
+        let gpui_sub_lines: usize = self
+            .sub_layout_cache
+            .bot
+            .iter()
+            .chain(&self.sub_layout_cache.mid)
+            .chain(&self.sub_layout_cache.top)
+            .map(|c| c.lines.len())
+            .sum();
+        let mpv_sub_lines = eng_opt.as_ref().map_or(0, |e| {
+            e.hot().sub_active_lines.load(Ordering::Relaxed) as usize
+        });
+        let active_sub_lines = gpui_sub_lines.max(mpv_sub_lines);
+        let sub_layout = self.effective_sub_layout();
+
+        build_diagnostic_report(&DiagnosticInput {
+            snapshot: &self.snapshot,
+            config: &self.config,
+            tracks: &self.tracks,
+            active_sub_is_bitmap,
+            active_sub_lines,
+            sub_delay_ms,
+            effective_sub_scale: sub_layout.scale,
+            effective_sub_pos: sub_layout.pos,
+            sub_editor_open: self.sub_direct_adjust_open,
+            engine_kind,
+            viewport_width: vp_w,
+            viewport_height: vp_h,
+            dpi_scale,
+            window_mode,
+            init_error: self.init_error.as_deref(),
+            fallback_note: self.last_fallback_note,
+        })
+    }
+
     fn is_window_maximized(&self, window: &Window) -> bool {
         self.gpui_hwnd
             .map_or_else(|| window.is_maximized(), is_hwnd_maximized)
@@ -2417,6 +2510,8 @@ impl PlayerView {
         }
 
         self.save_current_progress();
+        self.init_error = None;
+        self.last_fallback_note = None;
 
         self.open_request_id = self.open_request_id.wrapping_add(1);
         let req_id = self.open_request_id;
@@ -4474,6 +4569,28 @@ impl PlayerView {
             return;
         }
 
+        if self.active_popover == ActivePopover::Diagnostics {
+            match key {
+                "escape" => self.close_diagnostics_modal(cx),
+                "c" if ctrl => {
+                    if let Some(ref rep) = self.cached_diagnostics {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            rep.clipboard_markdown.clone(),
+                        ));
+                        let msg = self.config.lang().tr(
+                            "已复制脱敏诊断快照到剪贴板",
+                            "Copied sanitized diagnostic snapshot",
+                        );
+                        self.show_osd(icons::CHECK, msg, cx);
+                    }
+                }
+                "q" if ctrl => self.exit_app(window, cx),
+                "f4" if alt => self.exit_app(window, cx),
+                _ => {}
+            }
+            return;
+        }
+
         let lang = self.config.lang();
         match key {
             "q" if ctrl => self.exit_app(window, cx),
@@ -5460,9 +5577,42 @@ impl PlayerView {
                                 .bg(rgba(0xF871_7120))
                                 .border_1()
                                 .border_color(rgba(0xF871_7155))
-                                .text_xs()
-                                .text_color(rgb(0xFCA5A5))
-                                .child(SharedString::from(msg)),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(rgb(0xFCA5A5))
+                                        .child(SharedString::from(msg)),
+                                )
+                                .child(
+                                    div()
+                                        .id("welcome-error-report-btn")
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .h(px(24.0))
+                                        .px(px(9.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgba(0xFFFF_FF16))
+                                        .hover(|s| s.bg(rgba(0xFFFF_FF26)))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_diagnostics_modal(window, cx);
+                                        }))
+                                        .child(icon(icons::ACTIVITY, 11.5, rgb(ACCENT_AMBER)))
+                                        .child(lang.tr("诊断与反馈…", "Report Issue…")),
+                                ),
                         )
                     })
                     // History State (Elements 3 & 4: Resume Row + Clean Recent List)
@@ -6225,12 +6375,41 @@ impl Render for PlayerView {
                             .top(px(44.))
                             .left(px(16.))
                             .px_3()
-                            .py_1()
+                            .py(px(5.0))
                             .rounded_md()
                             .bg(rgba(0x10141CEE))
+                            .border_1()
+                            .border_color(rgba(0xFFFF_FF1A))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
                             .text_color(rgb(TEXT_PRIMARY))
                             .text_sm()
-                            .child(notice),
+                            .child(notice)
+                            .child(
+                                div()
+                                    .id("missing-audio-report-btn")
+                                    .cursor_pointer()
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgba(0xFFB5_471F))
+                                    .border_1()
+                                    .border_color(rgba(0xFFB5_4748))
+                                    .hover(|s| s.bg(rgba(0xFFB5_4733)))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(ACCENT_AMBER))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_diagnostics_modal(window, cx);
+                                    }))
+                                    .child(lang.tr("诊断与反馈…", "Report…")),
+                            ),
                     )
                 },
             )
@@ -6250,6 +6429,10 @@ impl Render for PlayerView {
             // Open URL Modal (`打开链接…` or Ctrl+U)
             .when(self.active_popover == ActivePopover::OpenUrl, |el| {
                 el.child(self.render_open_url_modal(cx))
+            })
+            // Zero-Telemetry Local Diagnostic Preview & Feedback Modal
+            .when(self.active_popover == ActivePopover::Diagnostics, |el| {
+                el.child(self.render_diagnostics_modal(window, cx))
             })
             // Cinema / Audiophile Premium Format Pop-up Banner (Dolby Vision / Atmos / HLG / HDR10+ / TrueHD / DTS-HD / DSD)
             .when(

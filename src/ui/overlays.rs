@@ -13,9 +13,9 @@ impl PlayerView {
         let win_h = f32::from(vp.height);
         let menu_w = 248.0_f32;
         let menu_h = if self.snapshot.is_audio_only {
-            162.0_f32
+            196.0_f32
         } else {
-            230.0_f32
+            264.0_f32
         };
         let x = self
             .context_menu_pos
@@ -212,6 +212,22 @@ impl PlayerView {
                     }),
                 ),
             )
+            .child(
+                item(
+                    "ctx-report-issue",
+                    icons::SPARKLES,
+                    lang.tr("诊断与问题反馈…", "Report Playback Issue…"),
+                    "",
+                    false,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.open_diagnostics_modal(window, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
     }
 
     // =========================================================================
@@ -227,6 +243,7 @@ impl PlayerView {
         const STRIP_H: f32 = 13.0;
 
         let s = &self.snapshot;
+        let lang = self.config.lang();
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width).round() as i32;
         let vp_h = f32::from(vp.height).round() as i32;
@@ -591,6 +608,24 @@ impl PlayerView {
                             .truncate()
                             .text_color(rgb(0xE2E8F0))
                             .child(SharedString::from(media_id_line)),
+                    )
+                    .child(
+                        div()
+                            .id("stats-report-btn")
+                            .cursor_pointer()
+                            .px(px(5.0))
+                            .rounded(px(4.0))
+                            .hover(|st| st.bg(rgba(0xFFB5_4728)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ACCENT_AMBER))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.is_dragging_stats = false;
+                                this.open_diagnostics_modal(window, cx);
+                            }))
+                            .child(lang.tr("[反馈]", "[Report]")),
                     )
                     .child(
                         div()

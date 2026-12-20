@@ -5,6 +5,7 @@ mod audio_dsp;
 mod cue_sheet;
 #[cfg(target_os = "windows")]
 mod d3d11_optical;
+mod diagnostics;
 mod display_ctrl;
 mod glsl_shaders;
 mod hw_thumbnailer;

@@ -1597,15 +1597,12 @@ impl PlayerView {
                                             }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(lang.tr(
-                                        "零唤醒 · 零拷贝 4K HDR 原生影院与无损音乐播放器",
-                                        "Zero-Wakeup, Zero-Copy 4K HDR Native Cinema & Music Player",
-                                    )),
-                            ),
+                            .child(div().text_size(px(12.0)).text_color(rgb(TEXT_MUTED)).child(
+                                lang.tr(
+                                    "零唤醒 · 零拷贝 4K HDR 原生影院与无损音乐播放器",
+                                    "Zero-Wakeup, Zero-Copy 4K HDR Native Cinema & Music Player",
+                                ),
+                            )),
                     ),
             )
             // Update 1: Mach Edge-Scan Full-Width Hardware Update Button (zero AI sparkles, no ✓!)
@@ -1749,7 +1746,13 @@ impl PlayerView {
                     .flex_col()
                     .child(info_row(
                         lang.tr("应用版本", "Version"),
-                        concat!(env!("CARGO_PKG_VERSION")," · ", env!("SAKER_REV")," · ",env!("SAKER_TARGET")),
+                        concat!(
+                            env!("CARGO_PKG_VERSION"),
+                            " · ",
+                            env!("SAKER_REV"),
+                            " · ",
+                            env!("SAKER_TARGET")
+                        ),
                     ))
                     .child(div().h(px(1.0)).mx(px(12.0)).bg(rgba(0xFFFF_FF0B)))
                     .child(info_row(
@@ -1776,52 +1779,81 @@ impl PlayerView {
                         "GPL-3.0 · Rust 2024 Edition",
                     )),
             )
-            // Footer Actions: Copy Diagnostic Version Info | GitHub & Releases
+            // Footer Actions: Zero-Telemetry Diagnostics + Minimal Copy Version | GitHub / Discussions / Issues / Releases
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .id("copy-about-info-btn")
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .h(px(30.0))
-                            .rounded(px(7.0))
-                            .bg(rgba(0xFFFF_FF12))
-                            .hover(|s| s.bg(rgba(0xFFFF_FF20)))
                             .flex()
                             .items_center()
-                            .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    let summary = format!(
-                                        "Saker v{APP_VERSION} (x86_64-pc-windows, Rust 2024, GPUI 0.2.2, libmpv vo=gpu-next d3d11va, WASAPI)"
-                                    );
-                                    cx.write_to_clipboard(ClipboardItem::new_string(summary));
-                                    let msg = this.config.lang().tr(
-                                        "已复制版本信息到剪贴板",
-                                        "Copied version info to clipboard",
-                                    );
-                                    this.show_osd(icons::CHECK, msg, cx);
-                                    cx.stop_propagation();
-                                }),
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id("open-diagnostics-from-about-btn")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xFFB5_4718))
+                                    .border_1()
+                                    .border_color(rgba(0xFFB5_4744))
+                                    .hover(|s| s.bg(rgba(0xFFB5_4728)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_diagnostics_modal(window, cx);
+                                    }))
+                                    .child(icon(icons::ACTIVITY, 12.0, rgb(ACCENT_AMBER)))
+                                    .child(lang.tr("诊断与反馈…", "Diagnostics…")),
                             )
-                            .child(lang.tr("复制版本信息", "Copy Version Info")),
+                            .child(
+                                div()
+                                    .id("copy-about-info-btn")
+                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xFFFF_FF12))
+                                    .hover(|s| s.bg(rgba(0xFFFF_FF20)))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let summary = format!(
+                                            "Saker v{APP_VERSION} ({} · {})",
+                                            crate::diagnostics::BUILD_GIT_REV,
+                                            crate::diagnostics::BUILD_TARGET,
+                                        );
+                                        cx.write_to_clipboard(ClipboardItem::new_string(summary));
+                                        let msg = this.config.lang().tr(
+                                            "已复制版本信息到剪贴板",
+                                            "Copied version info to clipboard",
+                                        );
+                                        this.show_osd(icons::CHECK, msg, cx);
+                                    }))
+                                    .child(lang.tr("复制版本", "Copy Version")),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .child(
                                 div()
                                     .id("open-github-btn")
                                     .cursor_pointer()
-                                    .px(px(12.0))
+                                    .px(px(8.5))
                                     .h(px(30.0))
                                     .rounded(px(7.0))
                                     .bg(rgba(0xFFFF_FF10))
@@ -1830,17 +1862,52 @@ impl PlayerView {
                                     .items_center()
                                     .text_xs()
                                     .text_color(rgb(TEXT_SECONDARY))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    .on_click(|_, _, _| {
                                         open_external_url(REPO_HOME_URL);
-                                        cx.stop_propagation();
                                     })
                                     .child("GitHub"),
                             )
                             .child(
                                 div()
+                                    .id("open-discussions-btn")
+                                    .cursor_pointer()
+                                    .px(px(8.5))
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xFFFF_FF10))
+                                    .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_click(|_, _, _| {
+                                        open_external_url(DISCUSSIONS_PAGE_URL);
+                                    })
+                                    .child(lang.tr("社区讨论", "Discussions")),
+                            )
+                            .child(
+                                div()
+                                    .id("open-issues-btn")
+                                    .cursor_pointer()
+                                    .px(px(8.5))
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0xFFFF_FF10))
+                                    .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_click(|_, _, _| {
+                                        open_external_url(ISSUES_PAGE_URL);
+                                    })
+                                    .child("Issues"),
+                            )
+                            .child(
+                                div()
                                     .id("open-releases-btn")
                                     .cursor_pointer()
-                                    .px(px(12.0))
+                                    .px(px(8.5))
                                     .h(px(30.0))
                                     .rounded(px(7.0))
                                     .bg(rgba(0xFFFF_FF14))
@@ -1849,11 +1916,10 @@ impl PlayerView {
                                     .items_center()
                                     .text_xs()
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    .on_click(|_, _, _| {
                                         open_external_url(RELEASES_PAGE_URL);
-                                        cx.stop_propagation();
                                     })
-                                    .child(lang.tr("发行说明", "Release Notes")),
+                                    .child(lang.tr("发行说明", "Releases")),
                             ),
                     ),
             )

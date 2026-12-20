@@ -7,7 +7,7 @@
 **Disappear into the film. Hear everything.**  
 Open-source Rust media player for 8K HDR cinema and lossless audio.
 
-**Windows** (this branch) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [Releases](https://github.com/dyucode/Saker/releases) · [Roadmap](docs/ROADMAP.md)
+**Windows** (this branch) · [Linux · Jetson](https://github.com/dyucode/Saker/tree/linux) · [macOS](https://github.com/dyucode/Saker/tree/macos-native) · [Releases](https://github.com/dyucode/Saker/releases) · [Discussions](https://github.com/dyucode/Saker/discussions) · [Roadmap](docs/ROADMAP.md)
 
 <br/>
 
@@ -101,7 +101,7 @@ Each edition is written natively for its operating system's windowing toolkit, a
 | Package | Best For | Link |
 | :--- | :--- | :--- |
 | **Microsoft Store** | One-click install, sandboxed MSIX & automatic updates | [Get Saker on Microsoft Store](https://apps.microsoft.com/detail/9nh790wzfmj3) |
-| **Desktop Installer & Portable** | Direct `.exe` setup, portable `.zip` & SHA-256 checksums | [Latest Windows Release](https://github.com/dyucode/Saker/releases/latest) |
+| **Desktop Installer & Portable** | Direct `x64` & native `ARM64` `.exe` setup, portable `.zip` & SHA-256 checksums | [Latest Windows Release](https://github.com/dyucode/Saker/releases/latest) |
 
 ### Linux · NVIDIA Jetson (ARM64)
 
@@ -133,6 +133,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [PLAYBACK-QA.md](docs/PLAYBACK-QA.md)
 
 <div align="center">
 
-[Report a Bug](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml) · [Request a Feature](https://github.com/dyucode/Saker/issues/new?template=feature_request.yml) · [Showcase Credits](docs/SHOWCASE_CREDITS.md) · [Privacy Policy](docs/PRIVACY_POLICY.md) · [GPL-3.0 License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+[Discussions](https://github.com/dyucode/Saker/discussions) · [Report a Bug](https://github.com/dyucode/Saker/issues/new?template=bug_report.yml) · [Request a Feature](https://github.com/dyucode/Saker/issues/new?template=feature_request.yml) · [Showcase Credits](docs/SHOWCASE_CREDITS.md) · [Privacy Policy](docs/PRIVACY_POLICY.md) · [GPL-3.0 License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
 </div>

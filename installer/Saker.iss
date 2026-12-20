@@ -1,6 +1,6 @@
 #define MyAppName "Saker"
 #ifndef MyAppVersion
-#define MyAppVersion "1.5.2"
+#define MyAppVersion "1.5.3"
 #endif
 #ifndef MyAppArch
 #define MyAppArch "x64"
@@ -59,7 +59,7 @@ Name: "associate"; Description: "Register Saker as a Windows Default Video Playe
 
 [Files]
 Source: "{#ReleaseDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\native\win-x64\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\native\win-{#MyAppArch}\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 

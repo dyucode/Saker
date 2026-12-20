@@ -43,6 +43,16 @@ jobs:
       - name: Real-Media Headless E2E Verification (Synthetic MP4 + SRT + 96kHz FLAC)
         shell: pwsh
         run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress | Out-Host
+            if ($env:ChocolateyInstall) {
+              $chocoBin = Join-Path $env:ChocolateyInstall "bin"
+              if (Test-Path $chocoBin) { $env:PATH = "$chocoBin;$env:PATH" }
+            }
+          }
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            throw "ffmpeg installation failed on windows-latest runner"
+          }
           $e2eDir = Join-Path $env:RUNNER_TEMP "saker-e2e"
           New-Item -ItemType Directory -Force -Path $e2eDir | Out-Null
           ffmpeg -y -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 1 -c:v libx264 -pix_fmt yuv420p -c:a aac (Join-Path $e2eDir "sample.mp4") -loglevel error

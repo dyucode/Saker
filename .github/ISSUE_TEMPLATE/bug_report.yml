@@ -5,7 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please remove personal file paths and private server addresses before submitting.
+        **Tip:** In Saker `v1.5.3+`, open **Right-Click -> Report Playback Issue…** (or **Settings -> About -> Diagnostics…**) to preview a 100% local, zero-telemetry allowlisted snapshot and auto-fill the fields below.
+        **Privacy Reminder:** Please always review your report and remove any personal file paths, filenames, or private server addresses before submitting—especially if pasting logs from external tools.
   - type: textarea
     id: what-happened
     attributes:
@@ -23,12 +24,12 @@ body:
   - type: input
     id: env
     attributes:
-      label: Saker version and OS
-      placeholder: "e.g. Saker 1.5.1, macOS 15 on M2 Pro / Windows 11 x64"
+      label: Saker version, OS, and GPU
+      placeholder: "e.g. Saker v1.5.3 · Windows 11 (Build 26100 · x86_64) · NVIDIA GeForce RTX 4070 / macOS 15 on M3"
     validations:
       required: true
   - type: textarea
     id: media
     attributes:
-      label: Playback details
-      description: Container, video/audio codec, resolution, local vs NAS/SMB, output device.
+      label: Playback & diagnostic snapshot
+      description: Paste Saker's sanitized diagnostic snapshot (or container, video/audio codec, resolution, local vs NAS/SMB, output mode).

@@ -365,6 +365,315 @@ impl PlayerView {
             )
     }
 
+    pub(super) fn render_diagnostics_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.config.lang();
+        let vp = window.viewport_size();
+        let win_h = f32::from(vp.height);
+        let preview_max_h = (win_h - 220.0).clamp(88.0, 320.0);
+
+        let fallback_owned;
+        let report = if let Some(ref cached) = self.cached_diagnostics {
+            cached
+        } else {
+            fallback_owned = self.build_current_diagnostics(window);
+            &fallback_owned
+        };
+
+        let clip_for_copy = report.clipboard_markdown.clone();
+        let clip_for_issue = report.clipboard_markdown.clone();
+        let issue_url = report.prefilled_issue_url.clone();
+        let issue_url_mode = report.issue_url_mode;
+        let preview_lines: Vec<String> = report
+            .plain_preview
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+
+        div()
+            .id("diagnostics-modal-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(36.0))
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .bg(rgba(0x0406_0AC8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_diagnostics_modal(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("diagnostics-modal-card")
+                    .w(px(600.0))
+                    .max_w(gpui::relative(0.95))
+                    .max_h(gpui::relative(0.95))
+                    .overflow_y_scroll()
+                    .p(px(18.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(SURFACE_OBSIDIAN))
+                    .border_1()
+                    .border_color(rgb(BORDER_HAIRLINE))
+                    .shadow(elevated_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap(px(11.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(icons::ACTIVITY, 15.0, rgb(ACCENT_AMBER)))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(lang.tr(
+                                                "零遥测脱敏诊断与反馈",
+                                                "Zero-Telemetry Diagnostics & Feedback",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("refresh-diagnostics-btn")
+                                            .cursor_pointer()
+                                            .h(px(26.0))
+                                            .px(px(9.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgba(0xFFFF_FF10))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF1E)))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.refresh_diagnostics_modal(window, cx);
+                                            }))
+                                            .child(lang.tr("刷新快照", "Refresh")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("close-diagnostics-modal-btn")
+                                            .cursor_pointer()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .hover(|st| st.bg(rgba(0xFFFF_FF18)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_diagnostics_modal(cx);
+                                            }))
+                                            .child(icon(icons::CLOSE, 12.0, rgb(TEXT_MUTED))),
+                                    ),
+                            ),
+                    )
+                    // Zero-Telemetry Privacy Guarantee & User Review Callout
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(rgba(0xFFB5_4710))
+                            .border_1()
+                            .border_color(rgba(0xFFB5_4736))
+                            .text_size(px(11.5))
+                            .line_height(px(16.5))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(lang.tr(
+                                "零遥测承诺：Saker 绝不后台联网上传数据。下方为即将导出的完整 12 项白名单摘要（不含任何文件名、路径、IP、账号或设备昵称），请审阅确认后再复制或提交。",
+                                "Zero-Telemetry Guarantee: Saker never sends background data. Below is the exact, untruncated 12-line allowlisted snapshot (zero filenames, paths, IPs, credentials, or device nicknames). Please review before copying or sharing.",
+                            )),
+                    )
+                    // Complete, untruncated, wrapped, vertically scrollable 1:1 preview box
+                    .child(
+                        div()
+                            .id("diagnostics-preview-scroll")
+                            .max_h(px(preview_max_h))
+                            .overflow_y_scroll()
+                            .px(px(13.0))
+                            .py(px(10.0))
+                            .rounded(px(9.0))
+                            .bg(rgb(CANVAS_VOID))
+                            .border_1()
+                            .border_color(rgba(0xFFFF_FF14))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .children(preview_lines.into_iter().map(|line| {
+                                let (head, rest) = line
+                                    .split_once(':')
+                                    .map_or(("", line.as_str()), |(k, v)| (k, v.trim_start()));
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(10.0))
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.5))
+                                    .child(
+                                        div()
+                                            .w(px(68.0))
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ACCENT_AMBER))
+                                            .child(SharedString::from(format!("{head}:"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(TEXT_LIST))
+                                            .child(SharedString::from(rest.to_string())),
+                                    )
+                            })),
+                    )
+                    // Footer Actions: Copy Snapshot | Open Discussions (nav-only) | Copy & Open Issue
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("diag-copy-only-btn")
+                                    .cursor_pointer()
+                                    .h(px(33.0))
+                                    .px(px(13.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgba(0xFFFF_FF12))
+                                    .hover(|s| s.bg(rgba(0xFFFF_FF20)))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            clip_for_copy.clone(),
+                                        ));
+                                        this.close_diagnostics_modal(cx);
+                                        let msg = this.config.lang().tr(
+                                            "已复制脱敏诊断快照到剪贴板",
+                                            "Copied sanitized diagnostic snapshot",
+                                        );
+                                        this.show_osd(icons::CHECK, msg, cx);
+                                    }))
+                                    .child(lang.tr("仅复制快照 (Ctrl+C)", "Copy Snapshot")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("diag-open-discussions-btn")
+                                            .cursor_pointer()
+                                            .h(px(33.0))
+                                            .px(px(13.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgba(0xFFFF_FF10))
+                                            .hover(|s| s.bg(rgba(0xFFFF_FF1E)))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.5))
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                open_external_url(DISCUSSIONS_PAGE_URL);
+                                                this.close_diagnostics_modal(cx);
+                                            }))
+                                            .child(lang.tr(
+                                                "打开社区讨论",
+                                                "Open Discussions",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("diag-open-issue-btn")
+                                            .cursor_pointer()
+                                            .h(px(33.0))
+                                            .px(px(15.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(ACCENT_AMBER))
+                                            .hover(|s| s.opacity(0.9))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ACCENT_INK))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    clip_for_issue.clone(),
+                                                ));
+                                                open_external_url(&issue_url);
+                                                this.close_diagnostics_modal(cx);
+                                                let msg = match issue_url_mode {
+                                                    crate::diagnostics::IssueUrlPrefillMode::FullEnvAndMedia => this
+                                                        .config
+                                                        .lang()
+                                                        .tr(
+                                                            "已复制快照并在浏览器预填 GitHub Issue",
+                                                            "Copied snapshot & opened pre-filled GitHub Issue",
+                                                        ),
+                                                    crate::diagnostics::IssueUrlPrefillMode::EnvOnlyPasteMedia => this
+                                                        .config
+                                                        .lang()
+                                                        .tr(
+                                                            "已复制完整快照，请在 Issue 播放详情框按 Ctrl+V 粘贴",
+                                                            "Copied snapshot—paste into Playback details with Ctrl+V",
+                                                        ),
+                                                    crate::diagnostics::IssueUrlPrefillMode::TemplateOnlyPasteBoth => this
+                                                        .config
+                                                        .lang()
+                                                        .tr(
+                                                            "已复制完整快照，请在 Issue 页按 Ctrl+V 粘贴并填写版本环境",
+                                                            "Copied snapshot—paste into Playback details & fill Version/OS",
+                                                        ),
+                                                };
+                                                this.show_osd(icons::CHECK, msg, cx);
+                                            }))
+                                            .child(lang.tr(
+                                                "复制并新建 Issue",
+                                                "Copy & Open Issue",
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     // =========================================================================
     // Stage 3: Pure-Rust DirectWrite Crisp Vector Subtitle Overlay (`0` extra GPU passes!)
     // =========================================================================

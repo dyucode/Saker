@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_HOME_URL: &str = "https://github.com/dyucode/Saker";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/dyucode/Saker/releases";
+pub const DISCUSSIONS_PAGE_URL: &str = "https://github.com/dyucode/Saker/discussions";
+pub const ISSUES_PAGE_URL: &str = "https://github.com/dyucode/Saker/issues";
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/dyucode/Saker/releases/latest";

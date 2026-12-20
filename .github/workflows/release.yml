@@ -1,4 +1,4 @@
-name: Release Saker (Windows x64)
+name: Release Saker (Windows x64 & ARM64)
 
 on:
   push:
@@ -10,17 +10,20 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 1.5.2)'
+        description: 'Release version (e.g. 1.5.3)'
         required: true
-        default: '1.5.2'
+        default: '1.5.3'
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release-x64:
-    name: Build & Publish Windows x64 Release
+  build-x64:
+    name: Build Windows x64 Installer & Portable
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -64,47 +67,184 @@ jobs:
         shell: pwsh
         run: .\scripts\build-installer.ps1 -Version "${{ steps.ver.outputs.version }}" -Arch x64
 
-      - name: Generate SHA256SUMS.txt (Windows x64)
+      - name: Upload Windows x64 Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-win-x64
+          path: |
+            dist/Saker-Setup-${{ steps.ver.outputs.version }}-x64.exe
+            dist/Saker-Portable-${{ steps.ver.outputs.version }}-x64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  build-arm64:
+    name: Build Windows 11 ARM64 Native Binary & Portable
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine Version
+        id: ver
         shell: pwsh
         run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ github.event.inputs.version }}"
+          } else {
+            $v = "${{ github.ref_name }}".TrimStart('v')
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Rust stable (native aarch64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: ARM64 NEON strict static analysis & unit tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --test-threads=1
+
+      - name: Build Native Windows ARM64 Binary & Portable ZIP
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
           $v = "${{ steps.ver.outputs.version }}"
+          ./scripts/fetch-libmpv.ps1 -Arch arm64
+          $fxc = ./scripts/ensure-fxc.ps1
+          $env:GPUI_FXC_PATH = $fxc
+          cargo build --release --target aarch64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path dist/stage-arm64 | Out-Null
+          Copy-Item target/aarch64-pc-windows-msvc/release/saker.exe dist/stage-arm64/saker.exe -Force
+          Copy-Item native/win-arm64/libmpv-2.dll dist/stage-arm64/libmpv-2.dll -Force
+          Copy-Item LICENSE dist/stage-arm64/LICENSE -Force
+          Copy-Item THIRD_PARTY_NOTICES.md dist/stage-arm64/THIRD_PARTY_NOTICES.md -Force
+          Copy-Item README.md dist/stage-arm64/README.md -Force
+          Compress-Archive -Path dist/stage-arm64/* -DestinationPath "dist/Saker-Portable-$v-arm64.zip" -CompressionLevel Optimal -Force
+
+      - name: Upload Windows ARM64 Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-win-arm64
+          path: |
+            dist/Saker-Portable-${{ steps.ver.outputs.version }}-arm64.zip
+            target/aarch64-pc-windows-msvc/release/saker.exe
+            native/win-arm64/libmpv-2.dll
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Package ARM64 Installer & Publish GitHub Release
+    needs: [build-x64, build-arm64]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download x64 Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-win-x64
+          path: dist-in/x64
+
+      - name: Download ARM64 Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-win-arm64
+          path: dist-in/arm64
+
+      - name: Assemble x64 + ARM64 Installers & Unified SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $v = "${{ needs.build-x64.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path native/win-arm64 | Out-Null
+
+          Copy-Item "dist-in/x64/dist/Saker-Setup-$v-x64.exe" "dist/Saker-Setup-$v-x64.exe" -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path "dist/Saker-Setup-$v-x64.exe")) {
+            Get-ChildItem -Path dist-in/x64 -Recurse -File | Copy-Item -Destination dist -Force
+          } else {
+            Copy-Item "dist-in/x64/dist/Saker-Portable-$v-x64.zip" "dist/Saker-Portable-$v-x64.zip" -Force
+          }
+
+          $armZip = Get-ChildItem -Path dist-in/arm64 -Recurse -Filter "Saker-Portable-$v-arm64.zip" | Select-Object -First 1 -ExpandProperty FullName
+          $armExe = Get-ChildItem -Path dist-in/arm64 -Recurse -Filter "saker.exe" | Select-Object -First 1 -ExpandProperty FullName
+          $armDll = Get-ChildItem -Path dist-in/arm64 -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1 -ExpandProperty FullName
+
+          Copy-Item $armZip "dist/Saker-Portable-$v-arm64.zip" -Force
+          Copy-Item $armDll "native/win-arm64/libmpv-2.dll" -Force
+          $armRelDir = Split-Path -Parent $armExe
+
+          $isccCandidates = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 7\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $setup = Join-Path $env:TEMP "innosetup-7.1.1-x64.exe"
+            $dir = "$env:LOCALAPPDATA\Programs\Inno Setup 7"
+            curl.exe -L -sS -o $setup "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
+            Start-Process -FilePath $setup -ArgumentList "/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`"" -Wait
+            $iscc = Join-Path $dir "ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$v" "/DMyAppArch=arm64" "/DReleaseDir=$armRelDir" "installer\Saker.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 ISCC installer compilation failed." }
+
           $files = @(
             "dist/Saker-Setup-$v-x64.exe",
-            "dist/Saker-Portable-$v-x64.zip"
-          ) | Where-Object { Test-Path $_ }
+            "dist/Saker-Portable-$v-x64.zip",
+            "dist/Saker-Setup-$v-arm64.exe",
+            "dist/Saker-Portable-$v-arm64.zip"
+          )
+          foreach ($req in $files) {
+            if (-not (Test-Path $req)) { throw "Missing expected release artifact: $req" }
+          }
           $lines = foreach ($f in $files) {
             $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $(Split-Path -Leaf $f)"
           }
           [System.IO.File]::WriteAllLines("dist/SHA256SUMS.txt", $lines, (New-Object System.Text.UTF8Encoding($false)))
+          Get-Content "dist/SHA256SUMS.txt" | Out-Host
 
-      - name: Publish GitHub Release (Windows x64)
+      - name: Publish GitHub Release (Windows x64 & ARM64)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: Saker ${{ steps.ver.outputs.version }} for Windows
+          tag_name: ${{ needs.build-x64.outputs.tag }}
+          name: Saker ${{ needs.build-x64.outputs.version }} for Windows (x64 & ARM64)
           draft: false
           prerelease: false
           make_latest: true
           overwrite_files: true
           generate_release_notes: false
           body: |
-            ## Highlights · Saker v${{ steps.ver.outputs.version }} for Windows (Stable Release)
+            ## Highlights · Saker v${{ needs.build-x64.outputs.version }} for Windows (Stable Release · x64 & ARM64)
 
-            - **Direct On-Canvas Subtitle Editor & Pixel-Centered Guide Frame**: Move and resize subtitles directly on the video canvas with a dynamic line-aware guide frame centered on the live subtitle block (`< 0.5 px` baseline accuracy across `.srt` and `.ass`), `±2%` magnetic `2.39:1` black-bar snapping with a golden alignment hairline, 4 draggable corner resize handles + `Alt + Scroll Wheel` scaling (`0.45×–2.00×`), and a live WYSIWYG centered preview when paused on silent frames.
-            - **4 Calibrated Cinema & HDR Subtitle Styles + Bold Typography (`B`)**: Instant switching between **Cinema White** (`#F8FAFC`), **HDR Soft** (`#CFD6E0`, ~78% luminance for 1000-nit HDR displays), **Cinema Gold** (`#FDE047`), and **Glass Box** across both `libmpv` and Pure-Rust DirectWrite GPUI subtitles, plus 5-step subtitle timing adjustment (`-0.5s` / `-0.1s` / `Reset` / `+0.1s` / `+0.5s`) and a streamlined offline-first subtitle workflow.
-            - **Decoupled Zero-Lock Media & UI Architecture (`0 Hz` Idle UI)**: Hardware Direct3D 11 + DirectComposition video presentation (`0.85%` CPU on 8K60 10-bit HEVC), asynchronous non-blocking engine property dispatch, background Blu-ray chapter & NAS `.cue` loading, and `< 0.25%` idle UI CPU once controls fade out.
-            - **Audiophile Multi-Rate WASAPI Exclusive & 64-Bit 10-Band Parametric EQ**: Dedicated Rust audio engine for `FLAC`, `ALAC`, `WAV`, `AIFF`, `DSD64/128/256`, and `.cue` sheets with ultrasonic-preserving sample-rate negotiation, manual 10-band biquad PEQ + Harman Reference + `AutoEQ` / `EqualizerAPO` `.txt` import, 32-tap Kaiser-Sinc resampler, Bauer Headphone Crossfeed (`700 Hz / 4.5 dB`), ReplayGain 2.0, and synced bilingual `.lrc` lyrics.
-            - **Cross-Episode Smart Series Memory & Universal `x86-64` Compatibility**: Remembers confirmed audio language, Simplified/Traditional subtitle variant, and timing offset across episodes (`S01E01` → `S01E02`) while filtering commentary tracks; compiled on a universal `x86-64` baseline with runtime AVX2/FMA SIMD dispatch and automatic `libmpv` fallback for legacy containers (`RMVB`, `WMV`, `FLV`, `AVI`).
+            - **Zero-Telemetry, Closed-Vocabulary 1-Click Diagnostics & Feedback**: Preview a 100% locally generated, frozen 12-line diagnostic snapshot (**Right-Click → Report Playback Issue…**, **`Stats for Nerds` → `[Report]`**, **Settings → About → Diagnostics…**, or inline playback alert banners) before copying or pre-filling a GitHub Issue. Strictly allowlisted static vocabulary guarantees zero filenames, paths, drive letters, NAS IPs, credentials, or Bluetooth/USB device nicknames ever leave your machine.
+            - **Native Windows 11 ARM64 + Universal `x86-64` Packages**: First-class native ARM64 installer and portable builds (`aarch64-pc-windows-msvc` with ARM NEON SIMD) alongside universal `x86-64` packages with runtime AVX2/FMA dispatch.
+            - **Direct On-Canvas Subtitle Editor & Pixel-Centered Guide Frame**: Move and resize subtitles directly on the video canvas with a line-aware guide frame centered on the live subtitle block (`< 0.5 px` baseline parity across `.srt` and `.ass`), `±2%` magnetic `2.39:1` black-bar snapping, 4 corner resize handles + `Alt + Scroll Wheel` scaling (`0.45×–2.00×`), and 4 calibrated Cinema/HDR styles (**White**, **HDR Soft**, **Gold**, **Glass Box**) + **Bold**.
+            - **Decoupled Zero-Lock Media & UI Architecture (`0 Hz` Idle UI)**: Hardware Direct3D 11 + DirectComposition video presentation (`0.85%` CPU on 8K60 10-bit HEVC), `< 0.25%` idle UI CPU once controls fade out, and automatic `libmpv` compatibility fallback for legacy containers (`RMVB`, `WMV`, `FLV`, `AVI`).
+            - **Audiophile Multi-Rate WASAPI Exclusive & 64-Bit 10-Band Parametric EQ**: Dedicated Rust audio engine for `FLAC`, `ALAC`, `WAV`, `AIFF`, `DSD64/128/256`, and `.cue` sheets with ultrasonic-preserving sample-rate negotiation, manual 10-band biquad PEQ + Harman Reference + `AutoEQ` / `EqualizerAPO` `.txt` import, 32-tap Kaiser-Sinc resampler, Bauer Headphone Crossfeed, ReplayGain 2.0, and synced bilingual `.lrc` lyrics.
 
-            ## Downloads (Windows x64)
+            ## Downloads (Windows x64 & Windows 11 ARM64)
 
             | Package | Architecture | Use Case |
             | :--- | :---: | :--- |
-            | `Saker-Setup-${{ steps.ver.outputs.version }}-x64.exe` | **Windows x64** | Standard Desktop Installer & In-App Auto-Updater (Recommended) |
-            | `Saker-Portable-${{ steps.ver.outputs.version }}-x64.zip` | **Windows x64** | Zero-registry portable archive |
-            | `SHA256SUMS.txt` | Windows x64 | Cryptographic SHA-256 checksums |
+            | `Saker-Setup-${{ needs.build-x64.outputs.version }}-x64.exe` | **Windows x64** | Standard Desktop Installer & In-App Auto-Updater (Recommended) |
+            | `Saker-Portable-${{ needs.build-x64.outputs.version }}-x64.zip` | **Windows x64** | Zero-registry portable archive |
+            | `Saker-Setup-${{ needs.build-x64.outputs.version }}-arm64.exe` | **Windows 11 ARM64** | Native Snapdragon X / Surface ARM64 Desktop Installer |
+            | `Saker-Portable-${{ needs.build-x64.outputs.version }}-arm64.zip` | **Windows 11 ARM64** | Native ARM64 zero-registry portable archive |
+            | `SHA256SUMS.txt` | x64 & ARM64 | Cryptographic SHA-256 checksums |
           files: |
-            dist/Saker-Setup-${{ steps.ver.outputs.version }}-x64.exe
-            dist/Saker-Portable-${{ steps.ver.outputs.version }}-x64.zip
+            dist/Saker-Setup-${{ needs.build-x64.outputs.version }}-x64.exe
+            dist/Saker-Portable-${{ needs.build-x64.outputs.version }}-x64.zip
+            dist/Saker-Setup-${{ needs.build-x64.outputs.version }}-arm64.exe
+            dist/Saker-Portable-${{ needs.build-x64.outputs.version }}-arm64.zip
             dist/SHA256SUMS.txt
