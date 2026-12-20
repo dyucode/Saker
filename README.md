@@ -62,7 +62,7 @@ Saker treats player controls as a guest. Its floating `560px` capsule (`#0E121BC
 <img src="assets/readme/showcase-subtitles-continuity.gif" alt="Saker 2.39:1 Black-Bar Auto-Fit Subtitles, direct on-frame dragging, and S01E01 to S01E02 Series Memory" width="100%">
 
 - **2.39:1 black-bar auto-fit.** Automatically scales and positions text (`SRT`, `ASS`) and bitmap (Blu-ray `PGS`) subtitles to fit the lower letterbox bar rather than overlapping the image.
-- **Direct on-frame positioning.** Drag subtitles vertically right on the video (`Alt + Drag`) and switch among calibrated cinema text tones during playback.
+- **Direct on-frame subtitle editor.** Drag subtitles vertically right on the video canvas with a pixel-centered guide frame and `±2%` magnetic black-bar snapping, resize `0.45×–2.00×` via 4 corner handles or `Alt + Scroll Wheel`, and switch live among 4 calibrated cinema & HDR styles (`White`, `HDR Soft`, `Gold`, `Glass Box`) plus `Bold` typography.
 - **Cross-episode track memory.** Advancing from `S01E01` to `S01E02` carries over your selected audio language, Simplified/Traditional Chinese subtitle variant, and timing offset — even across reordered stream IDs — while filtering recognized commentary and audio-description tracks.
 
 ---

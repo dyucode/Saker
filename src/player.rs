@@ -50,6 +50,7 @@ const OBS_TRACK_LIST_COUNT: u64 = 22;
 const OBS_CHAPTER_LIST_COUNT: u64 = 23;
 const OBS_AID: u64 = 24;
 const OBS_SID: u64 = 25;
+const OBS_SUB_TEXT: u64 = 26;
 
 #[derive(Default)]
 struct TrackChapterCache {
@@ -91,6 +92,10 @@ pub struct HotPlaybackState {
     pub audio_samplerate: AtomicU32,
     pub current_chapter: AtomicI64,
     pub sub_delay_ms: AtomicI64,
+    pub sub_active_lines: AtomicU32,
+    pub sub_recent_lines: AtomicU32,
+    pub sub_style_custom: AtomicBool,
+    pub sub_bold_on: AtomicBool,
     pub audio_delay_ms: AtomicI64,
     pub aspect_mode: AtomicU32,
     pub rotation_quadrant: AtomicU32,
@@ -129,6 +134,10 @@ impl HotPlaybackState {
             audio_samplerate: AtomicU32::new(0),
             current_chapter: AtomicI64::new(-1),
             sub_delay_ms: AtomicI64::new(0),
+            sub_active_lines: AtomicU32::new(0),
+            sub_recent_lines: AtomicU32::new(0),
+            sub_style_custom: AtomicBool::new(cfg.sub_style_preset != 0),
+            sub_bold_on: AtomicBool::new(cfg.sub_bold),
             audio_delay_ms: AtomicI64::new(0),
             aspect_mode: AtomicU32::new(0),
             rotation_quadrant: AtomicU32::new(0),
@@ -1158,6 +1167,8 @@ impl MpvEngine {
             lib.set_option_cstr(handle, c"hr-seek-framedrop", c"yes");
             lib.set_option_cstr(handle, c"audio-pitch-correction", c"yes");
             lib.set_option_cstr(handle, c"sub-auto", c"fuzzy");
+            lib.set_option_cstr(handle, c"sub-codepage", c"auto");
+            lib.set_option_cstr(handle, c"sub-fix-timing", c"yes");
             lib.set_option_cstr(
                 handle,
                 c"sub-file-paths",
@@ -1169,19 +1180,29 @@ impl MpvEngine {
             lib.set_option(handle, "sub-scale", &sub_scale_s);
             lib.set_option_cstr(handle, c"sub-use-margins", c"yes");
             lib.set_option_cstr(handle, c"sub-ass-force-margins", c"yes");
-            let sub_pos_s = format!("{}", cfg.sub_pos.clamp(50, 135));
-            lib.set_option(handle, "sub-pos", &sub_pos_s);
-            let sub_col = if cfg.sub_color.trim().is_empty() {
-                crate::storage::DEFAULT_SUB_COLOR
+            let ass_ov = if cfg.sub_style_preset != 0 || cfg.sub_bold {
+                c"force"
             } else {
-                cfg.sub_color.trim()
+                c"yes"
             };
-            lib.set_option(handle, "sub-color", sub_col);
-            lib.set_option_cstr(handle, c"sub-back-color", c"#00000000");
-            lib.set_option_cstr(handle, c"sub-border-color", c"#D8000000");
-            lib.set_option_cstr(handle, c"sub-border-size", c"2.0");
-            lib.set_option_cstr(handle, c"sub-shadow-offset", c"1.5");
-            lib.set_option_cstr(handle, c"sub-shadow-color", c"#99000000");
+            lib.set_option_cstr(handle, c"sub-ass-override", ass_ov);
+            lib.set_option_cstr(handle, c"sub-ass-style-overrides", c"MarginV=10");
+            let sub_pos_s = format!("{}", cfg.sub_pos.clamp(20, 100));
+            lib.set_option(handle, "sub-pos", &sub_pos_s);
+            let sub_spec = crate::storage::subtitle_style_spec(cfg.sub_style_preset);
+            lib.set_option(handle, "sub-color", sub_spec.mpv_color);
+            lib.set_option(handle, "sub-back-color", sub_spec.mpv_back_color);
+            lib.set_option(handle, "sub-border-color", sub_spec.mpv_border_color);
+            let border_s = format!("{:.1}", sub_spec.mpv_border_size);
+            lib.set_option(handle, "sub-border-size", &border_s);
+            let shadow_s = format!("{:.1}", sub_spec.mpv_shadow_offset);
+            lib.set_option(handle, "sub-shadow-offset", &shadow_s);
+            lib.set_option(handle, "sub-shadow-color", sub_spec.mpv_shadow_color);
+            lib.set_option_cstr(
+                handle,
+                c"sub-bold",
+                if cfg.sub_bold { c"yes" } else { c"no" },
+            );
             lib.set_option_cstr(handle, c"sub-margin-y", c"8");
             lib.set_option_cstr(handle, c"slang", c"zh,zh-CN,chi,zho,chs,sc,en");
             lib.set_option_cstr(handle, c"alang", c"zh,zh-CN,chi,zho,jpn,ja,en");
@@ -1243,6 +1264,7 @@ impl MpvEngine {
             );
             lib.observe(handle, OBS_EOF_REACHED, c"eof-reached", MPV_FORMAT_FLAG);
             lib.observe(handle, OBS_CURRENT_AO, c"current-ao", MPV_FORMAT_STRING);
+            lib.observe(handle, OBS_SUB_TEXT, c"sub-text", MPV_FORMAT_STRING);
             lib.observe(
                 handle,
                 OBS_AUDIO_DEVICE_LIST,
@@ -1598,6 +1620,27 @@ impl MpvEngine {
                                     if let Some(v) = unsafe { read_cstr_prop(prop.data) } {
                                         ev_cold.lock().audio_format = SharedString::from(v);
                                         ev_hot.cold_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                }
+                                (OBS_SUB_TEXT, MPV_FORMAT_STRING) => {
+                                    // SAFETY: `MPV_FORMAT_STRING` carries `*const *const c_char`.
+                                    let lines = unsafe { read_cstr_prop(prop.data) }.map_or(0_u32, |s| {
+                                        s.lines()
+                                            .filter(|l| !l.trim().is_empty())
+                                            .count()
+                                            .min(4) as u32
+                                    });
+                                    let prev = ev_hot.sub_active_lines.swap(lines, Ordering::AcqRel);
+                                    if lines > 0 {
+                                        ev_hot.sub_recent_lines.store(lines, Ordering::Release);
+                                    }
+                                    if prev != lines {
+                                        let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
+                                    }
+                                }
+                                (OBS_SUB_TEXT, _) => {
+                                    if ev_hot.sub_active_lines.swap(0, Ordering::AcqRel) != 0 {
+                                        let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                                     }
                                 }
                                 (OBS_CURRENT_AO, MPV_FORMAT_STRING) => {
@@ -1997,18 +2040,33 @@ impl MpvEngine {
         unsafe { self.lib.set_prop_string_async(self.handle.0, c"sid", &val) };
     }
 
-    /// Dynamically lifts subtitles above the floating Video OSC when chrome is visible.
+    /// Dynamically lifts subtitles above the floating Video OSC when chrome is visible,
+    /// keeping `.ass` `MarginV` aligned to the exact same vertical baseline as `.srt` text.
     pub fn set_sub_margin_y(&self, margin_px: i64) {
-        // SAFETY: Valid `mpv_handle`; zero-allocation async i64 write.
+        let ass_margin_ov = if margin_px >= 80 {
+            "MarginV=88"
+        } else if margin_px >= 16 {
+            "MarginV=28"
+        } else {
+            "MarginV=10"
+        };
+        // SAFETY: Valid `mpv_handle`; zero-allocation async property writes.
         unsafe {
             self.lib
                 .set_prop_i64_async(self.handle.0, c"sub-margin-y", margin_px);
+            self.lib.set_prop_string_async(
+                self.handle.0,
+                c"sub-ass-style-overrides",
+                ass_margin_ov,
+            );
         }
     }
 
     pub fn load_file(&self, path: &str, start_secs: Option<f64>) {
         let audio_only = is_audio_path(path);
         let next_epoch = self.media_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.hot.sub_active_lines.store(0, Ordering::Release);
+        self.hot.sub_recent_lines.store(0, Ordering::Release);
         {
             let mut tc = self.track_cache.lock();
             tc.epoch = next_epoch;
@@ -2286,7 +2344,7 @@ impl MpvEngine {
     }
 
     pub fn set_sub_pos(&self, pos: i32) {
-        let clamped = i64::from(pos.clamp(50, 135));
+        let clamped = i64::from(pos.clamp(20, 135));
         // SAFETY: Valid `mpv_handle`; zero-allocation async property write (works on SRT/ASS/PGS!).
         unsafe {
             self.lib
@@ -2294,16 +2352,59 @@ impl MpvEngine {
         }
     }
 
-    pub fn set_sub_color(&self, hex: &str) {
-        let clean = if hex.trim().is_empty() {
-            crate::storage::DEFAULT_SUB_COLOR
-        } else {
-            hex.trim()
-        };
-        // SAFETY: Valid `mpv_handle`; async string write never blocks the UI thread.
+    pub fn set_sub_style_preset(&self, preset: u8) {
+        let spec = crate::storage::subtitle_style_spec(preset);
+        let is_custom = spec.index != 0;
+        self.hot
+            .sub_style_custom
+            .store(is_custom, Ordering::Release);
+        let force_ass = is_custom || self.hot.sub_bold_on.load(Ordering::Acquire);
+        // SAFETY: Valid `mpv_handle`; non-blocking async property writes never stall the GPUI thread.
         unsafe {
+            self.lib.set_prop_string_async(
+                self.handle.0,
+                c"sub-ass-override",
+                if force_ass { "force" } else { "yes" },
+            );
             self.lib
-                .set_prop_string_async(self.handle.0, c"sub-color", clean);
+                .set_prop_string_async(self.handle.0, c"sub-color", spec.mpv_color);
+            self.lib.set_prop_string_async(
+                self.handle.0,
+                c"sub-border-color",
+                spec.mpv_border_color,
+            );
+            self.lib
+                .set_prop_double_async(self.handle.0, c"sub-border-size", spec.mpv_border_size);
+            self.lib.set_prop_string_async(
+                self.handle.0,
+                c"sub-shadow-color",
+                spec.mpv_shadow_color,
+            );
+            self.lib.set_prop_double_async(
+                self.handle.0,
+                c"sub-shadow-offset",
+                spec.mpv_shadow_offset,
+            );
+            self.lib
+                .set_prop_string_async(self.handle.0, c"sub-back-color", spec.mpv_back_color);
+        }
+    }
+
+    pub fn set_sub_bold(&self, bold: bool) {
+        self.hot.sub_bold_on.store(bold, Ordering::Release);
+        let force_ass = bold || self.hot.sub_style_custom.load(Ordering::Acquire);
+        // SAFETY: Valid `mpv_handle`; non-blocking async property write.
+        unsafe {
+            self.lib.set_prop_string_async(
+                self.handle.0,
+                c"sub-ass-override",
+                if force_ass { "force" } else { "yes" },
+            );
+            self.lib.set_prop_string_async(
+                self.handle.0,
+                c"sub-bold",
+                if bold { "yes" } else { "no" },
+            );
         }
     }
 
@@ -3047,9 +3148,15 @@ impl MediaBackend {
         }
     }
 
-    pub fn set_sub_color(&self, hex: &str) {
+    pub fn set_sub_style_preset(&self, preset: u8) {
         if let Self::Mpv(e) = self {
-            e.set_sub_color(hex);
+            e.set_sub_style_preset(preset);
+        }
+    }
+
+    pub fn set_sub_bold(&self, bold: bool) {
+        if let Self::Mpv(e) = self {
+            e.set_sub_bold(bold);
         }
     }
 

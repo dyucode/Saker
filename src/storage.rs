@@ -224,9 +224,15 @@ pub struct SakerConfig {
     /// `> 100` (e.g. `108`) shifts subtitles down into the bottom black letterbox bar across
     /// both `libmpv` (SRT / ASS / PGS) and pure-Rust DirectWrite subtitles.
     pub sub_pos: i32,
-    /// Subtitle text color in `#RRGGBB` hex format (default `#FAFBFD` pure cinema white),
-    /// applied to both pure-Rust subtitles and `libmpv` (`sub-color`).
+    /// Subtitle text color in `#RRGGBB` hex format (default `#F8FAFC` pure cinema white),
+    /// synced with `sub_style_preset` across both pure-Rust subtitles and `libmpv`.
     pub sub_color: String,
+    /// macOS-parity Cinema Subtitle Style preset (`0`: Cinema White, `1`: HDR Soft, `2`: Cinema Gold, `3`: Glass Box).
+    #[serde(default)]
+    pub sub_style_preset: u8,
+    /// High-contrast bold subtitle typography toggle (`sub-bold` in `libmpv` + DirectWrite bold weight).
+    #[serde(default)]
+    pub sub_bold: bool,
     /// Audiophile `ReplayGain` loudness normalization mode (`off` / `track` / `album`, default `track`).
     pub replay_gain: crate::audio_dsp::ReplayGainMode,
     /// 10-band 64-bit Parametric EQ configuration (supports `AutoEQ` / `EqualizerAPO` `.txt` import).
@@ -270,6 +276,8 @@ impl Default for SakerConfig {
             sub_scale: 0.78,
             sub_pos: 100,
             sub_color: DEFAULT_SUB_COLOR.to_string(),
+            sub_style_preset: 0,
+            sub_bold: false,
             replay_gain: crate::audio_dsp::ReplayGainMode::Track,
             peq: crate::audio_dsp::PeqConfig::flat(),
             crossfeed: false,
@@ -281,29 +289,120 @@ impl Default for SakerConfig {
     }
 }
 
-/// Default cinema white subtitle color (`#FAFBFD`).
-pub const DEFAULT_SUB_COLOR: &str = "#FAFBFD";
+/// Default cinema white subtitle color (`#F8FAFC`).
+pub const DEFAULT_SUB_COLOR: &str = "#F8FAFC";
 
-/// Cinema-calibrated subtitle color presets `(hex, zh_label, en_label, rgb_u32)`.
-pub const SUBTITLE_COLOR_PRESETS: &[(&str, &str, &str, u32)] = &[
-    ("#FAFBFD", "纯白", "White", 0x00FA_FBFD),
-    ("#FFE066", "影院黄", "Cinema Yellow", 0x00FF_E066),
-    ("#F5EFE6", "暖米白", "Warm Cream", 0x00F5_EFE6),
-    ("#FFB547", "琥珀金", "Amber", 0x00FF_B547),
-    ("#7DD3FC", "冰川蓝", "Ice Cyan", 0x007D_D3FC),
-    ("#86EFAC", "薄荷绿", "Mint", 0x0086_EFAC),
+/// Cinema-calibrated subtitle style specification (1:1 parity with macOS `MPVEngine.subtitleStyleSpec`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubtitleStyleSpec {
+    pub index: u8,
+    pub zh_label: &'static str,
+    pub en_label: &'static str,
+    pub hex_rgb: &'static str,
+    pub rgb_u32: u32,
+    pub mpv_color: &'static str,
+    pub mpv_border_color: &'static str,
+    pub mpv_border_size: f64,
+    pub mpv_shadow_color: &'static str,
+    pub mpv_shadow_offset: f64,
+    pub mpv_back_color: &'static str,
+    pub has_glass_box: bool,
+}
+
+/// 4 Cinema & HDR calibrated subtitle style presets shared across Windows & macOS:
+/// 0: Cinema White (`#F8FAFC` optical white + crisp outline & drop shadow)
+/// 1: HDR Soft (`#CFD6E0` ~78% luminance — eye-friendly on 1000-nit HDR10 / Dolby Vision displays)
+/// 2: Cinema Gold (`#FDE047` classic 35mm theater yellow for bright outdoor scenes)
+/// 3: Glass Box (`#F8FAFC` on translucent `#0A0C12` darkroom backdrop pill, zero stroke)
+pub const SUBTITLE_STYLE_PRESETS: [SubtitleStyleSpec; 4] = [
+    SubtitleStyleSpec {
+        index: 0,
+        zh_label: "影院纯白",
+        en_label: "White",
+        hex_rgb: "#F8FAFC",
+        rgb_u32: 0x00F8_FAFC,
+        mpv_color: "#FFF8FAFC",
+        mpv_border_color: "#D8000000",
+        mpv_border_size: 2.2,
+        mpv_shadow_color: "#A8000000",
+        mpv_shadow_offset: 1.2,
+        mpv_back_color: "#00000000",
+        has_glass_box: false,
+    },
+    SubtitleStyleSpec {
+        index: 1,
+        zh_label: "HDR 柔白",
+        en_label: "HDR Soft",
+        hex_rgb: "#CFD6E0",
+        rgb_u32: 0x00CF_D6E0,
+        mpv_color: "#FFCFD6E0",
+        mpv_border_color: "#E0000000",
+        mpv_border_size: 2.0,
+        mpv_shadow_color: "#A0000000",
+        mpv_shadow_offset: 1.0,
+        mpv_back_color: "#00000000",
+        has_glass_box: false,
+    },
+    SubtitleStyleSpec {
+        index: 2,
+        zh_label: "电影暖黄",
+        en_label: "Gold",
+        hex_rgb: "#FDE047",
+        rgb_u32: 0x00FD_E047,
+        mpv_color: "#FFFDE047",
+        mpv_border_color: "#E6000000",
+        mpv_border_size: 2.4,
+        mpv_shadow_color: "#B0000000",
+        mpv_shadow_offset: 1.3,
+        mpv_back_color: "#00000000",
+        has_glass_box: false,
+    },
+    SubtitleStyleSpec {
+        index: 3,
+        zh_label: "暗房底框",
+        en_label: "Box",
+        hex_rgb: "#F8FAFC",
+        rgb_u32: 0x00F8_FAFC,
+        mpv_color: "#FFF8FAFC",
+        mpv_border_color: "#00000000",
+        mpv_border_size: 0.0,
+        mpv_shadow_color: "#00000000",
+        mpv_shadow_offset: 0.0,
+        mpv_back_color: "#8A0A0C12",
+        has_glass_box: true,
+    },
 ];
 
-/// Parses a `#RRGGBB` hex string into a `0x00RR_GGBB` color integer, falling back to pure white.
+/// Returns the clamped [`SubtitleStyleSpec`] for `preset` (`0..=3`).
+#[inline]
 #[must_use]
-pub fn parse_sub_color_rgb(hex: &str) -> u32 {
-    let trimmed = hex.trim().trim_start_matches('#');
-    if trimmed.len() == 6
-        && let Ok(v) = u32::from_str_radix(trimmed, 16)
-    {
-        return v & 0x00FF_FFFF;
+pub const fn subtitle_style_spec(preset: u8) -> SubtitleStyleSpec {
+    match preset {
+        1 => SUBTITLE_STYLE_PRESETS[1],
+        2 => SUBTITLE_STYLE_PRESETS[2],
+        3 => SUBTITLE_STYLE_PRESETS[3],
+        _ => SUBTITLE_STYLE_PRESETS[0],
     }
-    0x00FA_FBFD
+}
+
+/// Migrates legacy `sub_color` values into calibrated macOS-parity `sub_style_preset` (`0..=3`)
+/// and purges any deprecated non-cinema rainbow hex colors back to Cinema White (`#F8FAFC`).
+pub fn normalize_loaded_subtitle_style(cfg: &mut SakerConfig) {
+    if cfg.sub_style_preset == 0 {
+        if cfg.sub_color.eq_ignore_ascii_case("#CFD6E0") {
+            cfg.sub_style_preset = 1;
+        } else if cfg.sub_color.eq_ignore_ascii_case("#FDE047")
+            || cfg.sub_color.eq_ignore_ascii_case("#FFE066")
+            || cfg.sub_color.eq_ignore_ascii_case("#FFB547")
+        {
+            cfg.sub_style_preset = 2;
+        }
+    }
+    let spec = subtitle_style_spec(cfg.sub_style_preset);
+    cfg.sub_style_preset = spec.index;
+    cfg.sub_color = spec.hex_rgb.to_string();
+    cfg.sub_scale = cfg.sub_scale.clamp(0.45, 2.00);
+    cfg.sub_pos = cfg.sub_pos.clamp(20, 135);
 }
 
 /// Only persist confirmed selections. Stream indices can change on remux.
@@ -867,12 +966,14 @@ pub fn spawn_preload_startup_state() {
 
 fn load_config_from_disk() -> SakerConfig {
     let path = data_dir().join("config.json");
-    std::fs::read_to_string(&path)
+    let mut cfg = std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| {
             serde_json::from_str::<SakerConfig>(raw.trim_start_matches('\u{feff}')).ok()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    normalize_loaded_subtitle_style(&mut cfg);
+    cfg
 }
 
 #[must_use]
@@ -1396,29 +1497,61 @@ mod choice_tests {
     }
 
     #[test]
-    fn subtitle_color_and_position_config_roundtrip() -> Result<(), String> {
-        if parse_sub_color_rgb("#FFE066") != 0x00FF_E066 {
-            return Err("Failed to parse valid #FFE066 subtitle color".into());
+    fn subtitle_style_bold_and_position_config_roundtrip() -> Result<(), String> {
+        if SUBTITLE_STYLE_PRESETS.len() != 4 {
+            return Err("Expected 4 macOS-parity cinema subtitle style presets".into());
         }
-        if parse_sub_color_rgb("7dd3fc") != 0x007D_D3FC {
-            return Err("Failed to parse lowercase hex without #".into());
+        if !subtitle_style_spec(3).has_glass_box || subtitle_style_spec(99).index != 0 {
+            return Err("Subtitle style spec lookup/clamping mismatch".into());
         }
-        if parse_sub_color_rgb("invalid") != 0x00FA_FBFD {
-            return Err("Invalid subtitle color must fall back to pure white".into());
+        // Legacy v1.5.x Cinema Yellow (#FFE066) and #FDE047 migrate cleanly to Cinema Gold (preset 2),
+        // while deprecated rainbow blue (#38BDF8) resets to Cinema White (preset 0).
+        for yellow_hex in ["#FFE066", "#FDE047", "#FFB547"] {
+            let mut legacy_gold = SakerConfig {
+                sub_color: yellow_hex.to_string(),
+                sub_style_preset: 0,
+                ..SakerConfig::default()
+            };
+            normalize_loaded_subtitle_style(&mut legacy_gold);
+            if legacy_gold.sub_style_preset != 2 || legacy_gold.sub_color != "#FDE047" {
+                return Err(format!(
+                    "Legacy {yellow_hex} failed to migrate to Cinema Gold preset 2"
+                ));
+            }
         }
-        if SUBTITLE_COLOR_PRESETS.len() < 6 {
-            return Err("Expected at least 6 subtitle color presets".into());
+        let mut legacy_rainbow = SakerConfig {
+            sub_color: "#38BDF8".to_string(),
+            sub_style_preset: 0,
+            ..SakerConfig::default()
+        };
+        normalize_loaded_subtitle_style(&mut legacy_rainbow);
+        if legacy_rainbow.sub_style_preset != 0 || legacy_rainbow.sub_color != "#F8FAFC" {
+            return Err("Deprecated rainbow color failed to normalize to Cinema White".into());
         }
         let cfg = SakerConfig {
-            sub_color: "#FFE066".to_string(),
+            sub_color: "#FDE047".to_string(),
+            sub_style_preset: 2,
+            sub_bold: true,
             sub_pos: 108,
             sub_auto_fit: false,
             ..SakerConfig::default()
         };
         let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
         let back: SakerConfig = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-        if back.sub_color != "#FFE066" || back.sub_pos != 108 || back.sub_auto_fit {
-            return Err("Subtitle color/pos roundtrip mismatch".into());
+        if back.sub_color != "#FDE047"
+            || back.sub_style_preset != 2
+            || !back.sub_bold
+            || back.sub_pos != 108
+            || back.sub_auto_fit
+        {
+            return Err("Subtitle style/bold/pos roundtrip mismatch".into());
+        }
+        // Backward compatibility with v1.5.1 config JSON lacking `sub_style_preset` / `sub_bold`
+        let legacy_back: SakerConfig =
+            serde_json::from_str(r#"{"sub_pos":112,"sub_auto_fit":false}"#)
+                .map_err(|e| e.to_string())?;
+        if legacy_back.sub_style_preset != 0 || legacy_back.sub_bold || legacy_back.sub_pos != 112 {
+            return Err("Legacy config backward-compat defaults failed".into());
         }
         Ok(())
     }

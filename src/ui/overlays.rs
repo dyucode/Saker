@@ -11,11 +11,11 @@ impl PlayerView {
         let vp = window.viewport_size();
         let win_w = f32::from(vp.width);
         let win_h = f32::from(vp.height);
-        let menu_w = 228.0_f32;
+        let menu_w = 248.0_f32;
         let menu_h = if self.snapshot.is_audio_only {
             162.0_f32
         } else {
-            196.0_f32
+            230.0_f32
         };
         let x = self
             .context_menu_pos
@@ -158,7 +158,25 @@ impl PlayerView {
                 ),
             )
             .when(!is_audio, |m| {
+                let sub_ed_on = self.sub_direct_adjust_open;
                 m.child(
+                    item(
+                        "ctx-sub-editor",
+                        icons::SUBTITLES,
+                        lang.tr("画面字幕位置与样式…", "Adjust Subtitles on Video…"),
+                        "Alt+Drag",
+                        sub_ed_on,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_popover = ActivePopover::None;
+                            this.toggle_interactive_subtitle_editor(cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+                .child(
                     item(
                         "ctx-pip",
                         icons::PIP_ENTER,

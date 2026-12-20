@@ -307,6 +307,18 @@ impl Default for EffectiveSubtitleLayout {
     }
 }
 
+/// Active drag mode for the macOS-parity On-Canvas Interactive Subtitle Editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum SubtitleDragMode {
+    #[default]
+    None,
+    Move,
+    ResizeCorner {
+        sign_x: f32,
+        sign_y: f32,
+    },
+}
+
 pub struct PlayerView {
     win_handle: AnyWindowHandle,
     gpui_hwnd: Option<isize>,
@@ -435,11 +447,20 @@ pub struct PlayerView {
     media_controls: Option<crate::platform::media_controls::SystemMediaController>,
     media_controls_tx: Sender<crate::platform::media_controls::MediaControlEvent>,
 
-    // P1/P2 UI states: Online Subtitles and NAS/WebDAV/Jellyfin browser
+    // macOS-parity Direct-Manipulation On-Canvas Subtitle Editor & NAS/WebDAV/Jellyfin browser
     is_dragging_subtitle: bool,
+    sub_drag_mode: SubtitleDragMode,
     sub_drag_moved: bool,
+    sub_drag_start_x: f32,
     sub_drag_start_y: f32,
     sub_drag_start_pos: i32,
+    sub_drag_start_scale: f32,
+    sub_drag_start_margin: f32,
+    sub_drag_start_lines: usize,
+    sub_drag_start_native_gpui: bool,
+    last_seen_sub_lines: usize,
+    sub_wheel_accum: f32,
+    sub_save_seq: u64,
     sub_direct_adjust_open: bool,
     open_request_id: u64,
     remote_browse_items: Vec<crate::media_server::RemoteMediaItem>,
@@ -459,6 +480,8 @@ impl PlayerView {
         let win_handle = Window::window_handle(window);
 
         let config = load_config();
+        let init_sub_pos = config.sub_pos;
+        let init_sub_scale = config.sub_scale;
         let history = load_history();
         let (wake_tx, wake_rx) = async_channel::bounded::<WakeSignal>(16);
         let (media_controls_tx, media_controls_rx) =
@@ -638,9 +661,18 @@ impl PlayerView {
             media_controls: None,
             media_controls_tx,
             is_dragging_subtitle: false,
+            sub_drag_mode: SubtitleDragMode::None,
             sub_drag_moved: false,
+            sub_drag_start_x: 0.0,
             sub_drag_start_y: 0.0,
-            sub_drag_start_pos: 100,
+            sub_drag_start_pos: init_sub_pos,
+            sub_drag_start_scale: init_sub_scale,
+            sub_drag_start_margin: 8.0,
+            sub_drag_start_lines: 1,
+            sub_drag_start_native_gpui: false,
+            last_seen_sub_lines: 0,
+            sub_wheel_accum: 0.0,
+            sub_save_seq: 0,
             sub_direct_adjust_open: false,
             open_request_id: 0,
             remote_browse_items: Vec::new(),
@@ -1172,61 +1204,583 @@ impl PlayerView {
         }
     }
 
-    pub(super) fn apply_subtitle_color(&mut self, hex: &str, cx: &mut Context<Self>) {
-        self.config.sub_color = hex.to_string();
+    /// Pure geometric black-bar snap target (`Some(100..=120)`) when the active video genuinely
+    /// creates top/bottom letterbox bars inside the viewport (`vid_ar > win_ar + 0.05`).
+    /// Returns `None` on full-frame `16:9` or `21:9` ultrawide viewports with no bottom black bar
+    /// so PGS bitmap subtitles are never falsely snapped off-screen to `113%`.
+    #[must_use]
+    pub(super) fn compute_black_bar_snap_target(
+        win_w: f32,
+        win_h: f32,
+        vid_w: u32,
+        vid_h: u32,
+        is_bitmap: bool,
+    ) -> Option<i32> {
+        if vid_w == 0 || vid_h == 0 {
+            return None;
+        }
+        let win_ar = if win_h > 1.0 {
+            win_w / win_h
+        } else {
+            16.0 / 9.0
+        };
+        let vid_ar = vid_w as f32 / vid_h as f32;
+        if vid_ar <= win_ar + 0.05 {
+            return None;
+        }
+        let (_, pos, _) =
+            crate::player::compute_auto_letterbox_subtitle(win_w, win_h, vid_w, vid_h, is_bitmap);
+        Some(pos.clamp(100, 135))
+    }
+
+    #[must_use]
+    pub(super) fn apply_magnetic_subtitle_snap(
+        raw_pos: i32,
+        snap_target: Option<i32>,
+        is_bitmap: bool,
+    ) -> (i32, bool) {
+        let (min_p, max_p) = if is_bitmap { (50, 135) } else { (20, 100) };
+        let clamped = raw_pos.clamp(min_p, max_p);
+        if let Some(target) = snap_target
+            && (clamped - target).abs() <= 2
+        {
+            (target.clamp(min_p, max_p), true)
+        } else {
+            (clamped, false)
+        }
+    }
+
+    #[must_use]
+    pub(super) fn compute_corner_resize_scale(
+        start_scale: f32,
+        dx: f32,
+        dy: f32,
+        sign_x: f32,
+        sign_y: f32,
+    ) -> f32 {
+        let radial = dx * sign_x * 0.45 + dy * sign_y * 0.90;
+        (((start_scale + radial / 140.0) * 100.0).round() / 100.0).clamp(0.45, 2.00)
+    }
+
+    /// Returns `(has_live_subtitle, effective_line_count)` for the active video renderer so the
+    /// draggable guide box wraps and centers 1:1 on the actual subtitle block on screen (and shows
+    /// a matching 1-line or 2-line WYSIWYG centered preview when paused on a silent gap).
+    #[must_use]
+    pub(super) fn current_subtitle_state(&self) -> (bool, usize) {
+        if !self.active_sub_cues.is_empty() {
+            if !self.sub_layout_cache.bitmaps.is_empty() {
+                return (true, 2);
+            }
+            let bot_lines: usize = self
+                .sub_layout_cache
+                .bot
+                .iter()
+                .map(|c| c.lines.len())
+                .sum();
+            if bot_lines > 0 {
+                return (true, bot_lines.clamp(1, 4));
+            }
+        }
+        if let Some(MediaBackend::Mpv(mpv)) = self.engine() {
+            let active = mpv.hot.sub_active_lines.load(Ordering::Acquire) as usize;
+            if active > 0 {
+                return (true, active.clamp(1, 4));
+            }
+            let recent = mpv.hot.sub_recent_lines.load(Ordering::Acquire) as usize;
+            if recent > 0 {
+                return (false, recent.clamp(1, 3));
+            }
+        }
+        if self.last_seen_sub_lines > 0 {
+            return (false, self.last_seen_sub_lines.clamp(1, 3));
+        }
+        (false, 1)
+    }
+
+    /// Computes `(box_h, min_anchor, mid_100_anchor, top_anchor)` so the draggable guide box
+    /// wraps the rendered subtitle block (`lines` lines at `cur_scale`) with **equal top & bottom
+    /// padding** — placing the actual rendered subtitle **dead-center** inside the guide box!
+    #[inline]
+    fn centered_guide_box_metrics(
+        overlay_h: f32,
+        win_h: f32,
+        cur_scale: f32,
+        base_margin: f32,
+        lines: usize,
+        is_bitmap: bool,
+        is_native_gpui: bool,
+    ) -> (f32, f32, f32, f32) {
+        let scale = cur_scale.clamp(0.45, 2.00);
+        if is_bitmap {
+            let box_h = (58.0 * (scale / 0.85)).clamp(42.0, (overlay_h * 0.36).max(42.0));
+            let min_b = 4.0_f32;
+            let max_b = (overlay_h - box_h - 48.0).max(min_b + 16.0);
+            let top_50 = (overlay_h * 0.44).clamp(min_b + 14.0, max_b);
+            let anchor_100 = (overlay_h * 0.16 - box_h * 0.5).clamp(min_b + 6.0, top_50 - 6.0);
+            return (box_h, min_b, anchor_100, top_50);
+        }
+
+        let scale_720 = win_h / 720.0;
+        let margin_px = base_margin * scale_720;
+        let line_h = if is_native_gpui {
+            (win_h * 0.033 * scale).clamp(12.0, 54.0) * 1.28
+        } else {
+            38.0 * scale * scale_720 * 0.88
+        };
+        let sub_block_h = line_h * (lines.clamp(1, 4) as f32);
+        // Symmetric vertical padding `pad_y <= margin_px - 1.0` ensures that even at `pos = 100%`
+        // (`sub_bottom = margin_px`), `box_bottom = margin_px - pad_y >= 1.0px` never hits a floor
+        // clamp, keeping the subtitle 100.0% dead-center inside the box at every position!
+        let pad_y = (margin_px - 1.0).clamp(6.0, 14.0);
+        let box_h = (sub_block_h + pad_y * 2.0).clamp(42.0, (overlay_h * 0.46).max(42.0));
+        let half_box = box_h * 0.5;
+        let half_sub = sub_block_h * 0.5;
+
+        let min_b = 1.0_f32;
+        // Toolbar automatically flips below the guide box when near the top edge, so full
+        // `overlay_h - box_h - 4.0` headroom is available — keeping 720p..4K 100% unclamped!
+        let max_b = (overlay_h - box_h - 4.0).max(min_b + 16.0);
+        let usable_span = (win_h - margin_px).max(120.0);
+
+        let raw_top_20 = margin_px + 0.80 * usable_span + half_sub - half_box;
+        let top_20 = raw_top_20.clamp(min_b + 12.0, max_b);
+        let raw_bot_100 = margin_px + half_sub - half_box;
+        let bot_100 = raw_bot_100.clamp(min_b, top_20 - 8.0);
+        (box_h, min_b, bot_100, top_20)
+    }
+
+    /// Computes `(box_bottom, box_h)` centered directly on the active subtitle block's true vertical center.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compute_centered_guide_box_geometry(
+        overlay_h: f32,
+        win_h: f32,
+        cur_scale: f32,
+        base_margin: f32,
+        cur_pos: i32,
+        lines: usize,
+        is_bitmap: bool,
+        is_native_gpui: bool,
+    ) -> (f32, f32) {
+        let (box_h, min_b, anchor_100, top_anchor) = Self::centered_guide_box_metrics(
+            overlay_h,
+            win_h,
+            cur_scale,
+            base_margin,
+            lines,
+            is_bitmap,
+            is_native_gpui,
+        );
+        if is_bitmap {
+            let pos = cur_pos.clamp(50, 135);
+            let bot = if pos <= 100 {
+                let t = ((100 - pos) as f32 / 50.0).clamp(0.0, 1.0);
+                anchor_100 + t * (top_anchor - anchor_100)
+            } else {
+                let t = ((pos - 100) as f32 / 35.0).clamp(0.0, 1.0);
+                anchor_100 * (1.0 - t) + min_b * t
+            };
+            (bot, box_h)
+        } else {
+            let pos = cur_pos.clamp(20, 100);
+            let t = ((100 - pos) as f32 / 80.0).clamp(0.0, 1.0);
+            (anchor_100 + t * (top_anchor - anchor_100), box_h)
+        }
+    }
+
+    /// Exact inverse of [`Self::compute_centered_guide_box_geometry`], keeping both the guide box
+    /// and the centered subtitle 1:1 cursor-locked throughout vertical dragging.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compute_pos_from_centered_guide_box_bottom(
+        overlay_h: f32,
+        win_h: f32,
+        cur_scale: f32,
+        base_margin: f32,
+        target_bottom: f32,
+        lines: usize,
+        is_bitmap: bool,
+        is_native_gpui: bool,
+    ) -> i32 {
+        let (_, min_b, anchor_100, top_anchor) = Self::centered_guide_box_metrics(
+            overlay_h,
+            win_h,
+            cur_scale,
+            base_margin,
+            lines,
+            is_bitmap,
+            is_native_gpui,
+        );
+        if is_bitmap {
+            if target_bottom >= anchor_100 {
+                let span = (top_anchor - anchor_100).max(1.0);
+                let t = ((target_bottom - anchor_100) / span).clamp(0.0, 1.0);
+                (100.0 - t * 50.0).round().clamp(50.0, 100.0) as i32
+            } else {
+                let span = (anchor_100 - min_b).max(1.0);
+                let t = ((anchor_100 - target_bottom) / span).clamp(0.0, 1.0);
+                (100.0 + t * 35.0).round().clamp(100.0, 135.0) as i32
+            }
+        } else {
+            let span = (top_anchor - anchor_100).max(1.0);
+            let t = ((target_bottom - anchor_100) / span).clamp(0.0, 1.0);
+            (100.0 - t * 80.0).round().clamp(20.0, 100.0) as i32
+        }
+    }
+
+    /// Computes the ideal black-bar vertical `sub_pos` target (`Some(100..=120)`) when a geometric
+    /// bottom black bar exists for the current window & video dimensions.
+    #[must_use]
+    pub(super) fn compute_black_bar_snap_pos(&self) -> Option<i32> {
+        let is_bitmap = self
+            .engine()
+            .is_some_and(|eng| eng.active_subtitle_is_bitmap());
+        let (win_w, win_h) = self
+            .video_host()
+            .map_or((1920.0, 1080.0), |host| host.client_size());
+        Self::compute_black_bar_snap_target(
+            win_w,
+            win_h,
+            self.snapshot.video_width,
+            self.snapshot.video_height,
+            is_bitmap,
+        )
+    }
+
+    pub(super) fn close_interactive_subtitle_editor(&mut self, cx: &mut Context<Self>) {
+        if self.is_dragging_subtitle {
+            let moved = self.sub_drag_moved;
+            self.is_dragging_subtitle = false;
+            self.sub_drag_mode = SubtitleDragMode::None;
+            self.sub_drag_moved = false;
+            if moved {
+                crate::storage::save_config(&self.config);
+            }
+        }
+        self.sub_wheel_accum = 0.0;
+        self.sub_direct_adjust_open = false;
+        self.sync_subtitle_margin();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_interactive_subtitle_editor(&mut self, cx: &mut Context<Self>) {
+        if self.sub_direct_adjust_open {
+            self.close_interactive_subtitle_editor(cx);
+            return;
+        }
+        self.sub_wheel_accum = 0.0;
+        self.sub_direct_adjust_open = true;
+        self.active_popover = ActivePopover::None;
+        self.drawer_open = false;
+        self.sync_subtitle_margin();
+        cx.notify();
+    }
+
+    pub(super) fn apply_subtitle_style_preset(&mut self, preset: u8, cx: &mut Context<Self>) {
+        let spec = crate::storage::subtitle_style_spec(preset);
+        self.config.sub_style_preset = spec.index;
+        self.config.sub_color = spec.hex_rgb.to_string();
         if let Some(eng) = self.engine() {
-            eng.set_sub_color(hex);
+            eng.set_sub_style_preset(spec.index);
         }
         crate::storage::save_config(&self.config);
-        let label = crate::storage::SUBTITLE_COLOR_PRESETS
-            .iter()
-            .find(|(h, _, _, _)| h.eq_ignore_ascii_case(hex))
-            .map_or(hex, |(_, zh, en, _)| self.config.lang().tr(zh, en));
+        let label = self.config.lang().tr(spec.zh_label, spec.en_label);
         let msg = if self.config.lang() == UiLang::ZhCn {
-            format!("字幕颜色 {label}")
+            format!("字幕外观：{label}")
         } else {
-            format!("Subtitle Color {label}")
+            format!("Subtitle Style: {label}")
         };
         self.show_osd(icons::SUBTITLES, msg, cx);
         cx.notify();
     }
 
+    pub(super) fn toggle_subtitle_bold(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.sub_bold;
+        self.config.sub_bold = next;
+        if let Some(eng) = self.engine() {
+            eng.set_sub_bold(next);
+        }
+        crate::storage::save_config(&self.config);
+        let msg = if next {
+            self.config
+                .lang()
+                .tr("字幕加粗：已开启", "Bold Subtitles: On")
+        } else {
+            self.config
+                .lang()
+                .tr("字幕加粗：已关闭", "Bold Subtitles: Off")
+        };
+        self.show_osd(icons::SUBTITLES, msg, cx);
+        cx.notify();
+    }
+
+    pub(super) fn snap_subtitle_to_black_bar(&mut self, cx: &mut Context<Self>) {
+        let snap_opt = self.compute_black_bar_snap_pos();
+        let target = snap_opt.unwrap_or(100);
+        let eff_scale = self.effective_sub_layout().scale;
+        self.config.sub_auto_fit = false;
+        self.config.sub_scale = eff_scale;
+        self.config.sub_pos = target;
+        if let Some(eng) = self.engine() {
+            eng.set_sub_scale(eff_scale);
+            eng.set_sub_pos(target);
+            if !self.last_sub_margin_lifted {
+                eng.set_sub_margin_y(8);
+            }
+        }
+        crate::storage::save_config(&self.config);
+        let msg = if snap_opt.is_some() {
+            format!(
+                "{} ({target}%)",
+                self.config
+                    .lang()
+                    .tr("字幕已吸附至黑边", "Subtitles Snapped to Black Bar")
+            )
+        } else {
+            format!(
+                "{} ({target}%)",
+                self.config.lang().tr(
+                    "当前无几何黑边 · 已贴齐画面底部",
+                    "No Geometric Black Bar · Aligned to Bottom"
+                )
+            )
+        };
+        self.show_osd(icons::SUBTITLES, msg, cx);
+        cx.notify();
+    }
+
+    fn schedule_debounced_config_save(&mut self, cx: &mut Context<Self>) {
+        self.sub_save_seq = self.sub_save_seq.wrapping_add(1);
+        let seq = self.sub_save_seq;
+        let win_handle = self.win_handle;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(320))
+                .await;
+            let _ = update_view_safe(win_handle, &weak, cx, |view, _| {
+                if view.sub_save_seq == seq {
+                    crate::storage::save_config(&view.config);
+                }
+            })
+            .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn scale_subtitle_by_wheel_delta(&mut self, raw_delta: f32, cx: &mut Context<Self>) {
+        if (self.sub_wheel_accum > 0.0 && raw_delta < 0.0)
+            || (self.sub_wheel_accum < 0.0 && raw_delta > 0.0)
+        {
+            self.sub_wheel_accum = 0.0;
+        }
+        self.sub_wheel_accum += raw_delta;
+        if self.sub_wheel_accum.abs() < 0.01 {
+            return;
+        }
+        let steps = (self.sub_wheel_accum * 100.0).trunc();
+        let step_delta = steps / 100.0;
+        self.sub_wheel_accum -= step_delta;
+
+        let cur = self.effective_sub_layout().scale;
+        let cur_pos = self.effective_sub_layout().pos;
+        let next = (((cur + step_delta) * 100.0).round() / 100.0).clamp(0.45, 2.00);
+        if (next - cur).abs() < 0.005 {
+            return;
+        }
+        self.config.sub_auto_fit = false;
+        self.config.sub_scale = next;
+        self.config.sub_pos = cur_pos;
+        if let Some(eng) = self.engine() {
+            eng.set_sub_scale(next);
+            eng.set_sub_pos(cur_pos);
+            if !self.last_sub_margin_lifted {
+                eng.set_sub_margin_y(8);
+            }
+        }
+        self.schedule_debounced_config_save(cx);
+        if !self.sub_direct_adjust_open {
+            let msg = format!(
+                "{}: {next:.2}×",
+                self.config.lang().tr("字幕大小", "Subtitle Size")
+            );
+            self.show_osd(icons::SUBTITLES, msg, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn begin_subtitle_drag(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+        self.begin_subtitle_interaction(0.0, mouse_y, SubtitleDragMode::Move, cx);
+    }
+
+    pub(super) fn begin_subtitle_interaction(
+        &mut self,
+        mouse_x: f32,
+        mouse_y: f32,
+        mode: SubtitleDragMode,
+        cx: &mut Context<Self>,
+    ) {
+        let is_bitmap = self
+            .engine()
+            .is_some_and(|eng| eng.active_subtitle_is_bitmap());
+        let (min_p, max_p) = if is_bitmap { (50, 135) } else { (20, 100) };
         let effective = self.effective_sub_layout();
+        let (_, eff_lines) = self.current_subtitle_state();
+        let mut start_pos = effective.pos.clamp(min_p, max_p);
+        let mut start_margin = (effective.margin_y as f32).clamp(6.0, 48.0);
+
+        // Normalize any active lift (`108`) or 16:9 auto-fit margin (`20`) into manual `margin_y = 8`
+        // pixel-equivalently on drag start so neither libmpv nor the guide box ever desyncs or jumps!
+        let active_visual_margin = if !self.sub_direct_adjust_open && self.last_sub_margin_lifted {
+            108.0_f32
+        } else {
+            start_margin
+        };
+        if !is_bitmap && mode == SubtitleDragMode::Move && (active_visual_margin - 8.0).abs() > 0.5
+        {
+            let (_, win_h) = self
+                .video_host()
+                .map_or((1920.0, 1080.0), |host| host.client_size());
+            let vh = win_h.max(240.0);
+            let scale_720 = vh / 720.0;
+            let cur_m_px = active_visual_margin * scale_720;
+            let target_m_px = 8.0 * scale_720;
+            let cur_bot = cur_m_px + ((100 - start_pos) as f32 * 0.01) * (vh - cur_m_px).max(120.0);
+            let equiv_pos = (100.0
+                - ((cur_bot - target_m_px) / (vh - target_m_px).max(120.0)) * 100.0)
+                .round() as i32;
+            start_pos = equiv_pos.clamp(min_p, max_p);
+            start_margin = 8.0;
+            self.config.sub_auto_fit = false;
+            self.config.sub_scale = effective.scale.clamp(0.45, 2.0);
+            self.config.sub_pos = start_pos;
+            if let Some(eng) = self.engine() {
+                eng.set_sub_scale(self.config.sub_scale);
+                eng.set_sub_pos(start_pos);
+                eng.set_sub_margin_y(8);
+            }
+        }
+
         self.is_dragging_subtitle = true;
+        self.sub_drag_mode = mode;
         self.sub_drag_moved = false;
+        self.sub_drag_start_x = mouse_x;
         self.sub_drag_start_y = mouse_y;
-        self.sub_drag_start_pos = effective.pos.clamp(50, 135);
+        self.sub_drag_start_pos = start_pos;
+        self.sub_drag_start_scale = effective.scale.clamp(0.45, 2.0);
+        self.sub_drag_start_margin = start_margin;
+        self.sub_drag_start_lines = eff_lines.clamp(1, 4);
+        self.sub_drag_start_native_gpui = !self.active_sub_cues.is_empty();
         self.canvas_drag = None;
+        self.sync_subtitle_margin();
         cx.notify();
     }
 
     pub(super) fn update_subtitle_drag(
         &mut self,
+        mouse_x: f32,
         mouse_y: f32,
         win_h: f32,
+        is_fullscreen: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.sub_drag_moved && (mouse_y - self.sub_drag_start_y).abs() < 4.0 {
-            return;
-        }
-        self.sub_drag_moved = true;
-        self.config.sub_auto_fit = false;
-        let px_per_unit = (win_h.max(240.0) * 0.008).max(2.0);
-        let delta = ((mouse_y - self.sub_drag_start_y) / px_per_unit).round() as i32;
-        let next = (self.sub_drag_start_pos + delta).clamp(50, 135);
-        if next != self.config.sub_pos {
-            self.config.sub_pos = next;
-            if let Some(eng) = self.engine() {
-                eng.set_sub_pos(next);
+        match self.sub_drag_mode {
+            SubtitleDragMode::None => {}
+            SubtitleDragMode::Move => {
+                if !self.sub_drag_moved && (mouse_y - self.sub_drag_start_y).abs() < 2.0 {
+                    return;
+                }
+                self.sub_drag_moved = true;
+                self.config.sub_auto_fit = false;
+                self.config.sub_scale = self.sub_drag_start_scale;
+                let is_bitmap = self
+                    .engine()
+                    .is_some_and(|eng| eng.active_subtitle_is_bitmap());
+                let raw_pos = if self.sub_direct_adjust_open {
+                    let vh = win_h.max(240.0);
+                    let top_inset = if is_fullscreen { 0.0 } else { 36.0 };
+                    let overlay_h = (vh - top_inset).max(200.0);
+                    let (start_bottom, _) = Self::compute_centered_guide_box_geometry(
+                        overlay_h,
+                        vh,
+                        self.sub_drag_start_scale,
+                        self.sub_drag_start_margin,
+                        self.sub_drag_start_pos,
+                        self.sub_drag_start_lines,
+                        is_bitmap,
+                        self.sub_drag_start_native_gpui,
+                    );
+                    let target_bottom = start_bottom - (mouse_y - self.sub_drag_start_y);
+                    Self::compute_pos_from_centered_guide_box_bottom(
+                        overlay_h,
+                        vh,
+                        self.sub_drag_start_scale,
+                        self.sub_drag_start_margin,
+                        target_bottom,
+                        self.sub_drag_start_lines,
+                        is_bitmap,
+                        self.sub_drag_start_native_gpui,
+                    )
+                } else {
+                    let vh = win_h.max(240.0);
+                    let margin_px = 8.0 * (vh / 720.0);
+                    let px_per_unit = if is_bitmap {
+                        (vh * 0.0040).max(1.5)
+                    } else {
+                        ((vh - margin_px).max(120.0) * 0.01).max(2.0)
+                    };
+                    let delta = ((mouse_y - self.sub_drag_start_y) / px_per_unit).round() as i32;
+                    self.sub_drag_start_pos + delta
+                };
+                let snap_target = self.compute_black_bar_snap_pos();
+                let (next, _) = Self::apply_magnetic_subtitle_snap(raw_pos, snap_target, is_bitmap);
+                if next != self.config.sub_pos {
+                    self.config.sub_pos = next;
+                    if let Some(eng) = self.engine() {
+                        eng.set_sub_scale(self.config.sub_scale);
+                        eng.set_sub_pos(next);
+                        if !self.last_sub_margin_lifted {
+                            eng.set_sub_margin_y(8);
+                        }
+                    }
+                    if !self.sub_direct_adjust_open {
+                        let msg = if self.config.lang() == UiLang::ZhCn {
+                            format!("字幕位置 {next}%")
+                        } else {
+                            format!("Subtitle Pos {next}%")
+                        };
+                        self.show_osd(icons::SUBTITLES, msg, cx);
+                    }
+                    cx.notify();
+                }
             }
-            let msg = if self.config.lang() == UiLang::ZhCn {
-                format!("字幕位置 {next}%")
-            } else {
-                format!("Subtitle Pos {next}%")
-            };
-            self.show_osd(icons::SUBTITLES, msg, cx);
-            cx.notify();
+            SubtitleDragMode::ResizeCorner { sign_x, sign_y } => {
+                let raw_dx = mouse_x - self.sub_drag_start_x;
+                let raw_dy = mouse_y - self.sub_drag_start_y;
+                if !self.sub_drag_moved && raw_dx.hypot(raw_dy) < 2.5 {
+                    return;
+                }
+                self.sub_drag_moved = true;
+                self.config.sub_auto_fit = false;
+                self.config.sub_pos = self.sub_drag_start_pos;
+                let next_scale = Self::compute_corner_resize_scale(
+                    self.sub_drag_start_scale,
+                    raw_dx,
+                    raw_dy,
+                    sign_x,
+                    sign_y,
+                );
+                if (next_scale - self.config.sub_scale).abs() >= 0.005 {
+                    self.config.sub_scale = next_scale;
+                    if let Some(eng) = self.engine() {
+                        eng.set_sub_scale(next_scale);
+                        eng.set_sub_pos(self.config.sub_pos);
+                        if !self.last_sub_margin_lifted {
+                            eng.set_sub_margin_y(8);
+                        }
+                    }
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -1234,10 +1788,12 @@ impl PlayerView {
         if self.is_dragging_subtitle {
             let moved = self.sub_drag_moved;
             self.is_dragging_subtitle = false;
+            self.sub_drag_mode = SubtitleDragMode::None;
             self.sub_drag_moved = false;
             if moved {
                 crate::storage::save_config(&self.config);
             }
+            self.sync_subtitle_margin();
             cx.notify();
         }
     }
@@ -1446,9 +2002,17 @@ impl PlayerView {
         if self.config.sub_auto_fit {
             self.effective_sub_layout
         } else {
+            let is_bitmap = self
+                .engine()
+                .is_some_and(|eng| eng.active_subtitle_is_bitmap());
+            let clamped_pos = if is_bitmap {
+                self.config.sub_pos.clamp(50, 135)
+            } else {
+                self.config.sub_pos.clamp(20, 100)
+            };
             EffectiveSubtitleLayout {
                 scale: self.config.sub_scale,
-                pos: self.config.sub_pos,
+                pos: clamped_pos,
                 margin_y: 8,
             }
         }
@@ -1528,10 +2092,12 @@ impl PlayerView {
                     self.apply_auto_subtitle_fit();
                 }
             }
-            let lifted = self.show_chrome
-                || self.snapshot.is_paused
-                || self.drawer_open
-                || self.active_popover != ActivePopover::None;
+            let lifted = !self.sub_direct_adjust_open
+                && !self.is_dragging_subtitle
+                && (self.show_chrome
+                    || self.snapshot.is_paused
+                    || self.drawer_open
+                    || self.active_popover != ActivePopover::None);
             if lifted != self.last_sub_margin_lifted {
                 self.last_sub_margin_lifted = lifted;
                 let settled_margin = self.effective_sub_layout().margin_y;
@@ -1743,7 +2309,9 @@ impl PlayerView {
         self.chapter_suffixes.clear();
         self.chapter_suffixes.shrink_to_fit();
         self.clear_active_sub_cues();
+        self.last_seen_sub_lines = 0;
         self.is_dragging_subtitle = false;
+        self.sub_drag_mode = SubtitleDragMode::None;
         self.sub_direct_adjust_open = false;
         self.remote_browse_items.clear();
         self.remote_browse_items.shrink_to_fit();
@@ -2110,6 +2678,7 @@ impl PlayerView {
         }
         self.tracks.clear();
         self.clear_active_sub_cues();
+        self.last_seen_sub_lines = 0;
         self.last_sub_cue_gen = 0;
         self.last_sub_tracks_gen = 0;
         self.ab_loop_ui = None;
@@ -2459,6 +3028,15 @@ impl PlayerView {
     fn set_active_sub_cues(&mut self, cues: Vec<crate::rust_subtitle::ActiveSubtitleCue>) {
         self.active_sub_cues = cues;
         self.sub_layout_cache.rebuild_from(&self.active_sub_cues);
+        let bot_lines: usize = self
+            .sub_layout_cache
+            .bot
+            .iter()
+            .map(|c| c.lines.len())
+            .sum();
+        if bot_lines > 0 {
+            self.last_seen_sub_lines = bot_lines.clamp(1, 4);
+        }
     }
 
     fn clear_active_sub_cues(&mut self) {
@@ -4157,7 +4735,9 @@ impl PlayerView {
                 }
             }
             "escape" => {
-                if self.active_popover != ActivePopover::None {
+                if self.sub_direct_adjust_open {
+                    self.close_interactive_subtitle_editor(cx);
+                } else if self.active_popover != ActivePopover::None {
                     self.active_popover = ActivePopover::None;
                     self.sync_subtitle_margin();
                     cx.notify();
@@ -5209,7 +5789,8 @@ impl Render for PlayerView {
             && !self.show_stats
             && self.osd.is_none()
             && format_popup_alpha <= 0.01
-            && self.active_sub_cues.is_empty();
+            && self.active_sub_cues.is_empty()
+            && !self.sub_direct_adjust_open;
 
         let move_listener = cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
             // Direct 1:1 Win32 `SetWindowPos` dragging on the video canvas (Windowed, Maximized & PiP)
@@ -5267,7 +5848,13 @@ impl Render for PlayerView {
             }
             if this.is_dragging_subtitle {
                 let vp = window.viewport_size();
-                this.update_subtitle_drag(f32::from(ev.position.y), f32::from(vp.height), cx);
+                this.update_subtitle_drag(
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y),
+                    f32::from(vp.height),
+                    window.is_fullscreen(),
+                    cx,
+                );
                 return;
             }
             if this.is_dragging_seek {
@@ -5424,6 +6011,15 @@ impl Render for PlayerView {
                     gpui::ScrollDelta::Lines(p) => p.y,
                     gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
                 };
+                // macOS-parity Alt+Wheel (or bare Wheel while On-Canvas Subtitle Editor is open): live subtitle resize (0.45x..2.00x)
+                if !this.snapshot.is_audio_only && (this.sub_direct_adjust_open || ev.modifiers.alt)
+                {
+                    if dy.abs() > 0.001 {
+                        let step = (dy * 0.04).clamp(-0.12, 0.12);
+                        this.scale_subtitle_by_wheel_delta(step, cx);
+                    }
+                    return;
+                }
                 // Ctrl+Wheel: Smooth GPU video zoom (`-0.5 ..= +1.5`, Ctrl+0 resets to 100%)
                 if ev.modifiers.control && !this.snapshot.is_audio_only {
                     let step = if dy > 0.0 { 0.05 } else { -0.05 };
@@ -5588,20 +6184,18 @@ impl Render for PlayerView {
                 .when(!self.active_sub_cues.is_empty(), |v| {
                     v.child(self.render_native_subtitle_overlay(
                         window,
-                        show_video_chrome || self.chrome_alpha > 0.01,
+                        (show_video_chrome || self.chrome_alpha > 0.01)
+                            && !self.sub_direct_adjust_open,
                         cx,
                     ))
                 })
                 .when(self.sub_direct_adjust_open && !self.is_pip, |v| {
-                    v.child(self.render_direct_subtitle_adjust_bar(
-                        window,
-                        show_video_chrome || self.chrome_alpha > 0.01,
-                        cx,
-                    ))
+                    v.child(self.render_interactive_subtitle_editor(window, cx))
                 })
-                .when(show_video_chrome || self.chrome_alpha > 0.01, |v| {
-                    v.child(self.render_video_osc(window, cx))
-                })
+                .when(
+                    (show_video_chrome || self.chrome_alpha > 0.01) && !self.sub_direct_adjust_open,
+                    |v| v.child(self.render_video_osc(window, cx)),
+                )
                 .when(self.drawer_open, |v| v.child(self.render_right_drawer(cx)))
                 .when(show_video_chrome || self.chrome_alpha > 0.01, |v| {
                     v.child(self.render_video_top_bar(window, cx))
@@ -6134,6 +6728,205 @@ mod tests {
         }
         if dedicated_sta_hr < 0 {
             return Err("Dedicated OS thread STA COM initialization failed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_interactive_subtitle_editor_geometry_and_styles() -> Result<(), &'static str> {
+        // 1. Call production `compute_corner_resize_scale` directly across all 4 corners & clamp boundaries.
+        let corners = [
+            (-1.0_f32, -1.0_f32, -40.0_f32, -20.0_f32), // Top-Left pulled outward
+            (1.0, -1.0, 40.0, -20.0),                   // Top-Right pulled outward
+            (-1.0, 1.0, -40.0, 20.0),                   // Bottom-Left pulled outward
+            (1.0, 1.0, 40.0, 20.0),                     // Bottom-Right pulled outward
+        ];
+        for (sx, sy, dx, dy) in corners {
+            let grown = PlayerView::compute_corner_resize_scale(0.78, dx, dy, sx, sy);
+            if (grown - 1.04).abs() > 0.02 {
+                return Err(
+                    "Outward corner drag failed to increase subtitle scale via production formula",
+                );
+            }
+            let shrunk = PlayerView::compute_corner_resize_scale(0.78, -dx, -dy, sx, sy);
+            if (shrunk - 0.52).abs() > 0.02 {
+                return Err(
+                    "Inward corner drag failed to decrease subtitle scale via production formula",
+                );
+            }
+        }
+        // Verify 1.99 -> 2.00 and 0.46 -> 0.45 reach exact bounds without f32 threshold lockout.
+        let max_s = PlayerView::compute_corner_resize_scale(1.99, 20.0, 10.0, 1.0, 1.0);
+        let min_s = PlayerView::compute_corner_resize_scale(0.46, -20.0, -10.0, 1.0, 1.0);
+        if (max_s - 2.00).abs() >= 0.005 || (min_s - 0.45).abs() >= 0.005 {
+            return Err("Corner resize failed to reach exact 0.45x / 2.00x bounds");
+        }
+
+        // 2. Call production `compute_black_bar_snap_target` & `apply_magnetic_subtitle_snap`:
+        // Full-frame 16:9 on 16:9 and 2.39:1 on 21:9 ultrawide MUST return `None` (no fake 113% PGS snap!).
+        if PlayerView::compute_black_bar_snap_target(1920.0, 1080.0, 3840, 2160, true).is_some()
+            || PlayerView::compute_black_bar_snap_target(3440.0, 1440.0, 3840, 1600, true).is_some()
+            || PlayerView::compute_black_bar_snap_target(1920.0, 1080.0, 0, 0, false).is_some()
+        {
+            return Err("Non-letterboxed video must not invent a black-bar snap target");
+        }
+        let pgs_snap = PlayerView::compute_black_bar_snap_target(1920.0, 1080.0, 1920, 804, true);
+        let Some(target) = pgs_snap else {
+            return Err("2.39:1 video on 16:9 viewport must expose a black-bar snap target");
+        };
+        if !(110..=118).contains(&target) {
+            return Err("Expected PGS Cinemascope 2.39:1 snap target in 110..=118");
+        }
+        for raw_pos in [target - 2, target, target + 2] {
+            let (out, snapped) = PlayerView::apply_magnetic_subtitle_snap(raw_pos, pgs_snap, true);
+            if out != target || !snapped {
+                return Err("Expected ±2% proximity to snap to golden black-bar alignment line");
+            }
+        }
+        let (free_pos, snapped) =
+            PlayerView::apply_magnetic_subtitle_snap(target - 3, pgs_snap, true);
+        if free_pos != target - 3 || snapped {
+            return Err("Outside ±2% threshold should release magnetic snap");
+        }
+        // Text subtitles clamp strictly to 20..=100 so >100% never pushes text off-screen to BLANK.
+        let (text_clamped, _) = PlayerView::apply_magnetic_subtitle_snap(118, None, false);
+        if text_clamped != 100 {
+            return Err("Text subtitle position must clamp at 100% to prevent off-screen blanking");
+        }
+
+        // 3. Verify `compute_centered_guide_box_geometry`:
+        // (a) Matches measured 1080p libmpv 1-line & 2-line SRT/ASS pixel centers within <= 2.0px!
+        let (b1_100, h1_100) = PlayerView::compute_centered_guide_box_geometry(
+            1044.0, 1080.0, 0.85, 8.0, 100, 1, false, false,
+        );
+        let (b2_100, h2_100) = PlayerView::compute_centered_guide_box_geometry(
+            1044.0, 1080.0, 0.85, 8.0, 100, 2, false, false,
+        );
+        let (b2_50, h2_50) = PlayerView::compute_centered_guide_box_geometry(
+            1044.0, 1080.0, 0.85, 8.0, 50, 2, false, false,
+        );
+        let c1_100 = b1_100 + h1_100 * 0.5; // measured libmpv 1-line center = 33.5px
+        let c2_100 = b2_100 + h2_100 * 0.5; // measured libmpv 2-line SRT/ASS center = 54.5px
+        let c2_50 = b2_50 + h2_50 * 0.5; // measured libmpv 2-line pos=50 center = 588.5px
+        if (c1_100 - 33.5).abs() > 2.0 || (c2_100 - 54.5).abs() > 2.0 || (c2_50 - 588.5).abs() > 2.0
+        {
+            return Err(
+                "Guide box vertical center drifted from ground-truth libmpv subtitle center",
+            );
+        }
+        // Verify 720p windowed (overlay_h=684, win_h=720) 2-line scale=1.0 pos=20 stays 100% unclamped & centered!
+        let (b720_20, h720_20) = PlayerView::compute_centered_guide_box_geometry(
+            684.0, 720.0, 1.0, 8.0, 20, 2, false, false,
+        );
+        let expected_720_center = 8.0 + 0.80 * (720.0 - 8.0) + 38.0 * 0.88;
+        if ((b720_20 + h720_20 * 0.5) - expected_720_center).abs() > 0.05 {
+            return Err("720p windowed 2-line pos=20 guide box clipped off exact subtitle center");
+        }
+
+        // (b) Strictly decreasing + exact inverse roundtrip across full text (20..=100) & PGS (50..=135) ranges!
+        for (overlay_h, win_h) in [(204.0_f32, 240.0_f32), (1044.0, 1080.0), (2160.0, 2160.0)] {
+            for base_margin in [8.0_f32, 20.0_f32] {
+                for lines in [1_usize, 2_usize] {
+                    for is_bmp in [false, true] {
+                        let (p_min, p_max) = if is_bmp { (50, 135) } else { (20, 100) };
+                        let (mut prev, box_h) = PlayerView::compute_centered_guide_box_geometry(
+                            overlay_h,
+                            win_h,
+                            0.85,
+                            base_margin,
+                            p_min,
+                            lines,
+                            is_bmp,
+                            false,
+                        );
+                        let inv_first = PlayerView::compute_pos_from_centered_guide_box_bottom(
+                            overlay_h,
+                            win_h,
+                            0.85,
+                            base_margin,
+                            prev,
+                            lines,
+                            is_bmp,
+                            false,
+                        );
+                        if inv_first != p_min {
+                            return Err("Exact inverse roundtrip failed at top range boundary");
+                        }
+                        for p in (p_min + 1)..=p_max {
+                            let (cur, _) = PlayerView::compute_centered_guide_box_geometry(
+                                overlay_h,
+                                win_h,
+                                0.85,
+                                base_margin,
+                                p,
+                                lines,
+                                is_bmp,
+                                false,
+                            );
+                            if !(cur < prev && cur >= 1.0) {
+                                return Err(
+                                    "Guide box bottom must decrease strictly on every 1% step",
+                                );
+                            }
+                            let inv = PlayerView::compute_pos_from_centered_guide_box_bottom(
+                                overlay_h,
+                                win_h,
+                                0.85,
+                                base_margin,
+                                cur,
+                                lines,
+                                is_bmp,
+                                false,
+                            );
+                            if inv != p {
+                                return Err("Exact inverse guide-box drag roundtrip failed");
+                            }
+                            prev = cur;
+                        }
+                        let (b100, _) = PlayerView::compute_centered_guide_box_geometry(
+                            overlay_h,
+                            win_h,
+                            0.85,
+                            base_margin,
+                            100,
+                            lines,
+                            is_bmp,
+                            false,
+                        );
+                        let (b_end_low, _) = PlayerView::compute_centered_guide_box_geometry(
+                            overlay_h,
+                            win_h,
+                            0.85,
+                            base_margin,
+                            p_max,
+                            lines,
+                            is_bmp,
+                            false,
+                        );
+                        let start_center_y = win_h - (b100 + box_h * 0.5);
+                        let end_y_low = start_center_y + (b100 - b_end_low);
+                        if end_y_low >= win_h {
+                            return Err("Bottom drag range unreachable from guide-box center");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Verify 4 Cinema & HDR style presets match macOS specs (zero rainbow dots).
+        let white = crate::storage::subtitle_style_spec(0);
+        let hdr = crate::storage::subtitle_style_spec(1);
+        let gold = crate::storage::subtitle_style_spec(2);
+        let glass_box = crate::storage::subtitle_style_spec(3);
+        let clamped = crate::storage::subtitle_style_spec(99);
+        if white.has_glass_box
+            || hdr.rgb_u32 != 0x00CF_D6E0
+            || gold.rgb_u32 != 0x00FD_E047
+            || !glass_box.has_glass_box
+            || glass_box.mpv_border_size > 0.001
+            || clamped.index != 0
+        {
+            return Err("Cinema & HDR subtitle style presets diverged from macOS specification");
         }
         Ok(())
     }

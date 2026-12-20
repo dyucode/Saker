@@ -381,21 +381,23 @@ impl PlayerView {
         let win_w = f32::from(vp.width).max(320.0);
         let sub_layout = self.effective_sub_layout();
         let base_font_px = (win_h * 0.033 * sub_layout.scale.clamp(0.45, 2.0)).clamp(12.0, 54.0);
+        let scale_720 = win_h / 720.0;
         let base_bottom_margin = if show_video_chrome {
             if self.is_pip { 98.0 } else { 108.0 }
         } else if self.is_pip {
             10.0
         } else {
-            (sub_layout.margin_y as f32).clamp(6.0, 48.0)
+            (sub_layout.margin_y as f32).clamp(6.0, 48.0) * scale_720
         };
-        let sub_pos_offset = ((100 - sub_layout.pos.clamp(50, 135)) as f32) * (win_h * 0.008);
+        let usable_span = (win_h - base_bottom_margin).max(120.0);
+        let sub_pos_offset = ((100 - sub_layout.pos.clamp(20, 135)) as f32 * 0.01) * usable_span;
         let min_margin =
             if show_video_chrome && !self.is_dragging_subtitle && !self.sub_direct_adjust_open {
                 base_bottom_margin
             } else {
-                6.0
+                4.0
             };
-        let bottom_margin = (base_bottom_margin + sub_pos_offset).clamp(min_margin, win_h * 0.75);
+        let bottom_margin = (base_bottom_margin + sub_pos_offset).clamp(min_margin, win_h * 0.86);
         let top_margin = if show_video_chrome { 54.0 } else { 24.0 };
         let max_line_w = (win_w * 0.88).max(240.0);
 
@@ -403,16 +405,13 @@ impl PlayerView {
         let mid_cues = &self.sub_layout_cache.mid;
         let bot_cues = &self.sub_layout_cache.bot;
 
-        let user_sub_rgb = crate::storage::parse_sub_color_rgb(&self.config.sub_color);
-        let user_overrode_color = !self
-            .config
-            .sub_color
-            .eq_ignore_ascii_case(crate::storage::DEFAULT_SUB_COLOR);
+        let style_spec = crate::storage::subtitle_style_spec(self.config.sub_style_preset);
+        let force_bold = self.config.sub_bold;
         let render_cue_transparent = |cue: &CachedSubtitleCue, fpx: f32, max_w: f32| {
-            let text_col = if user_overrode_color {
-                rgb(user_sub_rgb)
+            let text_col = if style_spec.index != 0 {
+                rgb(style_spec.rgb_u32)
             } else {
-                cue.color_rgb.map_or(rgb(user_sub_rgb), rgb)
+                cue.color_rgb.map_or(rgb(style_spec.rgb_u32), rgb)
             };
             let align_row = match cue.align {
                 SubtitleAlign::TopLeft | SubtitleAlign::MidLeft | SubtitleAlign::BottomLeft => {
@@ -434,7 +433,7 @@ impl PlayerView {
                 | SubtitleAlign::MidCenter
                 | SubtitleAlign::BottomCenter => 1_u8,
             };
-            let weight = if cue.bold {
+            let weight = if force_bold || cue.bold {
                 FontWeight::BOLD
             } else {
                 FontWeight::SEMIBOLD
@@ -457,54 +456,93 @@ impl PlayerView {
                 el.child(line_text)
             };
 
-            // 100% transparent background (no dark box) with crisp 4-direction cinema halo + drop shadow.
             // Zero per-frame String/Vec allocations: borrows pre-split `SharedString` lines from cache!
             let mut stack = div()
                 .max_w(px(max_w))
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(2.0));
+                .gap(px(if style_spec.has_glass_box { 4.0 } else { 2.0 }));
             for shared in &cue.lines {
-                let outline_col = rgba(0x0000_00B8);
-                let shadow_col = rgba(0x0000_00E6);
-                let line_box = div()
-                    .relative()
-                    .max_w(px(max_w))
-                    .child(
-                        make_text_layer(shared.clone(), shadow_col)
-                            .absolute()
-                            .top(px(1.8))
-                            .left(px(1.2))
-                            .w_full(),
-                    )
-                    .child(
-                        make_text_layer(shared.clone(), outline_col)
-                            .absolute()
-                            .top(px(-1.0))
-                            .left(px(-1.0))
-                            .w_full(),
-                    )
-                    .child(
-                        make_text_layer(shared.clone(), outline_col)
-                            .absolute()
-                            .top(px(-1.0))
-                            .left(px(1.0))
-                            .w_full(),
-                    )
-                    .child(
-                        make_text_layer(shared.clone(), outline_col)
-                            .absolute()
-                            .top(px(1.0))
-                            .left(px(-1.0))
-                            .w_full(),
-                    )
-                    .child(
-                        make_text_layer(shared.clone(), text_col)
-                            .relative()
-                            .w_full(),
-                    );
-                stack = stack.child(line_box);
+                if style_spec.has_glass_box {
+                    let pill = div()
+                        .max_w(px(max_w))
+                        .px(px(11.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(0x0A0C_128A))
+                        .child(make_text_layer(shared.clone(), text_col));
+                    stack = stack.child(pill);
+                } else {
+                    let (outline_col, shadow_col, outline_off, shadow_y, shadow_x) =
+                        match style_spec.index {
+                            1 => (
+                                rgba(0x0000_00DF),
+                                rgba(0x0000_00A0),
+                                0.95_f32,
+                                1.3_f32,
+                                0.9_f32,
+                            ),
+                            2 => (
+                                rgba(0x0000_00E6),
+                                rgba(0x0000_00B8),
+                                1.15_f32,
+                                2.0_f32,
+                                1.3_f32,
+                            ),
+                            _ => (
+                                rgba(0x0000_00D8),
+                                rgba(0x0000_00A8),
+                                1.05_f32,
+                                1.7_f32,
+                                1.1_f32,
+                            ),
+                        };
+                    let line_box = div()
+                        .relative()
+                        .max_w(px(max_w))
+                        .child(
+                            make_text_layer(shared.clone(), shadow_col)
+                                .absolute()
+                                .top(px(shadow_y))
+                                .left(px(shadow_x))
+                                .w_full(),
+                        )
+                        .child(
+                            make_text_layer(shared.clone(), outline_col)
+                                .absolute()
+                                .top(px(-outline_off))
+                                .left(px(-outline_off))
+                                .w_full(),
+                        )
+                        .child(
+                            make_text_layer(shared.clone(), outline_col)
+                                .absolute()
+                                .top(px(-outline_off))
+                                .left(px(outline_off))
+                                .w_full(),
+                        )
+                        .child(
+                            make_text_layer(shared.clone(), outline_col)
+                                .absolute()
+                                .top(px(outline_off))
+                                .left(px(-outline_off))
+                                .w_full(),
+                        )
+                        .child(
+                            make_text_layer(shared.clone(), outline_col)
+                                .absolute()
+                                .top(px(outline_off))
+                                .left(px(outline_off))
+                                .w_full(),
+                        )
+                        .child(
+                            make_text_layer(shared.clone(), text_col)
+                                .relative()
+                                .w_full(),
+                        );
+                    stack = stack.child(line_box);
+                }
             }
             align_row.child(stack)
         };
@@ -570,7 +608,7 @@ impl PlayerView {
             })
             // Native Pure-Rust Blu-ray HDMV PGS Bitmap Subtitle Layer (zero-swizzle BGRA8 RenderImage)
             .when(!self.sub_layout_cache.bitmaps.is_empty(), |mut root| {
-                let user_sub_scale = sub_layout.scale.clamp(0.45, 1.50);
+                let user_sub_scale = sub_layout.scale.clamp(0.45, 2.00);
                 for bmp in &self.sub_layout_cache.bitmaps {
                     let vw = f32::from(bmp.video_w.max(1));
                     let vh = f32::from(bmp.video_h.max(1));
@@ -602,121 +640,435 @@ impl PlayerView {
             })
     }
 
-    /// Floating on-video subtitle direct-adjust pill: grab `↕` to drag subtitle vertical position
-    /// directly on the video canvas, or click any color swatch to recolor subtitles live.
-    pub(super) fn render_direct_subtitle_adjust_bar(
+    /// macOS-parity Interactive On-Canvas Subtitle Editor (`SubtitleInteractiveOverlayView` port):
+    /// - Translucent dashed `#FFB547` guide frame with vertical drag + `±2%` magnetic black-bar snap
+    /// - Crisp horizontal `#FFB547` golden alignment hairline when snapped into the bottom letterbox
+    /// - 4 corner resize handles + mouse scroll wheel to scale `0.45×..2.00×` live on the video
+    /// - Floating Obsidian Glass capsule toolbar (`White · HDR Soft · Gold · Box`, `B` Bold, `Black Bar`, `Done`)
+    pub(super) fn render_interactive_subtitle_editor(
         &self,
         window: &Window,
-        show_video_chrome: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.config.lang();
         let vp = window.viewport_size();
+        let win_w = f32::from(vp.width).max(320.0);
         let win_h = f32::from(vp.height).max(240.0);
+        let top_inset = if window.is_fullscreen() { 0.0 } else { 36.0 };
+        let overlay_h = (win_h - top_inset).max(200.0);
+
         let sub_layout = self.effective_sub_layout();
-        let base_bottom = if show_video_chrome { 114.0 } else { 32.0 };
-        let offset = ((100 - sub_layout.pos.clamp(50, 135)) as f32) * (win_h * 0.008);
-        let pill_bottom = (base_bottom + offset).clamp(24.0, (win_h - 110.0).max(40.0));
-        let cur_hex = self.config.sub_color.clone();
-        let cur_pos = self.config.sub_pos.clamp(50, 135);
+        let cur_scale = sub_layout.scale.clamp(0.45, 2.00);
+        let is_bitmap = self
+            .engine()
+            .is_some_and(|eng| eng.active_subtitle_is_bitmap());
+        let (min_pos, max_pos) = if is_bitmap { (50, 135) } else { (20, 100) };
+        let cur_pos = sub_layout.pos.clamp(min_pos, max_pos);
+        let snap_target = self.compute_black_bar_snap_pos();
+        let is_snapped = snap_target.is_some_and(|t| (cur_pos - t).abs() <= 1);
+
+        let (has_live_sub, detected_lines) = self.current_subtitle_state();
+        let lines_for_box = if self.is_dragging_subtitle {
+            self.sub_drag_start_lines
+        } else {
+            detected_lines
+        };
+        let is_native_gpui = if self.is_dragging_subtitle {
+            self.sub_drag_start_native_gpui
+        } else {
+            !self.active_sub_cues.is_empty()
+        };
+
+        let box_w = (win_w * 0.58 * (cur_scale / 0.85)).clamp(260.0, (win_w - 56.0).max(260.0));
+        let base_margin = if self.is_dragging_subtitle {
+            self.sub_drag_start_margin
+        } else {
+            (sub_layout.margin_y as f32).clamp(6.0, 48.0)
+        };
+        let (box_bottom, box_h) = Self::compute_centered_guide_box_geometry(
+            overlay_h,
+            win_h,
+            cur_scale,
+            base_margin,
+            cur_pos,
+            lines_for_box,
+            is_bitmap,
+            is_native_gpui,
+        );
+        let box_left = ((win_w - box_w) * 0.5).max(8.0);
+        let toolbar_bottom = if box_bottom + box_h + 56.0 <= overlay_h {
+            box_bottom + box_h + 14.0
+        } else {
+            (box_bottom - 52.0).max(10.0)
+        };
+
+        let style_spec = crate::storage::subtitle_style_spec(self.config.sub_style_preset);
+        let cur_style = style_spec.index;
+        let is_bold = self.config.sub_bold;
+        let preview_font_px = if is_native_gpui {
+            (win_h * 0.033 * cur_scale).clamp(13.0, 54.0)
+        } else {
+            (38.0 * cur_scale * (win_h / 720.0) * 0.80).clamp(13.0, 56.0)
+        };
+
+        let bot_handle_y = (box_bottom - 7.0).max(1.0);
+        let top_handle_y = (box_bottom + box_h - 7.0).min((overlay_h - 15.0).max(1.0));
+        let corners: [(&'static str, f32, f32, f32, f32); 4] = [
+            ("sub-corner-tl", -1.0, -1.0, box_left - 7.0, top_handle_y),
+            (
+                "sub-corner-tr",
+                1.0,
+                -1.0,
+                box_left + box_w - 7.0,
+                top_handle_y,
+            ),
+            ("sub-corner-bl", -1.0, 1.0, box_left - 7.0, bot_handle_y),
+            (
+                "sub-corner-br",
+                1.0,
+                1.0,
+                box_left + box_w - 7.0,
+                bot_handle_y,
+            ),
+        ];
 
         div()
+            .id("interactive-sub-editor-backdrop")
             .absolute()
-            .bottom(px(pill_bottom))
+            .top(px(top_inset))
+            .bottom_0()
             .left_0()
             .right_0()
-            .flex()
-            .justify_center()
+            .bg(rgba(0x0000_0024))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_interactive_subtitle_editor(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            // Magnetic Black-Bar Golden Alignment Hairline
+            .when(is_snapped, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(28.0))
+                        .right(px(28.0))
+                        .bottom(px(box_bottom + box_h * 0.5))
+                        .h(px(1.0))
+                        .bg(rgba(0xFFB5_47BF)),
+                )
+            })
+            // Translucent Dashed Amber Subtitle Guide Frame (Vertical Drag)
             .child(
                 div()
-                    .id("direct-sub-adjust-pill")
+                    .id("interactive-sub-guide-box")
                     .occlude()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(999.0))
-                    .bg(rgba(0x0E13_1EE6))
+                    .cursor_ns_resize()
+                    .absolute()
+                    .left(px(box_left))
+                    .bottom(px(box_bottom))
+                    .w(px(box_w))
+                    .h(px(box_h))
+                    .px(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(if is_snapped {
+                        rgba(0xFFB5_471A)
+                    } else {
+                        rgba(0xFFB5_470E)
+                    })
                     .border_1()
-                    .border_color(rgba(0xFFB5_4766))
+                    .border_dashed()
+                    .border_color(if is_snapped {
+                        rgb(ACCENT_AMBER)
+                    } else {
+                        rgba(0xFFB5_47C8)
+                    })
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap(px(8.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .justify_center()
+                    .gap(px(2.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            this.begin_subtitle_interaction(
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                SubtitleDragMode::Move,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    // When no live movie subtitle is visible at this timestamp, show a centered
+                    // WYSIWYG preview subtitle at the exact active font size, Cinema/HDR preset & Bold weight;
+                    // when a real subtitle IS visible, keep the interior 100% clear so the real subtitle sits dead-center!
+                    .when(!has_live_sub && !is_bitmap, |box_el| {
+                        let preview_col = rgb(style_spec.rgb_u32);
+                        let preview_weight = if is_bold {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::SEMIBOLD
+                        };
+                        let make_preview_line = |txt: &'static str| {
+                            let inner = div()
+                                .text_size(px(preview_font_px))
+                                .line_height(px(preview_font_px * 1.24))
+                                .font_weight(preview_weight)
+                                .text_color(preview_col)
+                                .text_center()
+                                .child(txt);
+                            if style_spec.has_glass_box {
+                                div()
+                                    .px(px(11.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0x0A0C_128A))
+                                    .child(inner)
+                            } else {
+                                inner
+                            }
+                        };
+                        box_el
+                            .child(make_preview_line(lang.tr(
+                                "字幕居中预览 · 上下拖动移位",
+                                "Centered Subtitle Preview · Drag to Move",
+                            )))
+                            .when(lines_for_box >= 2, |b2| {
+                                b2.child(make_preview_line("Subtitle Position & Size Preview"))
+                            })
+                    }),
+            )
+            // 4 Draggable Corner Resize Handles (Unclipped Top-Order Hit Boxes)
+            .children(corners.into_iter().map(|(cid, sx, sy, left_x, bot_y)| {
+                div()
+                    .id(cid)
+                    .occlude()
+                    .cursor_pointer()
+                    .absolute()
+                    .left(px(left_x))
+                    .bottom(px(bot_y))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .rounded(px(999.0))
+                    .bg(rgb(TEXT_PRIMARY))
+                    .border_2()
+                    .border_color(rgb(ACCENT_AMBER))
+                    .shadow(subtle_shadow())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.begin_subtitle_interaction(
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                SubtitleDragMode::ResizeCorner {
+                                    sign_x: sx,
+                                    sign_y: sy,
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+            }))
+            // Floating Obsidian Glass Capsule Toolbar
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(toolbar_bottom))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
                     .child(
                         div()
-                            .id("direct-sub-drag-handle")
-                            .cursor_ns_resize()
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .id("interactive-sub-toolbar")
+                            .occlude()
+                            .px(px(10.0))
+                            .py(px(6.0))
                             .rounded(px(999.0))
-                            .bg(rgba(0xFFB5_4722))
-                            .hover(|s| s.bg(rgba(0xFFB5_4738)))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(ACCENT_AMBER))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                    this.begin_subtitle_drag(f32::from(ev.position.y), cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(format!(
-                                "↕ {} {}%",
-                                lang.tr("上下拖动字幕", "Drag Subtitle"),
-                                cur_pos
-                            )),
-                    )
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFF_FF24)))
-                    .children(
-                        crate::storage::SUBTITLE_COLOR_PRESETS
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, (hex, _, _, col_rgb))| {
-                                let h = (*hex).to_string();
-                                let active = cur_hex.eq_ignore_ascii_case(hex);
+                            .bg(rgba(0x0E12_1BEB))
+                            .border_1()
+                            .border_color(rgba(GLASS_BORDER))
+                            .shadow(elevated_shadow())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            // Live Scale & Position Tabular Readout
+                            .child(
                                 div()
-                                    .id(("direct-sub-color", idx))
-                                    .cursor_pointer()
-                                    .w(px(18.0))
-                                    .h(px(18.0))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
                                     .rounded(px(999.0))
-                                    .bg(rgb(*col_rgb))
-                                    .border_2()
+                                    .bg(rgba(0xFFB5_4718))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ACCENT_AMBER))
+                                    .child(format!("{cur_scale:.2}× · {cur_pos}%")),
+                            )
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFF_FF1F)))
+                            // 4 Calibrated Cinema & HDR Style Presets
+                            .children(crate::storage::SUBTITLE_STYLE_PRESETS.iter().map(|spec| {
+                                let idx = spec.index;
+                                let active = cur_style == idx;
+                                let short_label = match idx {
+                                    0 => lang.tr("纯白", "White"),
+                                    1 => lang.tr("HDR 柔白", "HDR Soft"),
+                                    2 => lang.tr("暖黄", "Gold"),
+                                    _ => lang.tr("底框", "Box"),
+                                };
+                                div()
+                                    .id(("sub-editor-style", usize::from(idx)))
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(9.0))
+                                    .rounded(px(999.0))
+                                    .bg(if active {
+                                        rgba(0xFFB5_4724)
+                                    } else {
+                                        rgba(0xFFFF_FF0C)
+                                    })
+                                    .border_1()
                                     .border_color(if active {
+                                        rgba(0xFFB5_4780)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .hover(|s| s.bg(rgba(0xFFFF_FF1C)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
                                         rgb(ACCENT_AMBER)
                                     } else {
-                                        rgba(0x0000_0088)
+                                        rgb(TEXT_SECONDARY)
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            this.apply_subtitle_color(&h, cx);
+                                            this.apply_subtitle_style_preset(idx, cx);
                                             cx.stop_propagation();
                                         }),
                                     )
-                            }),
-                    )
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFF_FF24)))
-                    .child(
-                        div()
-                            .id("direct-sub-adjust-done")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(999.0))
-                            .bg(rgba(0xFFFF_FF14))
-                            .hover(|s| s.bg(rgba(0xFFFF_FF28)))
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.sub_direct_adjust_open = false;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
+                                    .child(short_label)
+                            }))
+                            // Bold Typography Toggle (`B`)
+                            .child(
+                                div()
+                                    .id("sub-editor-bold")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(9.0))
+                                    .rounded(px(999.0))
+                                    .bg(if is_bold {
+                                        rgba(0xFFB5_4724)
+                                    } else {
+                                        rgba(0xFFFF_FF0C)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_bold {
+                                        rgba(0xFFB5_4780)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .hover(|s| s.bg(rgba(0xFFFF_FF1C)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if is_bold {
+                                        rgb(ACCENT_AMBER)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_subtitle_bold(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("B"),
                             )
-                            .child(lang.tr("完成", "Done")),
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFF_FF1F)))
+                            // 1-Click Magnetic Black-Bar Snap
+                            .child(
+                                div()
+                                    .id("sub-editor-blackbar")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .rounded(px(999.0))
+                                    .bg(if is_snapped {
+                                        rgba(0xFFB5_4724)
+                                    } else {
+                                        rgba(0xFFFF_FF0C)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_snapped {
+                                        rgba(0xFFB5_4780)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .hover(|s| s.bg(rgba(0xFFFF_FF1C)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(if is_snapped {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_snapped {
+                                        rgb(ACCENT_AMBER)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.snap_subtitle_to_black_bar(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.tr("黑边吸附", "Black Bar")),
+                            )
+                            // Solid Amber Done Pill (`#FFB547` + `#1F1300` Ink)
+                            .child(
+                                div()
+                                    .id("sub-editor-done")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px(px(12.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(ACCENT_AMBER))
+                                    .hover(|s| s.bg(rgb(0xFFC46B)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ACCENT_INK))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.close_interactive_subtitle_editor(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.tr("完成", "Done")),
+                            ),
                     ),
             )
     }
@@ -1392,8 +1744,14 @@ impl PlayerView {
                             .child(lang.tr("字幕位置", "Subtitle Pos")),
                     )
                     .child({
-                        let cur_pos = self.config.sub_pos.clamp(50, 135);
-                        let is_bar = cur_pos >= 106;
+                        let is_bmp_sub = self
+                            .engine()
+                            .is_some_and(|e| e.active_subtitle_is_bitmap());
+                        let (min_pos, max_pos) = if is_bmp_sub { (50, 135) } else { (20, 100) };
+                        let cur_pos = self.effective_sub_layout().pos.clamp(min_pos, max_pos);
+                        let snap_target = self.compute_black_bar_snap_pos();
+                        let is_bar = !self.config.sub_auto_fit
+                            && snap_target.is_some_and(|t| (cur_pos - t).abs() <= 1);
                         div()
                             .flex()
                             .items_center()
@@ -1414,12 +1772,15 @@ impl PlayerView {
                                     .text_color(rgb(TEXT_SECONDARY))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            let next = (this.config.sub_pos - 2).clamp(50, 135);
+                                        cx.listener(move |this, _, _, cx| {
+                                            let eff = this.effective_sub_layout();
+                                            let next = (eff.pos - 2).clamp(min_pos, max_pos);
                                             this.config.sub_auto_fit = false;
+                                            this.config.sub_scale = eff.scale;
                                             this.config.sub_pos = next;
                                             save_config(&this.config);
                                             if let Some(eng) = this.engine() {
+                                                eng.set_sub_scale(eff.scale);
                                                 eng.set_sub_pos(next);
                                             }
                                             this.show_osd(
@@ -1469,9 +1830,13 @@ impl PlayerView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
+                                            let eff = this.effective_sub_layout();
+                                            this.config.sub_auto_fit = false;
+                                            this.config.sub_scale = eff.scale;
                                             this.config.sub_pos = 100;
                                             save_config(&this.config);
                                             if let Some(eng) = this.engine() {
+                                                eng.set_sub_scale(eff.scale);
                                                 eng.set_sub_pos(100);
                                             }
                                             this.show_osd(
@@ -1506,12 +1871,15 @@ impl PlayerView {
                                     .text_color(rgb(TEXT_SECONDARY))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            let next = (this.config.sub_pos + 2).clamp(50, 135);
+                                        cx.listener(move |this, _, _, cx| {
+                                            let eff = this.effective_sub_layout();
+                                            let next = (eff.pos + 2).clamp(min_pos, max_pos);
                                             this.config.sub_auto_fit = false;
+                                            this.config.sub_scale = eff.scale;
                                             this.config.sub_pos = next;
                                             save_config(&this.config);
                                             if let Some(eng) = this.engine() {
+                                                eng.set_sub_scale(eff.scale);
                                                 eng.set_sub_pos(next);
                                             }
                                             this.show_osd(
@@ -1566,32 +1934,7 @@ impl PlayerView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            let target = if this
-                                                .engine()
-                                                .is_some_and(|e| e.active_subtitle_is_bitmap())
-                                            {
-                                                113
-                                            } else {
-                                                100
-                                            };
-                                            this.config.sub_auto_fit = false;
-                                            this.config.sub_pos = target;
-                                            save_config(&this.config);
-                                            if let Some(eng) = this.engine() {
-                                                eng.set_sub_pos(target);
-                                            }
-                                            this.show_osd(
-                                                icons::SUBTITLES,
-                                                format!(
-                                                    "{} ({target}%)",
-                                                    this.config.lang().tr(
-                                                        "字幕位置: 底部黑边",
-                                                        "Sub Position: Black Bar",
-                                                    )
-                                                ),
-                                                cx,
-                                            );
-                                            cx.notify();
+                                            this.snap_subtitle_to_black_bar(cx);
                                             cx.stop_propagation();
                                         }),
                                     )
@@ -1599,7 +1942,7 @@ impl PlayerView {
                             )
                     }),
             )
-            // Subtitle Delay Row: -0.1s / Reset / +0.1s (synced with Z/X shortcuts!)
+            // Subtitle Delay Row: -0.5s / -0.1s / Reset / +0.1s / +0.5s (macOS-parity + synced with Z/X!)
             .child(
                 div()
                     .px(px(8.0))
@@ -1618,52 +1961,64 @@ impl PlayerView {
                         let delay_s = self
                             .engine()
                             .map_or(0.0, |e| (e.sub_delay_ms() as f64) / 1000.0);
+                        let delay_step = |id: &'static str, lbl: &'static str, delta_ms: i64| {
+                            div()
+                                .id(id)
+                                .cursor_pointer()
+                                .h(px(24.0))
+                                .px(px(6.5))
+                                .rounded(px(6.0))
+                                .bg(rgba(0xFFFF_FF0C))
+                                .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(eng) = this.engine()
+                                            && let Some(secs) = eng.adjust_sub_delay_ms(delta_ms)
+                                        {
+                                            this.show_osd(
+                                                icons::SUBTITLES,
+                                                format!(
+                                                    "{}: {secs:+.1}s",
+                                                    this.config.lang().tr("字幕延迟", "Sub Delay")
+                                                ),
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(lbl)
+                        };
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .id("sub-delay-minus")
-                                    .cursor_pointer()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(0xFFFF_FF0C))
-                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Some(eng) = this.engine()
-                                                && let Some(secs) = eng.adjust_sub_delay_ms(-100)
-                                            {
-                                                this.show_osd(
-                                                    icons::SUBTITLES,
-                                                    format!(
-                                                        "{}: {secs:+.1}s",
-                                                        this.config.lang().tr("字幕延迟", "Sub Delay")
-                                                    ),
-                                                    cx,
-                                                );
-                                            }
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child("-0.1s"),
-                            )
+                            .gap(px(3.0))
+                            .child(delay_step("sub-delay-minus-500", "-0.5s", -500))
+                            .child(delay_step("sub-delay-minus", "-0.1s", -100))
                             .child(
                                 div()
                                     .id("sub-delay-reset")
                                     .cursor_pointer()
                                     .h(px(24.0))
-                                    .px(px(8.0))
+                                    .px(px(7.0))
                                     .rounded(px(6.0))
-                                    .bg(rgba(0xFFFF_FF0C))
+                                    .bg(if delay_s.abs() > 0.01 {
+                                        rgba(0xFFB5_471F)
+                                    } else {
+                                        rgba(0xFFFF_FF0C)
+                                    })
+                                    .border_1()
+                                    .border_color(if delay_s.abs() > 0.01 {
+                                        rgba(0xFFB5_4766)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
                                     .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
                                     .flex()
                                     .items_center()
@@ -1693,97 +2048,128 @@ impl PlayerView {
                                     )
                                     .child(format!("{delay_s:+.1}s")),
                             )
-                            .child(
-                                div()
-                                    .id("sub-delay-plus")
-                                    .cursor_pointer()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(0xFFFF_FF0C))
-                                    .hover(|st| st.bg(rgba(0xFFFF_FF1A)))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Some(eng) = this.engine()
-                                                && let Some(secs) = eng.adjust_sub_delay_ms(100)
-                                            {
-                                                this.show_osd(
-                                                    icons::SUBTITLES,
-                                                    format!(
-                                                        "{}: {secs:+.1}s",
-                                                        this.config.lang().tr("字幕延迟", "Sub Delay")
-                                                    ),
-                                                    cx,
-                                                );
-                                            }
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child("+0.1s"),
-                            )
+                            .child(delay_step("sub-delay-plus", "+0.1s", 100))
+                            .child(delay_step("sub-delay-plus-500", "+0.5s", 500))
                     }),
             )
-            // Subtitle Color Picker + Direct On-Video Drag & Recolor Bar
-            .child(
+            // Cinema & HDR Subtitle Style Row + Direct On-Canvas Interactive Editor CTA
+            .child({
+                let cur_style =
+                    crate::storage::subtitle_style_spec(self.config.sub_style_preset).index;
+                let is_bold = self.config.sub_bold;
+                let editor_open = self.sub_direct_adjust_open;
                 div()
                     .px(px(6.0))
-                    .pt(px(6.0))
+                    .pt(px(4.0))
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
                     .child(
                         div()
+                            .px(px(2.0))
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child(lang.tr("字幕颜色", "Subtitle Color")),
+                                    .child(lang.tr("字幕外观", "Sub Style")),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(4.0))
                                     .children(
-                                        crate::storage::SUBTITLE_COLOR_PRESETS
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(idx, (hex, _, _, col_rgb))| {
-                                                let h = (*hex).to_string();
-                                                let active = self
-                                                    .config
-                                                    .sub_color
-                                                    .eq_ignore_ascii_case(hex);
-                                                div()
-                                                    .id(("popover-sub-color", idx))
-                                                    .cursor_pointer()
-                                                    .w(px(18.0))
-                                                    .h(px(18.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(rgb(*col_rgb))
-                                                    .border_2()
-                                                    .border_color(if active {
-                                                        rgb(ACCENT_AMBER)
-                                                    } else {
-                                                        rgba(0xFFFF_FF30)
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.apply_subtitle_color(&h, cx);
-                                                            cx.stop_propagation();
-                                                        }),
-                                                    )
-                                            }),
+                                        crate::storage::SUBTITLE_STYLE_PRESETS.iter().map(|spec| {
+                                            let idx = spec.index;
+                                            let active = cur_style == idx;
+                                            let short_lbl = match idx {
+                                                0 => lang.tr("纯白", "White"),
+                                                1 => lang.tr("柔白", "Soft"),
+                                                2 => lang.tr("暖黄", "Gold"),
+                                                _ => lang.tr("底框", "Box"),
+                                            };
+                                            div()
+                                                .id(("popover-sub-style", usize::from(idx)))
+                                                .cursor_pointer()
+                                                .h(px(24.0))
+                                                .px(px(7.5))
+                                                .rounded(px(6.0))
+                                                .bg(if active {
+                                                    rgba(0xFFFF_FF1F)
+                                                } else {
+                                                    rgba(0xFFFF_FF0C)
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    rgba(0xFFB5_4766)
+                                                } else {
+                                                    rgba(0x0000_0000)
+                                                })
+                                                .hover(|s| s.bg(rgba(0xFFFF_FF1A)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if active {
+                                                    rgb(ACCENT_AMBER)
+                                                } else {
+                                                    rgb(TEXT_SECONDARY)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.apply_subtitle_style_preset(idx, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(short_lbl)
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("popover-sub-bold")
+                                            .cursor_pointer()
+                                            .h(px(24.0))
+                                            .px(px(7.5))
+                                            .rounded(px(6.0))
+                                            .bg(if is_bold {
+                                                rgba(0xFFFF_FF1F)
+                                            } else {
+                                                rgba(0xFFFF_FF0C)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_bold {
+                                                rgba(0xFFB5_4766)
+                                            } else {
+                                                rgba(0x0000_0000)
+                                            })
+                                            .hover(|s| s.bg(rgba(0xFFFF_FF1A)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if is_bold {
+                                                rgb(ACCENT_AMBER)
+                                            } else {
+                                                rgb(TEXT_SECONDARY)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_subtitle_bold(cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("B"),
                                     ),
                             ),
                     )
@@ -1794,30 +2180,35 @@ impl PlayerView {
                             .h(px(28.0))
                             .px(px(8.0))
                             .rounded(px(6.0))
-                            .bg(rgba(0xFFB5_4718))
+                            .bg(if editor_open {
+                                rgba(0xFFB5_4730)
+                            } else {
+                                rgba(0xFFB5_4718)
+                            })
+                            .border_1()
+                            .border_color(rgba(0xFFB5_474D))
                             .hover(|s| s.bg(rgba(0xFFB5_472E)))
                             .flex()
                             .items_center()
                             .justify_center()
                             .gap(px(6.0))
                             .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(ACCENT_AMBER))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.sub_direct_adjust_open = !this.sub_direct_adjust_open;
-                                    this.active_popover = ActivePopover::None;
+                                    this.toggle_interactive_subtitle_editor(cx);
                                     cx.stop_propagation();
-                                    cx.notify();
                                 }),
                             )
                             .child(icon(icons::SUBTITLES, 12.0, rgb(ACCENT_AMBER)))
                             .child(lang.tr(
-                                "在画面上直接拖动位置 / 换色 (或 Alt+拖动)",
-                                "Drag Position & Color on Video (or Alt+Drag)",
+                                "在画面上直接拖动 / 缩放字幕…",
+                                "Adjust Subtitles Directly on Video…",
                             )),
-                    ),
-            )
+                    )
+            })
             // Bottom Footer: Playback Speed Quick Pills
             .child(
                 div()
