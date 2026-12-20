@@ -42,6 +42,7 @@ const KNOWN_MEDIA_EXTS: &[&str] = &[
     "vtt", "sub", "idx", "sup", "lrc",
 ];
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const KNOWN_GPU_WORDS: &[&str] = &[
     "GeForce",
     "RTX",
@@ -381,6 +382,7 @@ fn probe_dxgi_adapters_summary() -> String {
 /// Formats a GPU adapter summary strictly from static vendor names, canonical `&'static str` GPU
 /// family words (accepted only for recognized silicon vendors), PCI `VendorId:DeviceId`, and
 /// numeric memory sizes — never passing through arbitrary model tokens or driver nicknames.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[must_use]
 pub fn format_gpu_adapter_privacy_safe(
     vendor_id: u32,
