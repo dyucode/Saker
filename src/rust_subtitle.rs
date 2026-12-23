@@ -173,6 +173,7 @@ pub struct AssStyleInfo {
 struct RustSubtitleTrack {
     id: i64,
     label: String,
+    source_path: Option<String>,
     is_embedded: bool,
     mkv_track_num: u64,
     cues: Vec<SubtitleCue>,
@@ -181,6 +182,21 @@ struct RustSubtitleTrack {
 }
 
 impl RustSubtitleTrack {
+    /// Clamps any existing bitmap cue on this track that starts before `clamp_end_secs` and ends
+    /// after `clamp_end_secs` (handling cross-cluster PGS `Clear` and replacement `Show` events).
+    fn clamp_open_bitmap_cues(&mut self, clamp_end_secs: f64) {
+        let mut modified = false;
+        let upper = self.cues.partition_point(|c| c.start_secs < clamp_end_secs);
+        for c in self.cues[..upper].iter_mut().rev().take(8) {
+            if c.bitmap.is_some() && c.end_secs > clamp_end_secs && clamp_end_secs > c.start_secs {
+                c.end_secs = clamp_end_secs;
+                modified = true;
+            }
+        }
+        if modified {
+            self.prefix_max_end = Self::build_prefix_max_end(&self.cues);
+        }
+    }
     fn build_prefix_max_end(cues: &[SubtitleCue]) -> Vec<f64> {
         let mut prefix = Vec::with_capacity(cues.len());
         let mut cur_max = f64::NEG_INFINITY;
@@ -1230,11 +1246,31 @@ fn build_mkv_sub_index(reader: &mut PingPongReader<File>) -> Option<MkvSubIndex>
     })
 }
 
-type MkvClusterScanOut = (u64, f64, Vec<(u64, SubtitleCue)>);
+enum MkvScannedSubEvent {
+    Cue(u64, SubtitleCue),
+    PgsClear(u64, f64),
+}
+
+type MkvClusterScanOut = (u64, f64, Vec<MkvScannedSubEvent>);
+
+#[inline]
+const fn is_mkv_segment_level_id(id: u64) -> bool {
+    matches!(
+        id,
+        0x1F43_B675 // Cluster
+            | 0x1C53_BB6B // Cues
+            | 0x1654_AE6B // Tracks
+            | 0x1549_A966 // Info
+            | 0x1043_A770 // Chapters
+            | 0x1254_C367 // Tags
+            | 0x1941_A469 // Attachments
+            | 0x114D_9B74 // SeekHead
+    )
+}
 
 /// Scans MKV Clusters starting at `start_offset` up to `target_end_secs`, skipping all video/audio
-/// block bytes via `SeekFrom::Current` (`0` payload allocs) and collecting every text subtitle cue!
-/// Returns `(next_cluster_offset, last_cluster_ts_secs, newly_extracted_cues)`.
+/// block bytes via `SeekFrom::Current` (`0` payload allocs) and collecting every text/PGS subtitle event!
+/// Returns `(next_cluster_offset, last_cluster_ts_secs, newly_extracted_events)`.
 fn scan_mkv_clusters_for_subtitles(
     reader: &mut PingPongReader<File>,
     index: &MkvSubIndex,
@@ -1242,6 +1278,7 @@ fn scan_mkv_clusters_for_subtitles(
     target_end_secs: f64,
     max_clusters: usize,
     scanned_clusters: &mut HashSet<u64>,
+    pgs_decoders: &mut HashMap<u64, crate::rust_pgs::PgsDecoder>,
 ) -> std::io::Result<MkvClusterScanOut> {
     const ID_CLUSTER: u64 = 0x1F43_B675;
     const ID_CLUSTER_TS: u64 = 0xE7;
@@ -1250,8 +1287,7 @@ fn scan_mkv_clusters_for_subtitles(
     const ID_BLOCK_DURATION: u64 = 0x9B;
     const ID_SIMPLE_BLOCK: u64 = 0xA3;
 
-    let mut extracted: Vec<(u64, SubtitleCue)> = Vec::new();
-    let mut pgs_decoders: HashMap<u64, crate::rust_pgs::PgsDecoder> = HashMap::new();
+    let mut extracted: Vec<MkvScannedSubEvent> = Vec::new();
     let track_map: HashMap<u64, &MkvSubTrackMeta> =
         index.tracks.iter().map(|t| (t.track_number, t)).collect();
 
@@ -1267,12 +1303,13 @@ fn scan_mkv_clusters_for_subtitles(
             break;
         };
         let body_start = pos.saturating_add(hdr_len as u64);
-        let body_end = sz_opt.map_or(index.segment_end, |s| {
+        let cluster_unknown_size = sz_opt.is_none();
+        let mut body_end = sz_opt.map_or(index.segment_end, |s| {
             body_start.saturating_add(s).min(index.segment_end)
         });
 
         if id != ID_CLUSTER {
-            if body_end <= pos {
+            if cluster_unknown_size || body_end <= pos {
                 break;
             }
             pos = body_end;
@@ -1284,7 +1321,7 @@ fn scan_mkv_clusters_for_subtitles(
         let mut cluster_ts_ticks = 0_u64;
         let mut cur = body_start;
 
-        if already_scanned {
+        if already_scanned && !cluster_unknown_size {
             // Read only Cluster Timestamp (first element) and skip the whole already-cached cluster!
             if let Ok(Some((ID_CLUSTER_TS, thdr, Some(tsz)))) = read_ebml_hdr_reader(reader)
                 && tsz <= 8
@@ -1307,10 +1344,17 @@ fn scan_mkv_clusters_for_subtitles(
         while cur < body_end {
             reader.seek(SeekFrom::Start(cur))?;
             let Some((cid, chdr, csz_opt)) = read_ebml_hdr_reader(reader)? else {
+                body_end = cur;
                 break;
             };
+            // Unknown-size Clusters (live recordings) terminate at the next Segment-level element.
+            if cluster_unknown_size && is_mkv_segment_level_id(cid) {
+                body_end = cur;
+                break;
+            }
             let cbs = cur.saturating_add(chdr as u64);
             let Some(csz) = csz_opt else {
+                body_end = cur;
                 break;
             };
             let cbe = cbs.saturating_add(csz).min(body_end);
@@ -1343,30 +1387,36 @@ fn scan_mkv_clusters_for_subtitles(
                                 for ev in dec.feed_mkv_block(start_s, &blk[3..]) {
                                     match ev {
                                         crate::rust_pgs::PgsDisplayEvent::Show(pgs) => {
-                                            if let Some(cue) = pgs_cue_to_subtitle_cue(&pgs) {
-                                                extracted.push((track_num, cue));
+                                            if !already_scanned
+                                                && let Some(cue) = pgs_cue_to_subtitle_cue(&pgs)
+                                            {
+                                                extracted.push(MkvScannedSubEvent::PgsClear(
+                                                    track_num,
+                                                    cue.start_secs,
+                                                ));
+                                                extracted
+                                                    .push(MkvScannedSubEvent::Cue(track_num, cue));
                                             }
                                         }
                                         crate::rust_pgs::PgsDisplayEvent::Clear(clear_s) => {
-                                            if let Some((_, prev)) = extracted
-                                                .iter_mut()
-                                                .rev()
-                                                .find(|(tn, _)| *tn == track_num)
-                                                && clear_s > prev.start_secs
-                                            {
-                                                prev.end_secs = clear_s;
+                                            if !already_scanned {
+                                                extracted.push(MkvScannedSubEvent::PgsClear(
+                                                    track_num, clear_s,
+                                                ));
                                             }
                                         }
                                     }
                                 }
-                            } else if let Some(cue) = parse_mkv_subtitle_block(
-                                &meta.codec_id,
-                                &blk[3..],
-                                start_s,
-                                0.0,
-                                &meta.ass_styles,
-                            ) {
-                                extracted.push((track_num, cue));
+                            } else if !already_scanned
+                                && let Some(cue) = parse_mkv_subtitle_block(
+                                    &meta.codec_id,
+                                    &blk[3..],
+                                    start_s,
+                                    0.0,
+                                    &meta.ass_styles,
+                                )
+                            {
+                                extracted.push(MkvScannedSubEvent::Cue(track_num, cue));
                             }
                         }
                     }
@@ -1411,30 +1461,36 @@ fn scan_mkv_clusters_for_subtitles(
                                 for ev in dec.feed_mkv_block(start_s, &bs[vlen + 3..]) {
                                     match ev {
                                         crate::rust_pgs::PgsDisplayEvent::Show(pgs) => {
-                                            if let Some(cue) = pgs_cue_to_subtitle_cue(&pgs) {
-                                                extracted.push((track_num, cue));
+                                            if !already_scanned
+                                                && let Some(cue) = pgs_cue_to_subtitle_cue(&pgs)
+                                            {
+                                                extracted.push(MkvScannedSubEvent::PgsClear(
+                                                    track_num,
+                                                    cue.start_secs,
+                                                ));
+                                                extracted
+                                                    .push(MkvScannedSubEvent::Cue(track_num, cue));
                                             }
                                         }
                                         crate::rust_pgs::PgsDisplayEvent::Clear(clear_s) => {
-                                            if let Some((_, prev)) = extracted
-                                                .iter_mut()
-                                                .rev()
-                                                .find(|(tn, _)| *tn == track_num)
-                                                && clear_s > prev.start_secs
-                                            {
-                                                prev.end_secs = clear_s;
+                                            if !already_scanned {
+                                                extracted.push(MkvScannedSubEvent::PgsClear(
+                                                    track_num, clear_s,
+                                                ));
                                             }
                                         }
                                     }
                                 }
-                            } else if let Some(cue) = parse_mkv_subtitle_block(
-                                &meta.codec_id,
-                                &bs[vlen + 3..],
-                                start_s,
-                                dur_s,
-                                &meta.ass_styles,
-                            ) {
-                                extracted.push((track_num, cue));
+                            } else if !already_scanned
+                                && let Some(cue) = parse_mkv_subtitle_block(
+                                    &meta.codec_id,
+                                    &bs[vlen + 3..],
+                                    start_s,
+                                    dur_s,
+                                    &meta.ass_styles,
+                                )
+                            {
+                                extracted.push(MkvScannedSubEvent::Cue(track_num, cue));
                             }
                         }
                     }
@@ -1444,7 +1500,12 @@ fn scan_mkv_clusters_for_subtitles(
             cur = cbe;
         }
 
-        completed.push(pos);
+        if !already_scanned {
+            completed.push(pos);
+        }
+        if body_end <= pos {
+            break;
+        }
         pos = body_end;
         if last_cluster_ts > target_end_secs {
             break;
@@ -1460,6 +1521,7 @@ fn scan_mkv_clusters_for_subtitles(
 // =============================================================================
 
 struct SubtitleStoreInner {
+    video_gen: u64,
     tracks: Vec<RustSubtitleTrack>,
     next_id: i64,
     selected_track_id: Option<i64>,
@@ -1470,6 +1532,7 @@ struct SubtitleStoreInner {
 impl SubtitleStoreInner {
     fn new() -> Self {
         Self {
+            video_gen: 0,
             tracks: Vec::new(),
             next_id: 1,
             selected_track_id: None,
@@ -1583,9 +1646,15 @@ impl RustSubtitleManager {
     }
 
     pub fn clear(&self) {
+        let _ = self.clear_and_bump_gen();
+    }
+
+    fn clear_and_bump_gen(&self) -> u64 {
         *self.streamer.lock() = None;
         self.delay_ms.store(0, Ordering::Release);
         let mut g = self.inner.lock();
+        g.video_gen = g.video_gen.wrapping_add(1);
+        let gen_id = g.video_gen;
         g.tracks.clear();
         g.next_id = 1;
         g.selected_track_id = None;
@@ -1594,12 +1663,13 @@ impl RustSubtitleManager {
             self.cue_gen.fetch_add(1, Ordering::Release);
         }
         self.tracks_gen.fetch_add(1, Ordering::Release);
+        gen_id
     }
 
     /// Resets subtitle state for a newly opened video and launches a non-blocking background
     /// Matroska Cluster text-subtitle streamer when `path` is `.mkv` / `.webm`.
     pub fn reset_for_video(&self, path: &str, start_secs: f64) {
-        self.clear();
+        let expected_video_gen = self.clear_and_bump_gen();
         let is_mkv = Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
@@ -1630,6 +1700,7 @@ impl RustSubtitleManager {
                 crate::video_host::set_current_thread_qos(crate::video_host::ThreadQoS::Eco);
                 run_mkv_subtitle_streamer(
                     &path_owned,
+                    expected_video_gen,
                     &inner,
                     &delay_ms,
                     &cue_gen,
@@ -1724,10 +1795,20 @@ impl RustSubtitleManager {
             .unwrap_or("Subtitle");
         let label = format!("{stem} · {}", ext.to_uppercase());
 
+        let norm_path = std::fs::canonicalize(path).map_or_else(
+            |_| path.trim().replace('\\', "/"),
+            |p| p.to_string_lossy().into_owned(),
+        );
+
         let d_ms = self.delay_ms.load(Ordering::Relaxed);
         let mut g = self.inner.lock();
-        // Avoid duplicate registration of the same external subtitle label
-        if let Some(existing) = g.tracks.iter().find(|t| !t.is_embedded && t.label == label) {
+        // Deduplicate strictly by normalized source path so `Subs/en.srt` and `Extras/en.srt` never collide!
+        if let Some(existing) = g.tracks.iter().find(|t| {
+            !t.is_embedded
+                && t.source_path
+                    .as_deref()
+                    .is_some_and(|sp| sp.eq_ignore_ascii_case(&norm_path))
+        }) {
             let eid = existing.id;
             if select || g.selected_track_id.is_none() {
                 g.selected_track_id = Some(eid);
@@ -1745,6 +1826,7 @@ impl RustSubtitleManager {
         g.tracks.push(RustSubtitleTrack {
             id,
             label,
+            source_path: Some(norm_path),
             is_embedded: false,
             mkv_track_num: 0,
             cues,
@@ -1895,6 +1977,7 @@ impl RustSubtitleManager {
 #[allow(clippy::too_many_arguments)]
 fn run_mkv_subtitle_streamer(
     path: &str,
+    expected_video_gen: u64,
     inner: &Arc<Mutex<SubtitleStoreInner>>,
     delay_ms: &Arc<AtomicI64>,
     cue_gen: &Arc<AtomicU64>,
@@ -1911,16 +1994,36 @@ fn run_mkv_subtitle_streamer(
     let Ok(mut reader) = PingPongReader::with_cancel(raw_file, Arc::clone(cancel_gen)) else {
         return;
     };
-    let Some(index) = build_mkv_sub_index(&mut reader) else {
+    // Retry `build_mkv_sub_index` if an early `notify_seek` (e.g. auto-resume) bumped `cancel_gen`
+    // while reading the MKV header/SeekHead/Cues!
+    let mut parsed_index: Option<MkvSubIndex> = None;
+    for _ in 0..8 {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        reader.refresh_cancel_snapshot();
+        let before_cancel = cancel_gen.load(Ordering::Acquire);
+        if let Some(idx) = build_mkv_sub_index(&mut reader) {
+            parsed_index = Some(idx);
+            break;
+        }
+        if cancel_gen.load(Ordering::Acquire) == before_cancel {
+            break;
+        }
+    }
+    let Some(index) = parsed_index else {
         return;
     };
     if shutdown.load(Ordering::Acquire) {
         return;
     }
 
-    // Register all discovered embedded MKV text subtitle tracks into `RustSubtitleManager`
+    // Register all discovered embedded MKV text/PGS subtitle tracks into `RustSubtitleManager`
     {
         let mut g = inner.lock();
+        if g.video_gen != expected_video_gen {
+            return;
+        }
         let mut preferred_id: Option<i64> = None;
         for tm in &index.tracks {
             let id = g.next_id;
@@ -1955,6 +2058,7 @@ fn run_mkv_subtitle_streamer(
             g.tracks.push(RustSubtitleTrack {
                 id,
                 label,
+                source_path: None,
                 is_embedded: true,
                 mkv_track_num: tm.track_number,
                 cues: Vec::new(),
@@ -1970,6 +2074,7 @@ fn run_mkv_subtitle_streamer(
     let _ = wake_tx.try_send(WakeSignal::StateChanged);
 
     let mut scanned_clusters: HashSet<u64> = HashSet::new();
+    let mut pgs_decoders: HashMap<u64, crate::rust_pgs::PgsDecoder> = HashMap::new();
     let mut recovered = Vec::new();
     let mut cursor_offset: u64 = index.segment_data_start;
     let mut cursor_ts_secs: f64 = -1.0;
@@ -1984,12 +2089,14 @@ fn run_mkv_subtitle_streamer(
             cur_seek != seen_seek_seq || cursor_ts_secs < 0.0 || play_pts < cursor_ts_secs - 60.0;
         if need_jump {
             seen_seek_seq = cur_seek;
+            pgs_decoders.clear();
             // Reuse the existing SMB file handle + `PingPongReader` cache (`0` extra SMB `CREATE` round-trips!)
             reader.refresh_cancel_snapshot();
 
             // Recover long events by reading only their indexed clusters, even over SMB.
             let target = (play_pts - delay_ms.load(Ordering::Relaxed) as f64 / 1000.0).max(0.0);
             let anchor_pts = (target - 4.0).max(0.0);
+            let mut tmp_pgs = HashMap::new();
             for anchor in index
                 .cues
                 .iter()
@@ -2005,6 +2112,7 @@ fn run_mkv_subtitle_streamer(
                         target,
                         1,
                         &mut scanned_clusters,
+                        &mut tmp_pgs,
                     )
                 {
                     recovered.extend(events);
@@ -2046,9 +2154,14 @@ fn run_mkv_subtitle_streamer(
             target_horizon,
             2,
             &mut scanned_clusters,
+            &mut pgs_decoders,
         ) {
-            Ok((next_off, last_ts, mut new_cues)) => {
-                new_cues.append(&mut recovered);
+            Ok((next_off, last_ts, mut new_events)) => {
+                if !recovered.is_empty() {
+                    let mut combined = std::mem::take(&mut recovered);
+                    combined.append(&mut new_events);
+                    new_events = combined;
+                }
                 if next_off <= cursor_offset {
                     cursor_offset = index.segment_end;
                 } else {
@@ -2057,22 +2170,43 @@ fn run_mkv_subtitle_streamer(
                 if last_ts > cursor_ts_secs {
                     cursor_ts_secs = last_ts;
                 }
-                if !new_cues.is_empty() {
+                if !new_events.is_empty() {
                     let d_ms = delay_ms.load(Ordering::Relaxed);
                     let mut g = inner.lock();
-                    for (tnum, cue) in new_cues {
-                        if let Some(tr) = g
-                            .tracks
-                            .iter_mut()
-                            .find(|t| t.is_embedded && t.mkv_track_num == tnum)
-                        {
-                            let key = (
-                                tnum,
-                                (cue.start_secs * 1000.0).round() as i64,
-                                fnv1a_hash_str(&cue.text),
-                            );
-                            if tr.cue_keys.insert(key) {
-                                tr.insert_cue_sorted(cue);
+                    if g.video_gen != expected_video_gen {
+                        return;
+                    }
+                    for ev in new_events {
+                        match ev {
+                            MkvScannedSubEvent::PgsClear(tnum, clear_s) => {
+                                if let Some(tr) = g
+                                    .tracks
+                                    .iter_mut()
+                                    .find(|t| t.is_embedded && t.mkv_track_num == tnum)
+                                {
+                                    tr.clamp_open_bitmap_cues(clear_s);
+                                }
+                            }
+                            MkvScannedSubEvent::Cue(tnum, cue) => {
+                                if let Some(tr) = g
+                                    .tracks
+                                    .iter_mut()
+                                    .find(|t| t.is_embedded && t.mkv_track_num == tnum)
+                                {
+                                    let sig = cue.bitmap.as_ref().map_or_else(
+                                        || fnv1a_hash_str(&cue.text),
+                                        |b| {
+                                            0x8000_0000_0000_0000
+                                                | (u64::from(b.x) << 32)
+                                                | (u64::from(b.y) << 16)
+                                                | u64::from(b.width)
+                                        },
+                                    );
+                                    let key = (tnum, (cue.start_secs * 1000.0).round() as i64, sig);
+                                    if tr.cue_keys.insert(key) {
+                                        tr.insert_cue_sorted(cue);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2103,7 +2237,9 @@ mod tests {
         let cue =
             parse_mkv_subtitle_block("S_TEXT/UTF8", b"Long cue", 90.0, 149.9, &HashMap::default())
                 .ok_or("missing cue")?;
-        assert!((cue.end_secs - 239.9).abs() < 0.001);
+        if (cue.end_secs - 239.9).abs() >= 0.001 {
+            return Err("long MKV cue duration was truncated");
+        }
         Ok(())
     }
 
@@ -2188,27 +2324,36 @@ Dialogue: 0,0:00:12.00,0:00:13.00,Default,,0,0,0,,{\p1}m 0 0 l 100 0 100 100
             }
             let t1 = std::time::Instant::now();
             let mut scanned = HashSet::new();
+            let mut pgs_dec = HashMap::new();
             let anchor_pos = index
                 .cues
                 .partition_point(|c| c.pts_secs <= 50.0)
                 .saturating_sub(1);
             let start_off = index.cues[anchor_pos].abs_offset;
-            let (_, _, cues) = scan_mkv_clusters_for_subtitles(
+            let (_, _, events) = scan_mkv_clusters_for_subtitles(
                 &mut reader,
                 &index,
                 start_off,
                 120.0,
                 24,
                 &mut scanned,
+                &mut pgs_dec,
             )
             .map_err(|_| "scan_mkv_clusters_for_subtitles failed")?;
+            let cues: Vec<&SubtitleCue> = events
+                .iter()
+                .filter_map(|ev| match ev {
+                    MkvScannedSubEvent::Cue(_, c) => Some(c),
+                    MkvScannedSubEvent::PgsClear(_, _) => None,
+                })
+                .collect();
             let scan_ms = t1.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "[Stage3 Sub Bench] NAS E04.mkv embedded ASS index={idx_ms:.1}ms ({} tracks, {} cues) | 70s cluster scan={scan_ms:.1}ms ({} extracted lines, sample={:?})",
                 index.tracks.len(),
                 index.cues.len(),
                 cues.len(),
-                cues.first().map(|(_, c)| c.text.as_str())
+                cues.first().map(|c| c.text.as_str())
             );
             if cues.is_empty() {
                 return Err("expected extracted ASS cues from NAS E04.mkv Clusters");
@@ -2247,6 +2392,7 @@ Dialogue: 0,0:00:12.00,0:00:13.00,Default,,0,0,0,,{\p1}m 0 0 l 100 0 100 100
         store.tracks.push(RustSubtitleTrack {
             id: 1,
             label: "Test".into(),
+            source_path: None,
             is_embedded: false,
             mkv_track_num: 0,
             cues,

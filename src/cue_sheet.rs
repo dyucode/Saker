@@ -14,6 +14,7 @@ pub struct CueTrack {
     pub title: String,
     pub performer: String,
     pub start_secs: f64,
+    pub audio_path: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +23,36 @@ pub struct CueSheet {
     pub album_performer: String,
     pub audio_path: PathBuf,
     pub tracks: Vec<CueTrack>,
+}
+
+impl CueSheet {
+    /// Returns `true` when tracks reference more than one distinct backing audio file
+    /// (e.g. EAC 1-file-per-track `.cue` rips rather than a single-image CD rip).
+    #[must_use]
+    pub fn is_multi_file(&self) -> bool {
+        let Some(first) = self.tracks.first() else {
+            return false;
+        };
+        let first_s = first.audio_path.to_string_lossy();
+        self.tracks.iter().skip(1).any(|t| {
+            !t.audio_path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&first_s)
+        })
+    }
+
+    /// Returns the ordered deduplicated audio file list for multi-file `.cue` playlists.
+    #[must_use]
+    pub fn distinct_track_files(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(self.tracks.len());
+        for t in &self.tracks {
+            let p = t.audio_path.to_string_lossy().into_owned();
+            if !p.is_empty() && !out.last().is_some_and(|prev| prev.eq_ignore_ascii_case(&p)) {
+                out.push(p);
+            }
+        }
+        out
+    }
 }
 
 /// Decodes raw text bytes using UTF-8 first, falling back to Windows ANSI/GBK (`CP936`) so
@@ -78,60 +109,72 @@ pub fn parse_cue_file(cue_path: &Path) -> Result<CueSheet, String> {
     parse_cue_str(&text, base_dir, cue_path)
 }
 
+#[inline]
+fn strip_ascii_prefix_nocase<'a>(s: &'a str, prefix_ascii: &str) -> Option<&'a str> {
+    let head = s.get(..prefix_ascii.len())?;
+    head.eq_ignore_ascii_case(prefix_ascii)
+        .then(|| &s[prefix_ascii.len()..])
+}
+
 /// Parses `.cue` text relative to `base_dir`.
 pub fn parse_cue_str(text: &str, base_dir: &Path, cue_path: &Path) -> Result<CueSheet, String> {
     let mut album_title = String::new();
     let mut album_performer = String::new();
-    let mut file_ref = String::new();
-    let mut tracks: Vec<CueTrack> = Vec::new();
-    let mut cur_track: Option<CueTrack> = None;
+    let mut first_file_ref = String::new();
+    let mut current_file_ref = String::new();
+    let mut tracks: Vec<(CueTrack, String)> = Vec::new();
+    let mut cur_track: Option<(CueTrack, String)> = None;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("REM ") {
+        if line.is_empty() || strip_ascii_prefix_nocase(line, "REM ").is_some() {
             continue;
         }
-        let upper = line.to_ascii_uppercase();
-        if upper.starts_with("FILE ") {
-            if let Some(quoted) = extract_quoted_or_first_arg(&line[5..])
-                && file_ref.is_empty()
-            {
-                file_ref = quoted;
+        if let Some(rest) = strip_ascii_prefix_nocase(line, "FILE ") {
+            if let Some(quoted) = extract_quoted_or_first_arg(rest) {
+                if first_file_ref.is_empty() {
+                    first_file_ref.clone_from(&quoted);
+                }
+                current_file_ref = quoted;
             }
-        } else if upper.starts_with("TRACK ") {
+        } else if let Some(rest) = strip_ascii_prefix_nocase(line, "TRACK ") {
             if let Some(t) = cur_track.take() {
                 tracks.push(t);
             }
-            let num = line[6..]
+            let num = rest
                 .split_whitespace()
                 .next()
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or((tracks.len() + 1) as u32);
-            cur_track = Some(CueTrack {
-                number: num,
-                title: String::new(),
-                performer: String::new(),
-                start_secs: 0.0,
-            });
-        } else if upper.starts_with("TITLE ") {
-            if let Some(val) = extract_quoted_or_rest(&line[6..]) {
-                if let Some(ref mut t) = cur_track {
+            cur_track = Some((
+                CueTrack {
+                    number: num,
+                    title: String::new(),
+                    performer: String::new(),
+                    start_secs: 0.0,
+                    audio_path: PathBuf::new(),
+                },
+                current_file_ref.clone(),
+            ));
+        } else if let Some(rest) = strip_ascii_prefix_nocase(line, "TITLE ") {
+            if let Some(val) = extract_quoted_or_rest(rest) {
+                if let Some((ref mut t, _)) = cur_track {
                     t.title = val;
                 } else if album_title.is_empty() {
                     album_title = val;
                 }
             }
-        } else if upper.starts_with("PERFORMER ") {
-            if let Some(val) = extract_quoted_or_rest(&line[10..]) {
-                if let Some(ref mut t) = cur_track {
+        } else if let Some(rest) = strip_ascii_prefix_nocase(line, "PERFORMER ") {
+            if let Some(val) = extract_quoted_or_rest(rest) {
+                if let Some((ref mut t, _)) = cur_track {
                     t.performer = val;
                 } else if album_performer.is_empty() {
                     album_performer = val;
                 }
             }
-        } else if upper.starts_with("INDEX 01 ")
-            && let Some(ref mut t) = cur_track
-            && let Some(secs) = parse_cue_timestamp(line[9..].trim())
+        } else if let Some(rest) = strip_ascii_prefix_nocase(line, "INDEX 01 ")
+            && let Some((ref mut t, _)) = cur_track
+            && let Some(secs) = parse_cue_timestamp(rest.trim())
         {
             t.start_secs = secs;
         }
@@ -144,22 +187,32 @@ pub fn parse_cue_str(text: &str, base_dir: &Path, cue_path: &Path) -> Result<Cue
         return Err("CUE sheet contains no audio tracks".to_string());
     }
 
-    // Fill missing track performers from album performer and default empty titles
-    for t in &mut tracks {
+    let primary_audio_path = resolve_cue_audio_path(base_dir, &first_file_ref, cue_path);
+    let mut resolved_tracks = Vec::with_capacity(tracks.len());
+    // Fill missing track performers from album performer, default empty titles, and resolve per-track FILE
+    for (mut t, fref) in tracks {
         if t.performer.is_empty() {
             t.performer.clone_from(&album_performer);
         }
         if t.title.is_empty() {
             t.title = format!("Track {:02}", t.number);
         }
+        t.audio_path = if fref.is_empty() || fref.eq_ignore_ascii_case(&first_file_ref) {
+            primary_audio_path.clone()
+        } else {
+            resolve_cue_audio_path(base_dir, &fref, cue_path)
+        };
+        resolved_tracks.push(t);
     }
 
-    let audio_path = resolve_cue_audio_path(base_dir, &file_ref, cue_path);
+    let audio_path = resolved_tracks
+        .first()
+        .map_or_else(|| primary_audio_path.clone(), |t| t.audio_path.clone());
     Ok(CueSheet {
         album_title,
         album_performer,
         audio_path,
-        tracks,
+        tracks: resolved_tracks,
     })
 }
 
@@ -257,6 +310,31 @@ FILE "CDImage.flac" WAVE
             || sheet.tracks[2].performer != "Pink Floyd (Live)"
         {
             return Err("performer inheritance/override mismatch");
+        }
+        if sheet.is_multi_file() {
+            return Err("single-image CUE sheet wrongly flagged as multi-file");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_multi_file_cue_sheet_per_track_paths() -> Result<(), &'static str> {
+        let sample = r#"
+PERFORMER "宇多田ヒカル"
+TITLE "First Love"
+FILE "01 - Automatic.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Automatic"
+    INDEX 01 00:00:00
+FILE "02 - First Love.flac" WAVE
+  TRACK 02 AUDIO
+    TITLE "First Love"
+    INDEX 01 00:00:00
+"#;
+        let sheet = parse_cue_str(sample, Path::new("album_dir"), Path::new("album.cue"))
+            .map_err(|_| "multi-file CUE parse failed")?;
+        if !sheet.is_multi_file() || sheet.distinct_track_files().len() != 2 {
+            return Err("multi-file CUE sheet did not preserve distinct per-track audio paths");
         }
         Ok(())
     }

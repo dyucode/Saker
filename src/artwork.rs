@@ -9,11 +9,12 @@
 use crate::mmap_io::ReadOnlyMmap;
 use gpui::{Image, ImageFormat};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
 const FALLBACK_READ_CAP: usize = 4 * 1024 * 1024;
+const MAX_FALLBACK_MOOV_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Attempts to extract an embedded JPEG or PNG album cover from a local MP3, FLAC, or M4A/ALAC file.
 #[must_use]
@@ -27,14 +28,82 @@ pub fn extract_embedded_artwork(path: &str) -> Option<Arc<Image>> {
     }
     // Fallback if another process holds a write lock on the file
     let mut file = File::open(path).ok()?;
-    let len = file
-        .metadata()
-        .map_or(FALLBACK_READ_CAP, |m| m.len() as usize)
+    let file_len = file.metadata().map(|m| m.len()).ok()?;
+    let cap = usize::try_from(file_len)
+        .unwrap_or(FALLBACK_READ_CAP)
         .min(FALLBACK_READ_CAP);
-    let mut buf = vec![0_u8; len];
-    let n = file.read(&mut buf).ok()?;
-    let (fmt, bytes) = extract_artwork_from_slice(&buf[..n])?;
-    Some(Arc::new(Image::from_bytes(fmt, bytes)))
+    let mut buf = vec![0_u8; cap];
+    let n = read_up_to(&mut file, &mut buf)?;
+    if let Some((fmt, bytes)) = extract_artwork_from_slice(&buf[..n]) {
+        return Some(Arc::new(Image::from_bytes(fmt, bytes)));
+    }
+    // Trailing-`moov` M4A/ALAC/MP4 (where `mdat` > 4 MiB precedes `moov`): seek-skip `mdat`!
+    if n >= 8
+        && &buf[4..8] == b"ftyp"
+        && let Some((fmt, bytes)) = extract_mp4_covr_via_seek(&mut file, file_len)
+    {
+        return Some(Arc::new(Image::from_bytes(fmt, bytes)));
+    }
+    None
+}
+
+fn read_up_to<R: Read>(reader: &mut R, mut dst: &mut [u8]) -> Option<usize> {
+    let mut total = 0_usize;
+    while !dst.is_empty() {
+        match reader.read(dst) {
+            Ok(0) => break,
+            Ok(k) => {
+                total += k;
+                dst = &mut dst[k..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return (total > 0).then_some(total),
+        }
+    }
+    Some(total)
+}
+
+fn extract_mp4_covr_via_seek<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+) -> Option<(ImageFormat, Vec<u8>)> {
+    let mut pos = 0_u64;
+    for _ in 0..128 {
+        if pos.checked_add(8)? > file_len {
+            break;
+        }
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0_u8; 8];
+        reader.read_exact(&mut hdr).ok()?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (hdr_len, box_len) = if size32 == 1 {
+            if pos.checked_add(16)? > file_len {
+                break;
+            }
+            let mut ext = [0_u8; 8];
+            reader.read_exact(&mut ext).ok()?;
+            (16_u64, u64::from_be_bytes(ext))
+        } else if size32 == 0 {
+            (8_u64, file_len - pos)
+        } else {
+            (8_u64, u64::from(size32))
+        };
+        if box_len < hdr_len || pos.checked_add(box_len)? > file_len {
+            break;
+        }
+        if &fourcc == b"moov" {
+            let body_len = box_len - hdr_len;
+            if body_len == 0 || body_len > MAX_FALLBACK_MOOV_BYTES {
+                return None;
+            }
+            let mut moov = vec![0_u8; body_len as usize];
+            reader.read_exact(&mut moov).ok()?;
+            return extract_mp4_covr_from_moov(&moov);
+        }
+        pos += box_len;
+    }
+    None
 }
 
 fn extract_artwork_from_slice(data: &[u8]) -> Option<(ImageFormat, Vec<u8>)> {
@@ -246,6 +315,10 @@ fn parse_flac_picture_block(buf: &[u8]) -> Option<(ImageFormat, Vec<u8>)> {
 /// jumping over multi-hundred-MB `mdat` audio payloads in a single pointer addition!
 fn extract_mp4_covr_slice(data: &[u8]) -> Option<(ImageFormat, Vec<u8>)> {
     let moov = find_iso_box_payload(data, *b"moov")?;
+    extract_mp4_covr_from_moov(moov)
+}
+
+fn extract_mp4_covr_from_moov(moov: &[u8]) -> Option<(ImageFormat, Vec<u8>)> {
     let udta = find_iso_box_payload(moov, *b"udta")?;
     let meta = find_iso_box_payload(udta, *b"meta")?;
     if meta.len() <= 4 {

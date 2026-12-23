@@ -625,6 +625,22 @@ impl RustVideoEngine {
             start_secs: resume,
             gen_id: next_gen,
         });
+        if self.video_thread_handle.lock().is_none() {
+            // Presenter worker thread failed to spawn under extreme OS resource pressure:
+            // trigger immediate compatibility fallback instead of hanging on a black window.
+            *self.mpv_fallback_req.lock() = Some(MpvFallbackRequest {
+                generation: next_gen,
+                path: path.to_string(),
+                position: resume.unwrap_or(0.0),
+                paused: false,
+            });
+            self.cold.lock().last_error =
+                SharedString::new_static("RustVideo worker thread unavailable; falling back");
+            self.hot.has_media.store(false, Ordering::Release);
+            self.hot.cold_gen.fetch_add(1, Ordering::Release);
+            set_display_keep_awake(false);
+            return;
+        }
         self.wake_video_workers();
         set_display_keep_awake(true);
     }
@@ -1110,6 +1126,7 @@ struct D3d11FlipPresenter {
     swap_w: u32,
     swap_h: u32,
     output_is_hdr10: bool,
+    applied_hdr_meta: Option<crate::rust_demux::HdrStaticMetadata>,
     cached_display_hdr: bool,
     cached_display_peak_nits: f32,
     last_hdr_probe: Instant,
@@ -1632,6 +1649,7 @@ impl D3d11FlipPresenter {
                 swap_w: init_w,
                 swap_h: init_h,
                 output_is_hdr10,
+                applied_hdr_meta: None,
                 cached_display_hdr,
                 cached_display_peak_nits,
                 last_hdr_probe: Instant::now(),
@@ -1681,6 +1699,10 @@ impl D3d11FlipPresenter {
         };
 
         if !size_changed && target_fmt == self.swap_fmt {
+            if self.output_is_hdr10 && self.applied_hdr_meta != hdr_meta {
+                apply_swapchain_hdr10_metadata(&self.swapchain, hdr_meta);
+                self.applied_hdr_meta = hdr_meta;
+            }
             return;
         }
 
@@ -1713,9 +1735,11 @@ impl D3d11FlipPresenter {
                     {
                         self.output_is_hdr10 = true;
                         apply_swapchain_hdr10_metadata(&self.swapchain, hdr_meta);
+                        self.applied_hdr_meta = hdr_meta;
                     } else {
                         let _ = sc3.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
                         self.output_is_hdr10 = false;
+                        self.applied_hdr_meta = None;
                     }
                 }
             }
@@ -2980,8 +3004,8 @@ fn soft_limit_sample(x: f32) -> f32 {
     }
 }
 
-/// ITU-R BS.775 normalized multi-channel (`1.0 / 2.0 / 3.0 / 5.1 / 7.1`) -> stereo downmix
-/// preserving full `7.1` rear surround (`BL/BR`) energy with zero digital clipping!
+/// ITU-R BS.775 normalized multi-channel (`1.0 / 2.0 / 3.0 / 4.0 / 5.0 / 5.1 / 6.1 / 7.1`) -> stereo
+/// downmix preserving center dialogue & rear surround (`BL/BR/BC`) energy with zero digital clipping!
 #[inline]
 pub(crate) fn downmix_multichannel_to_stereo(frame: &[f32]) -> (f32, f32) {
     const INV_SQRT2: f32 = 0.707_106_77;
@@ -2989,14 +3013,30 @@ pub(crate) fn downmix_multichannel_to_stereo(frame: &[f32]) -> (f32, f32) {
         0 => (0.0, 0.0),
         1 => (frame[0], frame[0]),
         2 => (frame[0], frame[1]),
-        3..=5 => {
+        3 => {
+            // 3.0: FL(0), FR(1), FC(2)
             let c = frame[2] * INV_SQRT2;
             (
                 soft_limit_sample((frame[0] + c) * 0.72),
                 soft_limit_sample((frame[1] + c) * 0.72),
             )
         }
-        6 | 7 => {
+        4 => {
+            // 4.0 Quad: FL(0), FR(1), BL(2), BR(3)
+            (
+                soft_limit_sample((frame[0] + frame[2] * INV_SQRT2) * 0.72),
+                soft_limit_sample((frame[1] + frame[3] * INV_SQRT2) * 0.72),
+            )
+        }
+        5 => {
+            // 5.0: FL(0), FR(1), FC(2), BL(3), BR(4)
+            let c = frame[2] * INV_SQRT2;
+            (
+                soft_limit_sample((frame[0] + c + frame[3] * INV_SQRT2) * 0.62),
+                soft_limit_sample((frame[1] + c + frame[4] * INV_SQRT2) * 0.62),
+            )
+        }
+        6 => {
             // 5.1: FL(0), FR(1), FC(2), LFE(3), SL/BL(4), SR/BR(5)
             let c = frame[2] * INV_SQRT2;
             let ls = frame[4] * INV_SQRT2;
@@ -3004,6 +3044,14 @@ pub(crate) fn downmix_multichannel_to_stereo(frame: &[f32]) -> (f32, f32) {
             (
                 soft_limit_sample((frame[0] + c + ls) * 0.62),
                 soft_limit_sample((frame[1] + c + rs) * 0.62),
+            )
+        }
+        7 => {
+            // 6.1: FL(0), FR(1), FC(2), LFE(3), BC(4), SL(5), SR(6)
+            let mid = frame[2] * INV_SQRT2 + frame[4] * 0.5;
+            (
+                soft_limit_sample((frame[0] + mid + frame[5] * INV_SQRT2) * 0.56),
+                soft_limit_sample((frame[1] + mid + frame[6] * INV_SQRT2) * 0.56),
             )
         }
         _ => {
@@ -3638,6 +3686,11 @@ fn video_decode_present_loop(
                 && let Some(ref rdr) = stream.reader
             {
                 let _ = seek_mf_reader_all_hns(rdr, (start_pos * 10_000_000.0).round() as i64);
+                if shutdown.load(Ordering::Acquire)
+                    || req.gen_id != load_gen.load(Ordering::Acquire)
+                {
+                    continue;
+                }
             }
 
             hot.video_width.store(stream.src_w, Ordering::Relaxed);
@@ -3834,9 +3887,12 @@ fn video_decode_present_loop(
             ));
             let mut silent_base_pts = last_valid_video_pts;
             let mut silent_wall_origin = Instant::now();
+            let mut last_silent_speed = hot.speed().clamp(0.20, 8.0);
             let mut was_hw_audio_active = false;
             let mut post_seek_grace_frames: u8 = 6;
             let mut start_silent_clock = false;
+            let mut stepped_while_paused_pts: Option<f64> = None;
+            let mut consecutive_present_fails: u32 = 0;
 
             // Spawn low-priority `EcoQoS` background indexer AFTER Frame 0 is already glowing on screen!
             {
@@ -3924,6 +3980,7 @@ fn video_decode_present_loop(
                         let reader = p_rdr.0;
                         let mut seen_seek_seq = p_seek_seq_shared.load(Ordering::Acquire);
                         let mut in_drag_scrub = false;
+                        let mut drag_silent_ep: u32 = 0;
                         let mut last_drag_at = Instant::now();
                         let mut drag_landed_s = p_min_aud;
                         let mut consecutive_video_errs: u32 = 0;
@@ -4197,6 +4254,7 @@ fn video_decode_present_loop(
                                     p_feed.preparing.store(true, Ordering::Release);
                                     p_feed.active_epoch.store(silent_ep, Ordering::Release);
                                     p_vepoch.store(silent_ep, Ordering::Release);
+                                    drag_silent_ep = silent_ep;
                                     p_cur_ep = next_play_ep;
                                     p_pending_pub = p_has_audio;
                                     in_drag_scrub = true;
@@ -4250,12 +4308,6 @@ fn video_decode_present_loop(
                                     {
                                         break;
                                     }
-                                    let _ = p_clock.reset_to_epoch_if_owner(
-                                        drag_landed_s,
-                                        p_cur_ep,
-                                        p_req_gen,
-                                    );
-                                    p_vepoch.store(p_cur_ep, Ordering::Release);
                                     if p_has_audio {
                                         let _ = top_up_audio_ring_raw(
                                             &reader,
@@ -4274,7 +4326,30 @@ fn video_decode_present_loop(
                                             true,
                                             &p_stop,
                                         );
-                                        p_feed.active_epoch.store(p_cur_ep, Ordering::Release);
+                                    }
+                                    // Re-verify generation and absence of newer seek AFTER blocking
+                                    // `top_up_audio_ring_raw`, and only replace `drag_silent_ep`!
+                                    if p_stop.load(Ordering::Acquire)
+                                        || p_req_gen != p_load_gen.load(Ordering::Acquire)
+                                    {
+                                        break;
+                                    }
+                                    if p_seek.has_newer(seen_seek_seq) {
+                                        continue;
+                                    }
+                                    let _ = p_clock.reset_to_epoch_if_owner(
+                                        drag_landed_s,
+                                        p_cur_ep,
+                                        p_req_gen,
+                                    );
+                                    p_vepoch.store(p_cur_ep, Ordering::Release);
+                                    if p_has_audio {
+                                        let _ = p_feed.active_epoch.compare_exchange(
+                                            drag_silent_ep,
+                                            p_cur_ep,
+                                            Ordering::AcqRel,
+                                            Ordering::Relaxed,
+                                        );
                                         p_pending_pub = false;
                                     }
                                     p_feed.preparing.store(false, Ordering::Release);
@@ -4507,6 +4582,25 @@ fn video_decode_present_loop(
             });
             let prod_th_handle = prod_join.as_ref().map(|t| t.thread().clone());
             prod_thread_slot.lock().clone_from(&prod_th_handle);
+            if prod_join.is_none() {
+                if req.gen_id == load_gen.load(Ordering::Acquire)
+                    && !shutdown.load(Ordering::Acquire)
+                {
+                    cold.lock().last_error = SharedString::new_static(
+                        "Failed to spawn video producer thread; switching to compat engine",
+                    );
+                    *mpv_fallback_req.lock() = Some(MpvFallbackRequest {
+                        generation: req.gen_id,
+                        path: req.path.clone(),
+                        position: start_pos,
+                        paused: hot.is_paused.load(Ordering::Acquire),
+                    });
+                    hot.has_media.store(false, Ordering::Release);
+                    hot.cold_gen.fetch_add(1, Ordering::Release);
+                    let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                }
+                continue;
+            }
 
             // P0 #2: Pure Zero-I/O VSync Optical Flip Presenter Loop (`saker-rust-vpres`)!
             while !shutdown.load(Ordering::Acquire)
@@ -4626,9 +4720,11 @@ fn video_decode_present_loop(
                     }
                     let presented =
                         pres.blit_and_present(hwnd_ptr, &mut stream, &prev.sample.0, hq, 0);
+                    stepped_while_paused_pts = None;
                     last_valid_video_pts = prev.pts_secs;
                     silent_base_pts = prev.pts_secs;
                     silent_wall_origin = Instant::now();
+                    last_silent_speed = hot.speed().clamp(0.20, 8.0);
                     hot.position_bits
                         .store(prev.pts_secs.to_bits(), Ordering::Relaxed);
                     let _ = subtitles.sync_for_time(prev.pts_secs);
@@ -4696,10 +4792,12 @@ fn video_decode_present_loop(
                                     last_presented_pts.store(pts_s.to_bits(), Ordering::Release);
                                 }
                                 last_valid_video_pts = pts_s;
+                                stepped_while_paused_pts = Some(pts_s);
                                 hot.position_bits.store(pts_s.to_bits(), Ordering::Relaxed);
                                 master_clock.reset_to(pts_s);
                                 silent_base_pts = pts_s;
                                 silent_wall_origin = Instant::now();
+                                last_silent_speed = hot.speed().clamp(0.20, 8.0);
                                 last_sample = Some(s);
                                 subtitles.sync_for_time(pts_s);
                                 let _ = wake_tx.try_send(WakeSignal::StateChanged);
@@ -4745,6 +4843,16 @@ fn video_decode_present_loop(
                     prev_paused = false;
                     silent_base_pts = hot.position();
                     silent_wall_origin = Instant::now();
+                    last_silent_speed = hot.speed().clamp(0.20, 8.0);
+                    if let Some(stepped_pts) = stepped_while_paused_pts.take()
+                        && has_audio
+                    {
+                        video_seek_mailbox.post(stepped_pts, true);
+                        if let Some(ref pth) = prod_th_handle {
+                            pth.unpark();
+                        }
+                        continue;
+                    }
                 }
 
                 // 4. Pop next pre-decoded zero-copy VRAM frame using epoch-safe `pop_active_video_msg`
@@ -4761,6 +4869,51 @@ fn video_decode_present_loop(
                 };
 
                 if msg.is_eof && msg.sample.is_none() {
+                    // If the audio track is slightly longer than the video stream, hold the final
+                    // presented video frame while `session_feed` finishes draining instead of
+                    // cutting off the last words/music early!
+                    if has_audio {
+                        let aud_drain_deadline = Instant::now() + Duration::from_secs(30);
+                        let mut interrupted_by_seek = false;
+                        while !shutdown.load(Ordering::Acquire)
+                            && req.gen_id == load_gen.load(Ordering::Acquire)
+                            && hot.has_media.load(Ordering::Acquire)
+                            && Instant::now() < aud_drain_deadline
+                        {
+                            if active_video_epoch.load(Ordering::Acquire) != cur_v_ep
+                                || preview_slot.lock().is_some()
+                            {
+                                interrupted_by_seek = true;
+                                break;
+                            }
+                            if hot.current_ao_is_null.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let ring_done = session_feed.decoder_eof.load(Ordering::Acquire)
+                                && session_feed.pcm_ring.is_empty();
+                            if ring_done {
+                                thread::park_timeout(Duration::from_millis(90));
+                                break;
+                            }
+                            if !hot.is_paused.load(Ordering::Acquire) {
+                                let sp = hot.speed().clamp(0.20, 8.0);
+                                let pos = master_clock.current_secs(sp, false);
+                                if pos > hot.position() {
+                                    hot.position_bits.store(pos.to_bits(), Ordering::Relaxed);
+                                }
+                            }
+                            if let Some(ref pth) = prod_th_handle {
+                                pth.unpark();
+                            }
+                            thread::park_timeout(Duration::from_millis(20));
+                        }
+                        if interrupted_by_seek
+                            || shutdown.load(Ordering::Acquire)
+                            || req.gen_id != load_gen.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                    }
                     hot.eof_reached.store(true, Ordering::Release);
                     hot.eof_count.fetch_add(1, Ordering::Release);
                     hot.is_paused.store(true, Ordering::Release);
@@ -4792,6 +4945,7 @@ fn video_decode_present_loop(
                     start_silent_clock = false;
                     silent_base_pts = frame_pts;
                     silent_wall_origin = Instant::now();
+                    last_silent_speed = hot.speed().clamp(0.20, 8.0);
                 }
                 // 5. Pure Zero-I/O Deadline Master Audio Clock Synchronization Loop (`< ±1.5 ms` A-V sync!)
                 let mut skip_present = false;
@@ -4823,6 +4977,7 @@ fn video_decode_present_loop(
                         let c = master_clock.current_secs(speed, false);
                         silent_base_pts = c;
                         silent_wall_origin = Instant::now();
+                        last_silent_speed = speed;
                         c
                     } else {
                         if was_hw_audio_active {
@@ -4830,6 +4985,14 @@ fn video_decode_present_loop(
                             was_hw_audio_active = false;
                             silent_base_pts = master_clock.current_secs(speed, true);
                             silent_wall_origin = Instant::now();
+                            last_silent_speed = speed;
+                        } else if (speed - last_silent_speed).abs() > 1e-4 {
+                            // Rebase silent PTS at the previous speed BEFORE switching multiplier
+                            // so speed changes on silent videos never jump forward or freeze!
+                            silent_base_pts +=
+                                silent_wall_origin.elapsed().as_secs_f64() * last_silent_speed;
+                            silent_wall_origin = Instant::now();
+                            last_silent_speed = speed;
                         }
                         silent_base_pts + silent_wall_origin.elapsed().as_secs_f64() * speed
                     };
@@ -4877,8 +5040,32 @@ fn video_decode_present_loop(
                 }
 
                 if pres.blit_and_present(hwnd_ptr, &mut stream, &sample, hq, 0) {
+                    consecutive_present_fails = 0;
                     rendered_frames.fetch_add(1, Ordering::Relaxed);
                     last_presented_pts.store(frame_pts.to_bits(), Ordering::Release);
+                } else {
+                    let (cw, ch) = query_hwnd_client_size(hwnd_ptr);
+                    if cw > 16 && ch > 16 {
+                        consecutive_present_fails = consecutive_present_fails.saturating_add(1);
+                        if consecutive_present_fails >= 16
+                            && req.gen_id == load_gen.load(Ordering::Acquire)
+                            && !shutdown.load(Ordering::Acquire)
+                        {
+                            cold.lock().last_error = SharedString::new_static(
+                                "D3D11 video presenter failed repeatedly; switching to compat engine",
+                            );
+                            *mpv_fallback_req.lock() = Some(MpvFallbackRequest {
+                                generation: req.gen_id,
+                                path: req.path.clone(),
+                                position: frame_pts.max(0.0),
+                                paused: hot.is_paused.load(Ordering::Acquire),
+                            });
+                            hot.has_media.store(false, Ordering::Release);
+                            hot.cold_gen.fetch_add(1, Ordering::Release);
+                            let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                            break;
+                        }
+                    }
                 }
                 post_seek_grace_frames = post_seek_grace_frames.saturating_sub(1);
                 hot.position_bits

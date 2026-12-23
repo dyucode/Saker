@@ -56,6 +56,7 @@ const OBS_SUB_TEXT: u64 = 26;
 struct TrackChapterCache {
     epoch: u64,
     tracks: Vec<MediaTrack>,
+    external_sub_paths: Vec<String>,
     chapters: Vec<ChapterItem>,
     active_sub_is_bitmap: bool,
 }
@@ -184,6 +185,7 @@ struct ColdMediaMetadata {
     album: SharedString,
     file_path: SharedString,
     current_vo: SharedString,
+    current_ao: SharedString,
     hwdec_current: SharedString,
     audio_codec: SharedString,
     audio_format: SharedString,
@@ -460,10 +462,7 @@ impl PlaybackSnapshot {
         let is_ac3 =
             !is_eac3 && (contains_ascii_nocase(ac, b"ac3") || contains_ascii_nocase(ac, b"ac-3"));
         let is_dts = contains_ascii_nocase(ac, b"dts");
-        let is_dsd = contains_ascii_nocase(ac, b"dsd")
-            || path_s.len() >= 4
-                && (path_s[path_s.len() - 4..].eq_ignore_ascii_case(".dsf")
-                    || path_s[path_s.len() - 4..].eq_ignore_ascii_case(".dff"));
+        let is_dsd = contains_ascii_nocase(ac, b"dsd") || path_has_dsd_extension(path_s);
 
         if is_dsd && hw_hires {
             let dsd_label = if self.audio_samplerate >= 352_800 {
@@ -612,6 +611,7 @@ unsafe impl Sync for SendPtr {}
 #[repr(align(64))]
 pub struct LockFreeSeekMailbox {
     slot: AtomicU64,
+    epoch_tag: AtomicU32,
     seq_gen: AtomicU32,
 }
 
@@ -626,12 +626,18 @@ impl LockFreeSeekMailbox {
     pub const fn new() -> Self {
         Self {
             slot: AtomicU64::new(0),
+            epoch_tag: AtomicU32::new(0),
             seq_gen: AtomicU32::new(0),
         }
     }
 
     #[inline]
     pub fn post(&self, target_secs: f64, exact: bool) {
+        self.post_for_epoch(0, target_secs, exact);
+    }
+
+    #[inline]
+    pub fn post_for_epoch(&self, epoch: u64, target_secs: f64, exact: bool) {
         if !target_secs.is_finite() {
             return;
         }
@@ -653,12 +659,20 @@ impl LockFreeSeekMailbox {
         };
         let hi = u64::from(seq | (u32::from(exact) << 31));
         let lo = u64::from(clamped_f32.to_bits());
+        self.epoch_tag.store(epoch as u32, Ordering::Release);
         self.slot.store((hi << 32) | lo, Ordering::Release);
     }
 
     #[inline]
     pub fn take_if_newer(&self, last_seq: &mut u32) -> Option<(f64, bool)> {
+        self.take_if_newer_with_epoch(last_seq)
+            .map(|(_, secs, exact)| (secs, exact))
+    }
+
+    #[inline]
+    pub fn take_if_newer_with_epoch(&self, last_seq: &mut u32) -> Option<(u32, f64, bool)> {
         let packed = self.slot.load(Ordering::Acquire);
+        let ep = self.epoch_tag.load(Ordering::Acquire);
         let hi = (packed >> 32) as u32;
         let seq = hi & 0x7FFF_FFFF;
         if seq == 0 || seq == *last_seq {
@@ -667,7 +681,7 @@ impl LockFreeSeekMailbox {
         *last_seq = seq;
         let exact = (hi >> 31) != 0;
         let secs = f64::from(f32::from_bits(packed as u32));
-        Some((secs, exact))
+        Some((ep, secs, exact))
     }
 
     #[inline]
@@ -682,6 +696,15 @@ impl LockFreeSeekMailbox {
     pub fn reset(&self) {
         self.slot.store(0, Ordering::Release);
     }
+}
+
+/// Returns `true` when `path` ends in `.dsf` or `.dff` (UTF-8 char-boundary safe).
+#[inline]
+fn path_has_dsd_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dsf") || e.eq_ignore_ascii_case("dff"))
 }
 
 /// Zero-allocation case-insensitive ASCII substring check (`0` `to_ascii_lowercase()` heap allocations!).
@@ -712,7 +735,10 @@ fn is_remote_or_network_media_path(path: &str) -> bool {
         return true;
     }
     let normalized = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\"))
+        {
             return true;
         }
         rest
@@ -908,10 +934,17 @@ pub fn compute_auto_letterbox_subtitle(
 unsafe fn read_tracks_and_bitmap_from_mpv(
     lib: &MpvLib,
     handle: *mut c_void,
-) -> (Vec<MediaTrack>, bool) {
+) -> (Vec<MediaTrack>, Vec<String>, bool) {
     // SAFETY: Caller guarantees valid `mpv_handle`.
     let count = unsafe { lib.get_prop_i64_cstr(handle, c"track-list/count") }.unwrap_or(0);
+    // Query primary `aid` and primary `sid` once so bilingual `secondary-sid` never marks a
+    // secondary subtitle as the primary `selected` track (which would corrupt saved preferences).
+    // SAFETY: Valid `mpv_handle`.
+    let active_aid = unsafe { lib.get_prop_i64_cstr(handle, c"aid") };
+    // SAFETY: Valid `mpv_handle`.
+    let active_sid = unsafe { lib.get_prop_i64_cstr(handle, c"sid") };
     let mut out = Vec::new();
+    let mut ext_paths = Vec::new();
     let mut sub_is_bitmap = false;
     for i in 0..count.clamp(0, 64) {
         // SAFETY: Valid `mpv_handle` property reads.
@@ -921,7 +954,7 @@ unsafe fn read_tracks_and_bitmap_from_mpv(
             continue;
         }
         // SAFETY: Valid `mpv_handle` property reads.
-        let (id, title, lang, codec, selected) = unsafe {
+        let (id, title, lang, codec, ext_file) = unsafe {
             (
                 lib.get_prop_i64(handle, &format!("track-list/{i}/id"))
                     .unwrap_or(0),
@@ -931,9 +964,19 @@ unsafe fn read_tracks_and_bitmap_from_mpv(
                     .unwrap_or_default(),
                 lib.get_prop_string(handle, &format!("track-list/{i}/codec"))
                     .unwrap_or_default(),
-                lib.get_prop_string(handle, &format!("track-list/{i}/selected"))
-                    .is_some_and(|v| v == "yes"),
+                lib.get_prop_string(handle, &format!("track-list/{i}/external-filename")),
             )
+        };
+        if kind == "sub"
+            && let Some(ef) = ext_file
+            && !ef.is_empty()
+        {
+            ext_paths.push(ef);
+        }
+        let selected = if kind == "sub" {
+            active_sid == Some(id)
+        } else {
+            active_aid == Some(id)
         };
         if kind == "sub" && selected && is_bitmap_subtitle_codec(&codec) {
             sub_is_bitmap = true;
@@ -967,7 +1010,7 @@ unsafe fn read_tracks_and_bitmap_from_mpv(
     {
         sub_is_bitmap = true;
     }
-    (out, sub_is_bitmap)
+    (out, ext_paths, sub_is_bitmap)
 }
 
 /// Reads `chapter-list` from `libmpv` strictly on the background `saker-mpv-events` thread.
@@ -1002,6 +1045,7 @@ pub struct MpvEngine {
     cold: Arc<Mutex<ColdMediaMetadata>>,
     track_cache: Arc<Mutex<TrackChapterCache>>,
     media_epoch: Arc<AtomicU64>,
+    seek_dispatch_lock: Arc<Mutex<()>>,
     pending_resume_secs: Arc<Mutex<Option<f64>>>,
     metrics: Mutex<ProcessMetricsSampler>,
     seek_mailbox: Arc<LockFreeSeekMailbox>,
@@ -1301,10 +1345,16 @@ impl MpvEngine {
             .store(initial_spdif_active, Ordering::Release);
         let cold = Arc::new(Mutex::new(ColdMediaMetadata {
             current_vo: SharedString::new_static("gpu-next"),
+            current_ao: SharedString::new_static(if cfg!(target_os = "macos") {
+                "coreaudio"
+            } else {
+                "wasapi"
+            }),
             ..Default::default()
         }));
         let track_cache = Arc::new(Mutex::new(TrackChapterCache::default()));
         let media_epoch = Arc::new(AtomicU64::new(0));
+        let seek_dispatch_lock = Arc::new(Mutex::new(()));
         let pending_resume_secs = Arc::new(Mutex::new(None));
 
         let ev_lib = lib.clone();
@@ -1316,12 +1366,13 @@ impl MpvEngine {
         let ev_media_epoch = media_epoch.clone();
         let ev_resume = pending_resume_secs.clone();
         let ev_wake_tx = wake_tx;
-        let event_thread = thread::Builder::new()
+        let event_thread = match thread::Builder::new()
             .name("saker-mpv-events".into())
             .spawn(move || {
                 let _mmcss = MmcssGuard::register_pro_audio();
                 let ev_handle = ev_handle;
                 let raw_handle = ev_handle.0;
+                let mut eof_signaled_epoch: u64 = 0;
 
                 while !ev_shutdown.load(Ordering::Relaxed) {
                     // TRUE 0-wakeup OS wait (-1.0): wakes ONLY on real mpv events or `mpv_wakeup()`!
@@ -1335,6 +1386,7 @@ impl MpvEngine {
                     match ev.event_id {
                         MPV_EVENT_SHUTDOWN => break,
                         MPV_EVENT_FILE_LOADED => {
+                            eof_signaled_epoch = 0;
                             ev_hot.has_media.store(true, Ordering::Release);
                             ev_hot.eof_reached.store(false, Ordering::Relaxed);
                             if let Some(pos) = ev_resume.lock().take()
@@ -1400,7 +1452,7 @@ impl MpvEngine {
                             }
                             let ep = ev_media_epoch.load(Ordering::Acquire);
                             // SAFETY: `raw_handle` is valid on this background event thread.
-                            let (tracks, sub_is_bmp) =
+                            let (tracks, ext_paths, sub_is_bmp) =
                                 unsafe { read_tracks_and_bitmap_from_mpv(&ev_lib, raw_handle) };
                             // SAFETY: `raw_handle` is valid on this background event thread.
                             let chapters = unsafe { read_chapters_from_mpv(&ev_lib, raw_handle) };
@@ -1409,12 +1461,16 @@ impl MpvEngine {
                                 if ev_media_epoch.load(Ordering::Acquire) == ep {
                                     tc.epoch = ep;
                                     tc.tracks = tracks;
+                                    tc.external_sub_paths = ext_paths;
                                     tc.chapters = chapters;
                                     tc.active_sub_is_bitmap = sub_is_bmp;
                                 }
                             }
                             ev_hot.cold_gen.fetch_add(1, Ordering::Release);
-                            set_display_keep_awake(!ev_hot.is_paused.load(Ordering::Relaxed));
+                            set_display_keep_awake(
+                                !ev_hot.is_audio_only.load(Ordering::Relaxed)
+                                    && !ev_hot.is_paused.load(Ordering::Relaxed),
+                            );
                             let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                         }
                         MPV_EVENT_END_FILE => {
@@ -1427,8 +1483,14 @@ impl MpvEngine {
                                     ev_hot.has_media.store(false, Ordering::Release);
                                     ev_cold.lock().last_error = SharedString::from(err_msg);
                                     ev_hot.cold_gen.fetch_add(1, Ordering::Release);
+                                    set_display_keep_awake(false);
                                 } else if end.reason == MPV_END_FILE_REASON_EOF {
-                                    ev_hot.eof_count.fetch_add(1, Ordering::Release);
+                                    let ep = ev_media_epoch.load(Ordering::Acquire);
+                                    if ep == 0 || eof_signaled_epoch != ep {
+                                        eof_signaled_epoch = ep;
+                                        ev_hot.eof_count.fetch_add(1, Ordering::Release);
+                                    }
+                                    set_display_keep_awake(false);
                                 }
                             }
                             let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
@@ -1450,7 +1512,7 @@ impl MpvEngine {
                             ) {
                                 let ep = ev_media_epoch.load(Ordering::Acquire);
                                 // SAFETY: `raw_handle` is valid on this background event thread.
-                                let (tracks, sub_is_bmp) = unsafe {
+                                let (tracks, ext_paths, sub_is_bmp) = unsafe {
                                     read_tracks_and_bitmap_from_mpv(&ev_lib, raw_handle)
                                 };
                                 {
@@ -1458,6 +1520,7 @@ impl MpvEngine {
                                     if ev_media_epoch.load(Ordering::Acquire) == ep {
                                         tc.epoch = ep;
                                         tc.tracks = tracks;
+                                        tc.external_sub_paths = ext_paths;
                                         tc.active_sub_is_bitmap = sub_is_bmp;
                                     }
                                 }
@@ -1484,6 +1547,9 @@ impl MpvEngine {
                             if prop.data.is_null() {
                                 if ev.reply_userdata == OBS_CURRENT_AO {
                                     ev_hot.current_ao_is_null.store(true, Ordering::Release);
+                                    ev_cold.lock().current_ao = SharedString::new_static("null");
+                                    ev_hot.cold_gen.fetch_add(1, Ordering::Release);
+                                    let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                                 }
                                 continue;
                             }
@@ -1494,7 +1560,10 @@ impl MpvEngine {
                                     let paused = unsafe { *prop.data.cast::<c_int>() } != 0;
                                     ev_hot.is_paused.store(paused, Ordering::Release);
                                     set_display_keep_awake(
-                                        ev_hot.has_media.load(Ordering::Relaxed) && !paused,
+                                        ev_hot.has_media.load(Ordering::Relaxed)
+                                            && !ev_hot.is_audio_only.load(Ordering::Relaxed)
+                                            && !ev_hot.eof_reached.load(Ordering::Relaxed)
+                                            && !paused,
                                     );
                                     let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                                 }
@@ -1524,6 +1593,19 @@ impl MpvEngine {
                                     // SAFETY: `MPV_FORMAT_FLAG` carries a valid `c_int` pointer.
                                     let eof = unsafe { *prop.data.cast::<c_int>() } != 0;
                                     ev_hot.eof_reached.store(eof, Ordering::Relaxed);
+                                    let ep = ev_media_epoch.load(Ordering::Acquire);
+                                    if eof {
+                                        // With `keep-open=yes`, mpv pauses at video EOF and sets
+                                        // `eof-reached=true` without emitting `MPV_EVENT_END_FILE`!
+                                        if ep != 0 && eof_signaled_epoch != ep {
+                                            eof_signaled_epoch = ep;
+                                            ev_hot.eof_count.fetch_add(1, Ordering::Release);
+                                        }
+                                        set_display_keep_awake(false);
+                                        let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
+                                    } else if eof_signaled_epoch == ep {
+                                        eof_signaled_epoch = 0;
+                                    }
                                 }
                                 (OBS_SPEED, MPV_FORMAT_DOUBLE) => {
                                     // SAFETY: `MPV_FORMAT_DOUBLE` carries a valid `f64` pointer.
@@ -1653,9 +1735,17 @@ impl MpvEngine {
                                 }
                                 (OBS_CURRENT_AO, MPV_FORMAT_STRING) => {
                                     // SAFETY: Same as above.
-                                    let is_null = unsafe { read_cstr_prop(prop.data) }
-                                        .is_none_or(|v| v.is_empty() || v == "null");
+                                    let ao_str =
+                                        unsafe { read_cstr_prop(prop.data) }.unwrap_or_default();
+                                    let is_null = ao_str.is_empty() || ao_str == "null";
                                     ev_hot.current_ao_is_null.store(is_null, Ordering::Release);
+                                    ev_cold.lock().current_ao = if is_null {
+                                        SharedString::new_static("null")
+                                    } else {
+                                        SharedString::from(ao_str)
+                                    };
+                                    ev_hot.cold_gen.fetch_add(1, Ordering::Release);
+                                    let _ = ev_wake_tx.try_send(WakeSignal::StateChanged);
                                     // Belt-and-suspenders self-healing: if `wasapi` rejected an
                                     // IEC-61937 bitstream (e.g., TrueHD 7.1 on an ARC-only TV) and
                                     // fell through to `ao=null` while a real audio endpoint exists,
@@ -1686,8 +1776,14 @@ impl MpvEngine {
                     }
                 }
                 set_display_keep_awake(false);
-            })
-            .map_err(|e| format!("Failed to spawn event thread: {e}"))?;
+            }) {
+            Ok(jh) => jh,
+            Err(e) => {
+                // SAFETY: `event_thread` failed to start, so we exclusively own `handle`.
+                unsafe { (lib.mpv_terminate_destroy)(handle) };
+                return Err(format!("Failed to spawn event thread: {e}"));
+            }
+        };
 
         let seek_mailbox = Arc::new(LockFreeSeekMailbox::new());
         let keyframe_index = Arc::new(RwLock::new(Arc::new(KeyframeIndex::default())));
@@ -1697,8 +1793,10 @@ impl MpvEngine {
         let sk_shutdown = shutdown.clone();
         let sk_mailbox = seek_mailbox.clone();
         let sk_hot = hot.clone();
+        let sk_epoch = media_epoch.clone();
+        let sk_lock = seek_dispatch_lock.clone();
 
-        let seek_thread = thread::Builder::new()
+        let seek_thread = match thread::Builder::new()
             .name("saker-seek-worker".into())
             .spawn(move || {
                 use std::io::Write as _;
@@ -1708,8 +1806,8 @@ impl MpvEngine {
                 let mut last_seq = 0_u32;
 
                 while !sk_shutdown.load(Ordering::Acquire) {
-                    if let Some((target_secs, force_exact)) =
-                        sk_mailbox.take_if_newer(&mut last_seq)
+                    if let Some((req_ep, target_secs, force_exact)) =
+                        sk_mailbox.take_if_newer_with_epoch(&mut last_seq)
                     {
                         let audio_only = sk_hot.is_audio_only.load(Ordering::Relaxed);
                         // Keep Video scrub/drop strictly on instant IDR keyframes (`absolute+keyframes`)
@@ -1727,11 +1825,20 @@ impl MpvEngine {
                             let written = cursor.position() as usize;
                             buf[written] = 0;
                             if let Ok(target_cstr) = CStr::from_bytes_with_nul(&buf[..=written]) {
-                                // SAFETY: Valid `mpv_handle`; asynchronous dispatch lets `libmpv`
-                                // immediately cancel & supersede any in-flight stale drag seek
-                                // instead of blocking `300+ ms` over NAS SMB before starting `exact`!
-                                unsafe {
-                                    sk_lib.command_cstr(raw_handle, &[c"seek", target_cstr, flags]);
+                                // Serialize against `load_file` so a late seek dequeued from movie A
+                                // can never be dispatched after `loadfile` for movie B!
+                                let _guard = sk_lock.lock();
+                                let cur_ep = sk_epoch.load(Ordering::Acquire) as u32;
+                                if req_ep == 0 || req_ep == cur_ep {
+                                    // SAFETY: Valid `mpv_handle`; asynchronous dispatch lets `libmpv`
+                                    // immediately cancel & supersede any in-flight stale drag seek
+                                    // instead of blocking `300+ ms` over NAS SMB before starting `exact`!
+                                    unsafe {
+                                        sk_lib.command_cstr(
+                                            raw_handle,
+                                            &[c"seek", target_cstr, flags],
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1739,8 +1846,18 @@ impl MpvEngine {
                     }
                     thread::park_timeout(Duration::from_millis(250));
                 }
-            })
-            .map_err(|e| format!("Failed to spawn seek worker thread: {e}"))?;
+            }) {
+            Ok(jh) => jh,
+            Err(e) => {
+                shutdown.store(true, Ordering::SeqCst);
+                // SAFETY: Wake and join `event_thread` before destroying `handle`.
+                unsafe { (lib.mpv_wakeup)(handle) };
+                let _ = event_thread.join();
+                // SAFETY: `event_thread` has joined and no other worker exists.
+                unsafe { (lib.mpv_terminate_destroy)(handle) };
+                return Err(format!("Failed to spawn seek worker thread: {e}"));
+            }
+        };
 
         let seek_worker_thread_handle = Some(seek_thread.thread().clone());
 
@@ -1783,6 +1900,7 @@ impl MpvEngine {
             cold,
             track_cache,
             media_epoch,
+            seek_dispatch_lock,
             pending_resume_secs,
             metrics: Mutex::new(ProcessMetricsSampler::new()),
             seek_mailbox,
@@ -1895,6 +2013,9 @@ impl MpvEngine {
             snap.album.clone_from(&c.album);
             snap.file_path.clone_from(&c.file_path);
             snap.current_vo.clone_from(&c.current_vo);
+            if !c.current_ao.is_empty() {
+                snap.current_ao.clone_from(&c.current_ao);
+            }
             snap.hwdec_current.clone_from(&c.hwdec_current);
             snap.audio_codec.clone_from(&c.audio_codec);
             snap.audio_format.clone_from(&c.audio_format);
@@ -2074,6 +2195,7 @@ impl MpvEngine {
 
     pub fn load_file(&self, path: &str, start_secs: Option<f64>) {
         let audio_only = is_audio_path(path);
+        let dispatch_guard = self.seek_dispatch_lock.lock();
         let next_epoch = self.media_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.hot.sub_active_lines.store(0, Ordering::Release);
         self.hot.sub_recent_lines.store(0, Ordering::Release);
@@ -2081,6 +2203,7 @@ impl MpvEngine {
             let mut tc = self.track_cache.lock();
             tc.epoch = next_epoch;
             tc.tracks.clear();
+            tc.external_sub_paths.clear();
             tc.chapters.clear();
             tc.active_sub_is_bitmap = false;
         }
@@ -2173,11 +2296,14 @@ impl MpvEngine {
                 .set_prop_cstr(self.handle.0, c"video-aspect-override", c"-1");
             self.lib
                 .set_prop_double_async(self.handle.0, c"panscan", 0.0);
+            self.lib
+                .set_prop_double_async(self.handle.0, c"video-zoom", 0.0);
             self.lib.set_prop_cstr(self.handle.0, c"video-rotate", c"0");
             self.lib.set_prop_cstr(self.handle.0, c"ab-loop-a", c"no");
             self.lib.set_prop_cstr(self.handle.0, c"ab-loop-b", c"no");
             self.lib.set_prop_flag_async(self.handle.0, c"pause", false);
         }
+        drop(dispatch_guard);
         set_display_keep_awake(!audio_only);
     }
 
@@ -2286,14 +2412,29 @@ impl MpvEngine {
     }
 
     pub fn add_subtitle(&self, path: &str) {
+        // Use `cached` so if `sub-auto=fuzzy` already registered this file, mpv selects the
+        // existing track instead of inserting a duplicate subtitle entry!
         // SAFETY: Valid `mpv_handle`.
         unsafe {
             self.lib
-                .command(self.handle.0, &["sub-add", path, "select"]);
+                .command(self.handle.0, &["sub-add", path, "cached"]);
         }
     }
 
     pub fn add_subtitle_auto(&self, path: &str) {
+        let already_loaded = {
+            let ep = self.media_epoch.load(Ordering::Acquire);
+            let tc = self.track_cache.lock();
+            tc.epoch == ep
+                && tc.external_sub_paths.iter().any(|existing| {
+                    existing.eq_ignore_ascii_case(path)
+                        || (Path::new(existing).file_name() == Path::new(path).file_name()
+                            && Path::new(existing).parent() == Path::new(path).parent())
+                })
+        };
+        if already_loaded {
+            return;
+        }
         // SAFETY: Valid `mpv_handle`; registers external subtitle track (`auto` selects if none active).
         unsafe {
             self.lib.command(self.handle.0, &["sub-add", path, "auto"]);
@@ -2614,7 +2755,9 @@ impl MpvEngine {
 
     /// Posts a non-blocking latest-wins scrub coordinate (`< 15 ns`, `0` heap alloc, `0` queue buildup).
     pub fn seek_fast(&self, seconds: f64) {
-        self.seek_mailbox.post(seconds.max(0.0), false);
+        let ep = self.media_epoch.load(Ordering::Acquire);
+        self.seek_mailbox
+            .post_for_epoch(ep, seconds.max(0.0), false);
         if let Some(th) = &self.seek_worker_thread_handle {
             th.unpark();
         }
@@ -2625,7 +2768,8 @@ impl MpvEngine {
 
     /// Posts a non-blocking frame-exact settle seek (guaranteed final arrival on mouse release / click).
     pub fn seek_exact(&self, seconds: f64) {
-        self.seek_mailbox.post(seconds.max(0.0), true);
+        let ep = self.media_epoch.load(Ordering::Acquire);
+        self.seek_mailbox.post_for_epoch(ep, seconds.max(0.0), true);
         if let Some(th) = &self.seek_worker_thread_handle {
             th.unpark();
         }
@@ -3567,6 +3711,23 @@ mod tests {
         }
         if is_remote_or_network_media_path(r"\\?\C:\Movies\Tears_of_Steel_4K_HDR10.mkv") {
             return Err("extended-length local C: path misclassified as remote");
+        }
+        // Regression test: UTF-8 multibyte filenames immediately after `\\?\C:\` or short extensions
+        // must NEVER trigger a char-boundary byte-slice panic!
+        if is_remote_or_network_media_path(r"\\?\C:\电影\样片.avi")
+            || is_remote_or_network_media_path("电影.ts")
+        {
+            return Err("UTF-8 multibyte local path misclassified as remote");
+        }
+        let utf8_snap = PlaybackSnapshot {
+            has_media: true,
+            file_path: SharedString::from("电影.ts"),
+            title: SharedString::from("电影"),
+            ..PlaybackSnapshot::default()
+        };
+        let _ = utf8_snap.detect_premium_badges(Some("普通话"));
+        if path_has_dsd_extension("电影.ts") || !path_has_dsd_extension("曲目.DSF") {
+            return Err("UTF-8 DSD extension check failed");
         }
         if !is_remote_or_network_media_path(r"\\NAS01\Cinema\Dune2_Remux.mkv") {
             return Err("UNC SMB path should be classified as remote");

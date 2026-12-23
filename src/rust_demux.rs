@@ -2341,7 +2341,7 @@ fn is_mf_unsupported_cinema_audio(codec: &str) -> bool {
 
 /// Extracted HDR10 Static Metadata (`MaxCLL`, `MaxFALL`, Mastering Display Luminance) for
 /// `IDXGISwapChain4::SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10)` signaling to OLED/HDR displays!
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HdrStaticMetadata {
     pub max_cll: u16,
     pub max_fall: u16,
@@ -2698,13 +2698,24 @@ fn probe_mp4_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool 
             break;
         }
         if &fourcc == b"moov" {
-            let payload_len = (box_size - hdr_len) as usize;
-            if payload_len == 0 || payload_len > max_moov_bytes {
+            let payload_len_u64 = box_size - hdr_len;
+            if payload_len_u64 == 0 {
                 return false;
             }
+            if payload_len_u64 > max_moov_bytes as u64 {
+                let moov_body_start = pos + hdr_len;
+                let moov_end = pos + box_size;
+                return probe_large_mp4_moov_via_seek(
+                    &mut file,
+                    moov_body_start,
+                    moov_end,
+                    hdmi_passthrough,
+                );
+            }
+            let payload_len = payload_len_u64 as usize;
             let mut moov = vec![0_u8; payload_len];
             if file.read_exact(&mut moov).is_err() {
-                return false;
+                return true;
             }
             if header_contains_dolby_vision_sig(&moov) {
                 return true;
@@ -2769,6 +2780,154 @@ fn probe_mp4_header_requires_compat(path: &str, hdmi_passthrough: bool) -> bool 
         pos += box_size;
     }
     false
+}
+
+/// Reads an ISO-BMFF box header at `pos` inside `[pos..limit]`, returning `(fourcc, body_start, box_end)`.
+fn read_bmff_hdr_at<R: Read + Seek>(
+    reader: &mut R,
+    pos: u64,
+    limit: u64,
+) -> Option<([u8; 4], u64, u64)> {
+    if pos.checked_add(8)? > limit {
+        return None;
+    }
+    reader.seek(SeekFrom::Start(pos)).ok()?;
+    let mut hdr = [0_u8; 8];
+    reader.read_exact(&mut hdr).ok()?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    let (box_size, hdr_len) = if size32 == 1 {
+        if pos.checked_add(16)? > limit {
+            return None;
+        }
+        let mut ext = [0_u8; 8];
+        reader.read_exact(&mut ext).ok()?;
+        (u64::from_be_bytes(ext), 16_u64)
+    } else if size32 == 0 {
+        (limit - pos, 8_u64)
+    } else {
+        (u64::from(size32), 8_u64)
+    };
+    if box_size < hdr_len || pos.checked_add(box_size)? > limit {
+        return None;
+    }
+    Some((fourcc, pos + hdr_len, pos + box_size))
+}
+
+fn find_bmff_child_at<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    target: [u8; 4],
+) -> Option<(u64, u64)> {
+    let mut cur = start;
+    for _ in 0..256 {
+        if cur + 8 > end {
+            break;
+        }
+        let (fcc, bstart, bend) = read_bmff_hdr_at(reader, cur, end)?;
+        if fcc == target {
+            return Some((bstart, bend));
+        }
+        cur = bend;
+    }
+    None
+}
+
+/// Seek-walks a large `moov` atom (`> 512 KiB` on NAS or `> 8 MiB` locally) without allocating
+/// multi-megabyte `stsz`/`stco` sample tables: reads only `hdlr` (~48 B) and `stsd` (<= 64 KiB)
+/// per track, failing safe (`true` -> `libmpv`) if headers are unreadable or unsupported.
+fn probe_large_mp4_moov_via_seek<R: Read + Seek>(
+    reader: &mut R,
+    moov_body_start: u64,
+    moov_end: u64,
+    hdmi_passthrough: bool,
+) -> bool {
+    const MAX_STSD_BYTES: u64 = 64 * 1024;
+    let mut video: Option<VideoTrackInfo> = None;
+    let mut audio_tracks: Vec<AudioTrackInfo> = Vec::new();
+    let mut sub_tracks: Vec<SubtitleTrackInfo> = Vec::new();
+    let mut saw_any_trak = false;
+
+    let mut cur = moov_body_start;
+    for _ in 0..256 {
+        if cur + 8 > moov_end {
+            break;
+        }
+        let Some((fcc, bstart, bend)) = read_bmff_hdr_at(reader, cur, moov_end) else {
+            return true;
+        };
+        cur = bend;
+        if &fcc != b"trak" {
+            continue;
+        }
+        saw_any_trak = true;
+        let Some((mdia_s, mdia_e)) = find_bmff_child_at(reader, bstart, bend, *b"mdia") else {
+            continue;
+        };
+        let Some((hdlr_s, hdlr_e)) = find_bmff_child_at(reader, mdia_s, mdia_e, *b"hdlr") else {
+            continue;
+        };
+        let hdlr_len = hdlr_e.saturating_sub(hdlr_s).min(64) as usize;
+        if hdlr_len < 12 {
+            continue;
+        }
+        let mut hdlr = [0_u8; 64];
+        if reader.seek(SeekFrom::Start(hdlr_s)).is_err()
+            || reader.read_exact(&mut hdlr[..hdlr_len]).is_err()
+        {
+            return true;
+        }
+        let kind = match &hdlr[8..12] {
+            b"vide" => TrackKind::Video,
+            b"soun" => TrackKind::Audio,
+            b"sbtl" | b"text" | b"subp" => return true,
+            _ => continue,
+        };
+        let Some((minf_s, minf_e)) = find_bmff_child_at(reader, mdia_s, mdia_e, *b"minf") else {
+            continue;
+        };
+        let Some((stbl_s, stbl_e)) = find_bmff_child_at(reader, minf_s, minf_e, *b"stbl") else {
+            continue;
+        };
+        let Some((stsd_s, stsd_e)) = find_bmff_child_at(reader, stbl_s, stbl_e, *b"stsd") else {
+            continue;
+        };
+        let stsd_len_u64 = stsd_e.saturating_sub(stsd_s);
+        if stsd_len_u64 == 0 || stsd_len_u64 > MAX_STSD_BYTES {
+            return true;
+        }
+        let mut stsd = vec![0_u8; stsd_len_u64 as usize];
+        if reader.seek(SeekFrom::Start(stsd_s)).is_err() || reader.read_exact(&mut stsd).is_err() {
+            return true;
+        }
+        if header_contains_dolby_vision_sig(&stsd) {
+            return true;
+        }
+        parse_mp4_stsd_entry(
+            &stsd,
+            0,
+            stsd.len(),
+            1,
+            kind,
+            "",
+            &mut video,
+            &mut audio_tracks,
+            &mut sub_tracks,
+        );
+    }
+
+    if !saw_any_trak {
+        return true;
+    }
+    !sub_tracks.is_empty()
+        || audio_tracks.iter().any(|a| {
+            is_mf_unsupported_cinema_audio(&a.codec_name)
+                || (hdmi_passthrough && is_hdmi_bitstream_eligible_audio(&a.codec_name))
+        })
+        || video
+            .as_ref()
+            .is_some_and(|v| v.codec == VideoCodecId::Other)
 }
 
 #[cfg(test)]

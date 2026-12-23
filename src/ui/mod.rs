@@ -502,14 +502,18 @@ impl PlayerView {
             video_host: Arc::new(Mutex::new(None)),
             engine: Arc::new(Mutex::new(None)),
         };
+        let display_ctrl = Arc::new(Mutex::new(crate::display_ctrl::DisplayController::new()));
         let thumbnailer = Arc::new(ThumbnailEngine::new(wake_tx.clone()));
 
         // Wire OS-level window close (Alt+F4 / Taskbar Close / WM_CLOSE) with zero deadlock!
         let close_handles = handles.clone();
+        let close_display = display_ctrl.clone();
         let close_thumbs = thumbnailer.clone();
         let close_hwnd = gpui_hwnd;
         window.on_window_should_close(cx, move |_window, cx| {
             close_thumbs.clear();
+            // Synchronously restore desktop refresh rate & SDR BEFORE `process::exit(0)` bypasses `Drop`!
+            close_display.lock().cancel_and_restore_all();
             if let Some(eng) = close_handles.engine.lock().clone() {
                 let snap = eng.snapshot();
                 if snap.has_media && !snap.file_path.is_empty() {
@@ -651,7 +655,7 @@ impl PlayerView {
             ),
             last_sub_cue_gen: 0,
             last_sub_tracks_gen: 0,
-            display_ctrl: Arc::new(Mutex::new(crate::display_ctrl::DisplayController::new())),
+            display_ctrl,
             last_display_sync_key: (false, false, false, 0, false, false),
             ab_loop_ui: None,
             stats_pos: (14.0, 44.0),
@@ -981,6 +985,7 @@ impl PlayerView {
                         // before the first UI snapshot sync (prevents silent black screen on fast fail).
                         if !hot_has_media && let Some(fb) = eng.take_mpv_fallback_request() {
                             view.last_fallback_note = Some("RustVideo->libmpv");
+                            let saved_speed = eng.hot().speed();
                             // Respect the exact recovery position from the failed session (including 0.0s
                             // if the user started from the beginning) instead of re-applying stale history!
                             let resume = if fb.position > 0.5 {
@@ -996,6 +1001,9 @@ impl PlayerView {
                                     host.set_visible(true);
                                 }
                                 mpv_backend.load_file(&fb.path, resume);
+                                if (saved_speed - 1.0).abs() > 1e-3 {
+                                    mpv_backend.set_speed(saved_speed);
+                                }
                                 if fb.paused {
                                     mpv_backend.toggle_pause();
                                 }
@@ -1995,6 +2003,7 @@ impl PlayerView {
             && !want_rust_audio
             && RustVideoEngine::can_play_pure_rust_with_config(path, self.config.hdmi_passthrough);
 
+        let mut carried_volume_mute: Option<(f64, bool)> = None;
         if let Some(existing) = self.engine() {
             let matches = match &existing {
                 MediaBackend::RustAudio(_) => want_rust_audio,
@@ -2004,6 +2013,10 @@ impl PlayerView {
             if matches {
                 return Some(existing);
             }
+            carried_volume_mute = Some((
+                existing.hot().volume(),
+                existing.hot().is_muted.load(Ordering::Acquire),
+            ));
             // Drop old backend BEFORE creating a new swapchain on `host.wid()` (DXGI 1-swapchain-per-HWND rule!)
             existing.stop_for_exit();
             *self.handles.engine.lock() = None;
@@ -2029,9 +2042,19 @@ impl PlayerView {
             }
         }
 
+        let apply_carried_audio = |backend: &MediaBackend| {
+            if let Some((vol, muted)) = carried_volume_mute {
+                backend.set_volume(vol);
+                if muted && !backend.hot().is_muted.load(Ordering::Acquire) {
+                    backend.toggle_mute();
+                }
+            }
+        };
+
         if want_rust_audio {
             let rust_eng = Arc::new(RustAudioEngine::new(self.wake_tx.clone(), &self.config));
             let backend = MediaBackend::RustAudio(rust_eng);
+            apply_carried_audio(&backend);
             *self.handles.engine.lock() = Some(backend.clone());
             self.init_error = None;
             return Some(backend);
@@ -2071,6 +2094,7 @@ impl PlayerView {
                 &self.config,
             ));
             let backend = MediaBackend::RustVideo(rust_vid);
+            apply_carried_audio(&backend);
             *self.handles.engine.lock() = Some(backend.clone());
             self.init_error = None;
             return Some(backend);
@@ -2079,6 +2103,7 @@ impl PlayerView {
         match MpvEngine::new(host.wid(), self.wake_tx.clone(), &self.config) {
             Ok(eng) => {
                 let backend = MediaBackend::Mpv(Arc::new(eng));
+                apply_carried_audio(&backend);
                 *self.handles.engine.lock() = Some(backend.clone());
                 self.init_error = None;
                 Some(backend)
@@ -2238,9 +2263,10 @@ impl PlayerView {
         }
     }
 
-    /// Bulletproof graceful shutdown: saves progress, silences & stops mpv, hides windows, quits cleanly.
+    /// Bulletproof graceful shutdown: saves progress, restores display Hz/HDR, silences & stops mpv, hides windows, quits cleanly.
     fn exit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_current_progress();
+        self.display_ctrl.lock().cancel_and_restore_all();
         self.thumbnailer.clear();
         self.thumb_bound_key = None;
         if let Some(eng) = self.engine() {
@@ -2296,37 +2322,20 @@ impl PlayerView {
     /// (`0` synchronous disk syscalls on the GPUI 165Hz UI thread during playback).
     fn save_current_progress_eco(&mut self) {
         if self.snapshot.has_media && !self.snapshot.file_path.is_empty() {
-            let path = self.snapshot.file_path.as_ref();
-            let title = self.snapshot.title.as_ref();
-            let pos = self.snapshot.position;
-            let dur = self.snapshot.duration;
             let choices = PlaybackChoices::capture(
                 &self.tracks,
                 self.engine().map_or(0, |e| e.sub_delay_ms()),
             );
-            self.history.retain(|e| !e.path.eq_ignore_ascii_case(path));
-            self.history.insert(
-                0,
-                WatchHistoryEntry {
-                    path: path.to_string(),
-                    title: if title.is_empty() {
-                        path.to_string()
-                    } else {
-                        title.to_string()
-                    },
-                    position_secs: if dur > 10.0 && pos > dur - 10.0 {
-                        0.0
-                    } else {
-                        pos.max(0.0)
-                    },
-                    duration_secs: dur.max(0.0),
-                    choices,
-                },
-            );
-            if self.history.len() > 16 {
-                self.history.truncate(16);
+            if crate::storage::merge_watch_progress(
+                &mut self.history,
+                self.snapshot.file_path.as_ref(),
+                self.snapshot.title.as_ref(),
+                self.snapshot.position,
+                self.snapshot.duration,
+                choices,
+            ) {
+                save_history_async_eco(self.history.clone());
             }
-            save_history_async_eco(self.history.clone());
         }
     }
 
@@ -2368,6 +2377,7 @@ impl PlayerView {
         // Run display mode / HDR switching OFF the GPUI render frame so `WM_DISPLAYCHANGE` never
         // stalls or blacks out the mid-frame swapchain, then signal the UI thread to `host.sync_now()`
         // so `Arc<NativeVideoHost>` is NEVER owned or dropped on a background thread!
+        let seq = self.display_ctrl.lock().issue_seq();
         let ctrl = self.display_ctrl.clone();
         let sync_flag = self.pending_host_sync.clone();
         let wake_tx = self.wake_tx.clone();
@@ -2376,6 +2386,9 @@ impl PlayerView {
             .name("saker-disp-sync".into())
             .spawn(move || {
                 let mut g = ctrl.lock();
+                if !g.is_current_seq(seq) {
+                    return;
+                }
                 let hdr_changed = g.sync_hdr_state(hwnd, want_hdr);
                 let rr_changed = g.sync_refresh_rate(hwnd, want_fps).is_some();
                 drop(g);
@@ -2423,7 +2436,7 @@ impl PlayerView {
 
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.save_current_progress();
-        self.display_ctrl.lock().restore_all();
+        self.display_ctrl.lock().cancel_and_restore_all();
         self.last_display_sync_key = (false, false, false, 0, false, false);
         self.ab_loop_ui = None;
         if let Some(eng) = self.engine() {
@@ -2538,9 +2551,25 @@ impl PlayerView {
                         }
                         match res {
                             Ok(sheet) => {
-                                let audio_p = sheet.audio_path.to_string_lossy().into_owned();
-                                view.active_cue = Some(sheet);
-                                view.open_media_path(&audio_p, allow_resume, allow_resize, cx);
+                                if sheet.is_multi_file() {
+                                    let files = sheet.distinct_track_files();
+                                    if let Some(first_p) = files.first().cloned() {
+                                        view.active_cue = None;
+                                        view.playlist = files;
+                                        view.playlist_index = 0;
+                                        view.open_media_path_ext(
+                                            &first_p,
+                                            allow_resume,
+                                            allow_resize,
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                } else {
+                                    let audio_p = sheet.audio_path.to_string_lossy().into_owned();
+                                    view.active_cue = Some(sheet);
+                                    view.open_media_path(&audio_p, allow_resume, allow_resize, cx);
+                                }
                             }
                             Err(err) => view.show_osd(icons::CLOSE, err, cx),
                         }
@@ -2551,6 +2580,7 @@ impl PlayerView {
             .detach();
             return;
         }
+        let mut rebuild_playlist = rebuild_playlist;
         let cue_parsed = if is_cue {
             match crate::cue_sheet::parse_cue_file(Path::new(trimmed)) {
                 Ok(sheet) => Some(sheet),
@@ -2568,7 +2598,17 @@ impl PlayerView {
         );
         let media_path = resolved_media_path.as_str();
         if let Some(sheet) = cue_parsed {
-            self.active_cue = Some(sheet);
+            if sheet.is_multi_file() {
+                let files = sheet.distinct_track_files();
+                if !files.is_empty() {
+                    self.playlist = files;
+                    self.playlist_index = 0;
+                    rebuild_playlist = false;
+                }
+                self.active_cue = None;
+            } else {
+                self.active_cue = Some(sheet);
+            }
         } else if !self
             .active_cue
             .as_ref()
@@ -2717,6 +2757,8 @@ impl PlayerView {
                                 // Bitmap external subtitle (`.sup` / `.sub` / `.idx`): seamlessly
                                 // hand off to full-compat subtitle pipeline at live position!
                                 let live_pos = view.snapshot.position;
+                                let saved_paused = cur_eng.hot().is_paused.load(Ordering::Acquire);
+                                let saved_speed = cur_eng.hot().speed();
                                 drop(cur_eng);
                                 if let Some(mpv_eng) =
                                     view.ensure_engine_for_path_inner(&expected_path, true)
@@ -2725,6 +2767,12 @@ impl PlayerView {
                                         host.set_visible(true);
                                     }
                                     mpv_eng.load_file(&expected_path, Some(live_pos));
+                                    if (saved_speed - 1.0).abs() > 1e-3 {
+                                        mpv_eng.set_speed(saved_speed);
+                                    }
+                                    if saved_paused {
+                                        mpv_eng.toggle_pause();
+                                    }
                                     Some(mpv_eng)
                                 } else {
                                     None
@@ -3279,6 +3327,7 @@ impl PlayerView {
                         .await;
                     let _ = update_view_safe(win_handle, &this, cx, |view, cx| {
                         view.save_current_progress();
+                        view.display_ctrl.lock().cancel_and_restore_all();
                         if let Some(hwnd) = view.gpui_hwnd {
                             hide_hwnd_and_quit(hwnd);
                         }
@@ -3523,12 +3572,20 @@ impl PlayerView {
         let active_engine = if needs_mpv_switch {
             let cur_media = self.snapshot.file_path.to_string();
             let cur_pos = self.snapshot.position;
+            let saved_paused = engine.hot().is_paused.load(Ordering::Acquire);
+            let saved_speed = engine.hot().speed();
             drop(engine);
             if let Some(mpv_eng) = self.ensure_engine_for_path_inner(&cur_media, true) {
                 if let Some(host) = self.video_host() {
                     host.set_visible(true);
                 }
                 mpv_eng.load_file(&cur_media, Some(cur_pos));
+                if (saved_speed - 1.0).abs() > 1e-3 {
+                    mpv_eng.set_speed(saved_speed);
+                }
+                if saved_paused {
+                    mpv_eng.toggle_pause();
+                }
                 Some(mpv_eng)
             } else {
                 None

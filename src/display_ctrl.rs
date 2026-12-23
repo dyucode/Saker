@@ -227,16 +227,37 @@ struct SavedRefreshMode {
 /// RAII Win32 Display Controller for automatic Windows HDR switching & fullscreen refresh-rate lock.
 #[derive(Default)]
 pub struct DisplayController {
+    /// Monotonic generation token issued on the UI thread so out-of-order background
+    /// `saker-disp-sync` threads never re-apply 24Hz/HDR after fullscreen exit or shutdown.
+    latest_seq: u64,
     #[cfg(target_os = "windows")]
     hdr_enabled_by_us: Option<HdrTargetKey>,
     #[cfg(target_os = "windows")]
-    saved_refresh: Option<SavedRefreshMode>,
+    saved_refreshes: Vec<SavedRefreshMode>,
 }
 
 impl DisplayController {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Issues the next monotonic display-sync sequence number. Background display workers must
+    /// verify [`Self::is_current_seq`] after acquiring the controller mutex before mutating OS state.
+    pub const fn issue_seq(&mut self) -> u64 {
+        self.latest_seq = self.latest_seq.wrapping_add(1);
+        self.latest_seq
+    }
+
+    #[must_use]
+    pub const fn is_current_seq(&self, seq: u64) -> bool {
+        self.latest_seq == seq
+    }
+
+    /// Invalidates any in-flight background display worker and synchronously restores desktop Hz + SDR.
+    pub fn cancel_and_restore_all(&mut self) {
+        self.latest_seq = self.latest_seq.wrapping_add(1);
+        self.restore_all();
     }
 
     /// Synchronizes Windows Advanced Color (HDR) state for the monitor hosting `hwnd`.
@@ -284,8 +305,18 @@ impl DisplayController {
 
     pub fn restore_hdr(&mut self) -> bool {
         #[cfg(target_os = "windows")]
-        if let Some(key) = self.hdr_enabled_by_us.take() {
-            return set_ccd_hdr_state(key, false);
+        if let Some(key) = self.hdr_enabled_by_us {
+            if set_ccd_hdr_state(key, false) {
+                self.hdr_enabled_by_us = None;
+                return true;
+            }
+            // Retry once after a brief DisplayConfig settle pause; retain `hdr_enabled_by_us` if
+            // the display topology is transiently busy so `restore_all()` on exit can retry.
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if set_ccd_hdr_state(key, false) {
+                self.hdr_enabled_by_us = None;
+                return true;
+            }
         }
         false
     }
@@ -308,6 +339,16 @@ impl DisplayController {
                 return None;
             }
             let dev_name = query_monitor_device_name(hwnd as *mut c_void)?;
+            // If fullscreen window moved to a second monitor, restore every previously switched
+            // monitor first so Monitor A is never stranded at 24 Hz!
+            self.saved_refreshes.retain(|saved| {
+                if saved.device_name == dev_name {
+                    true
+                } else {
+                    !restore_exact_display_mode(&saved.device_name, saved.original_mode)
+                }
+            });
+
             let cur_mode = query_current_devmode(&dev_name)?;
             let avail_hz = enumerate_matching_refresh_rates(&dev_name, &cur_mode);
             let vrr_capable = probe_dxgi_vrr_supported();
@@ -318,25 +359,35 @@ impl DisplayController {
                 vrr_capable,
             )?;
 
-            if let Some(ref saved) = self.saved_refresh
-                && saved.device_name == dev_name
-                && saved.active_hz == target_hz
+            if let Some(existing) = self
+                .saved_refreshes
+                .iter()
+                .find(|s| s.device_name == dev_name)
+                && existing.active_hz == target_hz
             {
                 return None;
             }
 
             let orig_mode = self
-                .saved_refresh
-                .as_ref()
-                .filter(|s| s.device_name == dev_name)
+                .saved_refreshes
+                .iter()
+                .find(|s| s.device_name == dev_name)
                 .map_or(cur_mode, |s| s.original_mode);
 
             if apply_refresh_rate(&dev_name, cur_mode, target_hz) {
-                self.saved_refresh = Some(SavedRefreshMode {
-                    device_name: dev_name,
-                    original_mode: orig_mode,
-                    active_hz: target_hz,
-                });
+                if let Some(slot) = self
+                    .saved_refreshes
+                    .iter_mut()
+                    .find(|s| s.device_name == dev_name)
+                {
+                    slot.active_hz = target_hz;
+                } else {
+                    self.saved_refreshes.push(SavedRefreshMode {
+                        device_name: dev_name,
+                        original_mode: orig_mode,
+                        active_hz: target_hz,
+                    });
+                }
                 return Some(target_hz);
             }
             None
@@ -345,8 +396,17 @@ impl DisplayController {
 
     pub fn restore_refresh_rate(&mut self) {
         #[cfg(target_os = "windows")]
-        if let Some(saved) = self.saved_refresh.take() {
-            restore_exact_display_mode(&saved.device_name, saved.original_mode);
+        {
+            if self.saved_refreshes.is_empty() {
+                return;
+            }
+            self.saved_refreshes.retain(|saved| {
+                if restore_exact_display_mode(&saved.device_name, saved.original_mode) {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                !restore_exact_display_mode(&saved.device_name, saved.original_mode)
+            });
         }
     }
 
@@ -617,27 +677,46 @@ fn apply_refresh_rate(
 fn restore_exact_display_mode(
     device_name: &[u16; 32],
     mut orig_mode: windows_sys::Win32::Graphics::Gdi::DEVMODEW,
-) {
+) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+        ChangeDisplaySettingsExW, DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
+        DM_PELSHEIGHT, DM_PELSWIDTH,
     };
     orig_mode.dmFields = DM_DISPLAYFREQUENCY | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
     // SAFETY: Restores the exact saved `DEVMODEW` for ONLY this monitor (avoids full multi-monitor
     // desktop layout rebuild caused by passing `NULL`!).
     unsafe {
-        let _ = ChangeDisplaySettingsExW(
+        ChangeDisplaySettingsExW(
             device_name.as_ptr(),
             &raw const orig_mode,
             std::ptr::null_mut(),
             0,
             std::ptr::null(),
-        );
+        ) == DISP_CHANGE_SUCCESSFUL
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_display_controller_seq_invalidation() -> Result<(), &'static str> {
+        let mut ctrl = DisplayController::new();
+        let s1 = ctrl.issue_seq();
+        if !ctrl.is_current_seq(s1) {
+            return Err("fresh sequence must be current");
+        }
+        let s2 = ctrl.issue_seq();
+        if ctrl.is_current_seq(s1) || !ctrl.is_current_seq(s2) {
+            return Err("stale sequence must be invalidated by newer issue_seq");
+        }
+        ctrl.cancel_and_restore_all();
+        if ctrl.is_current_seq(s2) {
+            return Err("cancel_and_restore_all must invalidate in-flight sequence");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_auto_refresh_rate_integer_multiple_selection() -> Result<(), &'static str> {

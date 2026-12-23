@@ -989,7 +989,9 @@ pub fn load_config() -> SakerConfig {
 /// Writes `content` to a sibling `.tmp` file first and atomically replaces `target` so crashes
 /// or concurrent shutdowns never truncate `config.json` or `history.json` to an empty file.
 fn atomic_write_text(target: &Path, content: &str) {
-    let tmp = target.with_extension(format!("json.tmp.{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = target.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     if std::fs::write(&tmp, content).is_ok() {
         if std::fs::rename(&tmp, target).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -1085,6 +1087,109 @@ pub fn save_history_async_eco(entries: Vec<WatchHistoryEntry>) {
         });
 }
 
+/// Updates `entries` in-memory with the latest playback snapshot without performing disk I/O.
+///
+/// Guards against slow-NAS / pre-load snapshots (`duration_secs <= 0.0`) wiping an existing saved
+/// resume position or track/subtitle preference when the user closes or switches files mid-open.
+pub fn merge_watch_progress(
+    entries: &mut Vec<WatchHistoryEntry>,
+    path: &str,
+    title: &str,
+    position_secs: f64,
+    duration_secs: f64,
+    choices: PlaybackChoices,
+) -> bool {
+    let healed_path = repair_utf8_mojibake(path.trim());
+    if healed_path.is_empty() {
+        return false;
+    }
+    let path = healed_path.as_str();
+    let healed_title = normalize_media_metadata(title);
+    let title = healed_title.as_str();
+    let clean_dur = if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs
+    } else {
+        0.0
+    };
+    let clean_pos = if clean_dur > 10.0 && position_secs > clean_dur - 10.0 {
+        0.0
+    } else if position_secs.is_finite() && position_secs >= 0.0 {
+        position_secs
+    } else {
+        0.0
+    };
+
+    let existing = entries
+        .iter()
+        .position(|e| e.path.eq_ignore_ascii_case(path))
+        .map(|idx| entries.remove(idx));
+
+    let display = if !title.trim().is_empty() {
+        title.to_string()
+    } else if let Some(ref prev) = existing
+        && !prev.title.trim().is_empty()
+    {
+        prev.title.clone()
+    } else {
+        Path::new(path)
+            .file_name()
+            .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
+    };
+
+    let (final_pos, final_dur, final_choices) = if let Some(prev) = existing {
+        if clean_dur <= 0.0 {
+            // Stream has not finished probing/loading yet (or live stream): promote to front of
+            // recent history without erasing previously saved resume position or track preferences!
+            let merged_choices = if choices == PlaybackChoices::default() {
+                prev.choices
+            } else {
+                choices
+            };
+            (
+                if clean_pos > 0.0 {
+                    clean_pos
+                } else {
+                    prev.position_secs
+                },
+                prev.duration_secs,
+                merged_choices,
+            )
+        } else {
+            let merged_choices = if choices.audio.is_none() && choices.subtitle.is_none() {
+                PlaybackChoices {
+                    audio: prev.choices.audio,
+                    subtitle: prev.choices.subtitle,
+                    delay_ms: if choices.delay_ms != 0 {
+                        choices.delay_ms
+                    } else {
+                        prev.choices.delay_ms
+                    },
+                }
+            } else {
+                choices
+            };
+            (clean_pos, clean_dur, merged_choices)
+        }
+    } else {
+        (clean_pos, clean_dur, choices)
+    };
+
+    entries.insert(
+        0,
+        WatchHistoryEntry {
+            path: path.to_string(),
+            title: display,
+            position_secs: final_pos,
+            duration_secs: final_dur,
+            choices: final_choices,
+        },
+    );
+    if entries.len() > MAX_HISTORY_ENTRIES {
+        entries.truncate(MAX_HISTORY_ENTRIES);
+    }
+    true
+}
+
 /// Inserts or promotes a media item to the front of recent history with its latest playback position.
 pub fn record_watch_progress(
     entries: &mut Vec<WatchHistoryEntry>,
@@ -1094,48 +1199,9 @@ pub fn record_watch_progress(
     duration_secs: f64,
     choices: PlaybackChoices,
 ) {
-    let healed_path = repair_utf8_mojibake(path.trim());
-    if healed_path.is_empty() {
-        return;
+    if merge_watch_progress(entries, path, title, position_secs, duration_secs, choices) {
+        save_history(entries);
     }
-    let path = healed_path.as_str();
-    let healed_title = normalize_media_metadata(title);
-    let title = healed_title.as_str();
-    let clean_pos = if duration_secs > 10.0 && position_secs > duration_secs - 10.0 {
-        0.0
-    } else if position_secs.is_finite() && position_secs >= 0.0 {
-        position_secs
-    } else {
-        0.0
-    };
-    let clean_dur = if duration_secs.is_finite() && duration_secs > 0.0 {
-        duration_secs
-    } else {
-        0.0
-    };
-    let display = if title.trim().is_empty() {
-        Path::new(path)
-            .file_name()
-            .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
-    } else {
-        title.to_string()
-    };
-
-    entries.retain(|e| !e.path.eq_ignore_ascii_case(path));
-    entries.insert(
-        0,
-        WatchHistoryEntry {
-            path: path.to_string(),
-            title: display,
-            position_secs: clean_pos,
-            duration_secs: clean_dur,
-            choices,
-        },
-    );
-    if entries.len() > MAX_HISTORY_ENTRIES {
-        entries.truncate(MAX_HISTORY_ENTRIES);
-    }
-    save_history(entries);
 }
 
 /// Looks up a previously saved resume position (returns `Some(secs)` if meaningfully mid-file).
@@ -1552,6 +1618,58 @@ mod choice_tests {
                 .map_err(|e| e.to_string())?;
         if legacy_back.sub_style_preset != 0 || legacy_back.sub_bold || legacy_back.sub_pos != 112 {
             return Err("Legacy config backward-compat defaults failed".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_unloaded_snapshot_preserves_saved_resume_and_choices() -> Result<(), String> {
+        let mut hist = Vec::new();
+        let saved_choices = PlaybackChoices {
+            audio: Some("JPN · FLAC".into()),
+            subtitle: Some("简体中文 · ASS".into()),
+            delay_ms: -250,
+        };
+        merge_watch_progress(
+            &mut hist,
+            r"\\NAS\Anime\Show_S01E01.mkv",
+            "Show S01E01",
+            642.5,
+            1440.0,
+            saved_choices.clone(),
+        );
+        merge_watch_progress(
+            &mut hist,
+            r"D:\Movies\Other.mp4",
+            "Other",
+            120.0,
+            3600.0,
+            PlaybackChoices::default(),
+        );
+        // Simulate closing or switching away while slow NAS file is still opening (`pos=0, dur=0, default choices`)
+        merge_watch_progress(
+            &mut hist,
+            r"\\NAS\Anime\Show_S01E01.mkv",
+            "",
+            0.0,
+            0.0,
+            PlaybackChoices::default(),
+        );
+        let top = hist.first().ok_or("expected promoted history entry")?;
+        if !top
+            .path
+            .eq_ignore_ascii_case(r"\\NAS\Anime\Show_S01E01.mkv")
+        {
+            return Err("unloaded open should still promote item to top of recent list".into());
+        }
+        if (top.position_secs - 642.5).abs() > 0.01 || (top.duration_secs - 1440.0).abs() > 0.01 {
+            return Err(format!(
+                "saved resume position/duration wiped by unloaded snapshot: pos={}, dur={}",
+                top.position_secs, top.duration_secs
+            ));
+        }
+        if top.choices != saved_choices {
+            return Err("saved audio/subtitle choices wiped by unloaded snapshot".into());
         }
         Ok(())
     }

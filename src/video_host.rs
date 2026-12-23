@@ -1422,12 +1422,61 @@ pub fn set_process_timer_coalescing(coalesce: bool) {
 pub fn set_display_keep_awake(keep_awake: bool) {
     set_process_timer_coalescing(!keep_awake);
     #[cfg(target_os = "windows")]
-    // SAFETY: `SetThreadExecutionState` is a stateless per-thread Win32 power-management call.
-    unsafe {
-        if keep_awake {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    {
+        static KEEP_AWAKE_DESIRED: AtomicBool = AtomicBool::new(false);
+        static KEEP_AWAKE_WORKER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+
+        KEEP_AWAKE_DESIRED.store(keep_awake, Ordering::Release);
+        // Win32 `SetThreadExecutionState(ES_CONTINUOUS | ...)` is stored per-thread in the kernel:
+        // clearing `ES_CONTINUOUS` on an event/worker thread never clears a flag previously set on
+        // the UI thread. Route all state transitions onto one dedicated parked owner thread (spawned
+        // lazily only when `keep_awake == true`, costing 0 threads in idle Welcome / Music Mode).
+        if !keep_awake && KEEP_AWAKE_WORKER.get().is_none() {
+            return;
+        }
+        let worker = KEEP_AWAKE_WORKER.get_or_init(|| {
+            std::thread::Builder::new()
+                .name("saker-keep-awake".into())
+                .spawn(|| {
+                    let mut applied = false;
+                    loop {
+                        let want = KEEP_AWAKE_DESIRED.load(Ordering::Acquire);
+                        if want != applied {
+                            // SAFETY: `SetThreadExecutionState` is always called on this single
+                            // dedicated owner thread so `ES_DISPLAY_REQUIRED` can never leak across threads.
+                            unsafe {
+                                if want {
+                                    SetThreadExecutionState(
+                                        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
+                                    );
+                                } else {
+                                    SetThreadExecutionState(ES_CONTINUOUS);
+                                }
+                            }
+                            applied = want;
+                        }
+                        if KEEP_AWAKE_DESIRED.load(Ordering::Acquire) == applied {
+                            std::thread::park();
+                        }
+                    }
+                })
+                .ok()
+                .map(|jh| jh.thread().clone())
+        });
+        if let Some(th) = worker {
+            th.unpark();
         } else {
-            SetThreadExecutionState(ES_CONTINUOUS);
+            // Fallback only if OS thread creation failed under extreme resource exhaustion.
+            // SAFETY: Stateless per-thread Win32 power-management call.
+            unsafe {
+                if keep_awake {
+                    SetThreadExecutionState(
+                        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
+                    );
+                } else {
+                    SetThreadExecutionState(ES_CONTINUOUS);
+                }
+            }
         }
     }
 }

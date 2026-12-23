@@ -395,13 +395,19 @@ impl KaiserSincResampler {
             return if pop(&mut s) { Some(s) } else { None };
         }
         let mut head = self.paused_head.take();
-        self.next_frame(src_rate, dst_rate, || {
+        let out = self.next_frame(src_rate, dst_rate, || {
             if let Some(s) = head.take() {
                 return Some(s);
             }
             let mut s = [0.0_f32; 2];
             if pop(&mut s) { Some(s) } else { None }
-        })
+        });
+        if head.is_some() {
+            // Preserve `paused_head` when `phase < 1.0` interpolated from existing ring taps
+            // without consuming a new input sample on this output frame!
+            self.paused_head = head;
+        }
+        out
     }
 
     #[inline]
@@ -999,6 +1005,10 @@ impl BiquadState {
         let yr = self.b0 * r + self.z1_r;
         self.z1_r = self.b1 * r - self.a1 * yr + self.z2_r;
         self.z2_r = self.b2 * r - self.a2 * yr;
+        if !yl.is_finite() || !yr.is_finite() || !self.z1_l.is_finite() || !self.z1_r.is_finite() {
+            self.reset();
+            return (0.0, 0.0);
+        }
         (yl, yr)
     }
 }
@@ -1044,11 +1054,13 @@ impl BiquadPeq10 {
 
     #[inline]
     pub fn process_stereo(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let s0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
+        let s1 = if frame[1].is_finite() { frame[1] } else { 0.0 };
         if !self.enabled {
-            return frame;
+            return [s0, s1];
         }
-        let mut l = f64::from(frame[0]) * self.preamp_lin;
-        let mut r = f64::from(frame[1]) * self.preamp_lin;
+        let mut l = f64::from(s0) * self.preamp_lin;
+        let mut r = f64::from(s1) * self.preamp_lin;
         for f in &mut self.filters {
             (l, r) = f.process_stereo(l, r);
         }
@@ -1119,15 +1131,21 @@ impl BauerCrossfeed {
 
     #[inline]
     pub fn process_stereo(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let s0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
+        let s1 = if frame[1].is_finite() { frame[1] } else { 0.0 };
         if !self.enabled {
-            return frame;
+            return [s0, s1];
         }
-        let l = f64::from(frame[0]);
-        let r = f64::from(frame[1]);
+        let l = f64::from(s0);
+        let r = f64::from(s1);
         let x = self.b1_lo;
         let one_m_x = 1.0 - x;
         self.lo_l = one_m_x * l + x * self.lo_l;
         self.lo_r = one_m_x * r + x * self.lo_r;
+        if !self.lo_l.is_finite() || !self.lo_r.is_finite() {
+            self.reset();
+            return [0.0, 0.0];
+        }
         let hp_l = l - self.lo_l;
         let hp_r = r - self.lo_r;
 

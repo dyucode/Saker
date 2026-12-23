@@ -736,6 +736,7 @@ fn thumbnail_worker_loop(
                     });
                 }
                 if !session_bound {
+                    sw_fallback_ctx = None;
                     let _ = hover_secs_bits.compare_exchange(
                         h_bits,
                         NO_HOVER_BITS,
@@ -765,6 +766,7 @@ fn thumbnail_worker_loop(
                         ctx.load_video(&current_path, current_gen, active_gen, shutdown)
                     });
                     if !loaded {
+                        sw_fallback_ctx = None;
                         session_bound = false;
                         return None;
                     }

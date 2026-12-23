@@ -4,6 +4,7 @@
 //! for HTTPS/TLS + Basic Auth + `PROPFIND` with `0 KB` extra binary bloat and zero blocking on UI.
 
 use crate::storage::{AUDIO_EXTS, MediaServerBookmark};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -101,13 +102,15 @@ pub fn browse_webdav(
     let mut config = curl_base_config();
     config.push_str("request = \"PROPFIND\"\nheader = \"Depth: 1\"\n");
     if !username.is_empty() {
-        config.push_str(&format!(
-            "user = {}\n",
+        let _ = writeln!(
+            config,
+            "user = {}",
             curl_quote(&format!("{username}:{password}"))
-        ));
+        );
     }
-    config.push_str(&format!("url = {}\n", curl_quote(&target)));
-    let stdout = run_curl_with_config(&config).map_err(|e| format!("WebDAV PROPFIND failed: {e}"))?;
+    let _ = writeln!(config, "url = {}", curl_quote(&target));
+    let stdout =
+        run_curl_with_config(&config).map_err(|e| format!("WebDAV PROPFIND failed: {e}"))?;
     let xml = String::from_utf8_lossy(&stdout);
     Ok(parse_webdav_propfind_xml(
         &xml, base_url, &target, username, password,
@@ -272,12 +275,13 @@ pub fn browse_jellyfin(
     let mut config = curl_base_config();
     config.push_str("header = \"Accept: application/json\"\n");
     if !api_key.is_empty() {
-        config.push_str(&format!(
-            "header = {}\n",
+        let _ = writeln!(
+            config,
+            "header = {}",
             curl_quote(&format!("X-Emby-Token: {api_key}"))
-        ));
+        );
     }
-    config.push_str(&format!("url = {}\n", curl_quote(&url)));
+    let _ = writeln!(config, "url = {}", curl_quote(&url));
     let stdout = run_curl_with_config(&config).map_err(|e| format!("Jellyfin API failed: {e}"))?;
     let body = String::from_utf8_lossy(&stdout);
     parse_jellyfin_items_json(&body, base, api_key)
@@ -377,7 +381,7 @@ fn percent_encode_component(s: &str) -> String {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out

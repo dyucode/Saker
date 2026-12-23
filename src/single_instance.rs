@@ -9,7 +9,7 @@ use std::thread;
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
         CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FlushFileBuffers, OPEN_EXISTING,
         PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -194,11 +194,14 @@ pub fn spawn_listener(tx: Sender<String>) {
             .name("saker-ipc-pipe".into())
             .spawn(move || {
                 let pipe_w = pipe_name_w();
-                loop {
-                    // SAFETY: `pipe_w` is NUL-terminated UTF-16; local-only duplex byte pipe creation.
-                    // `FILE_FLAG_FIRST_PIPE_INSTANCE` refuses a pre-squatted name and
-                    // `PIPE_REJECT_REMOTE_CLIENTS` blocks SMB clients from injecting file paths.
-                    let pipe = unsafe {
+                // Create the single exclusive server pipe instance ONCE with
+                // `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` and reuse it across
+                // `ConnectNamedPipe` -> `DisconnectNamedPipe` cycles so no gap ever exists for
+                // another local process to squat the pipe name between connections.
+                let mut pipe = INVALID_HANDLE_VALUE;
+                for _ in 0..8 {
+                    // SAFETY: `pipe_w` is NUL-terminated UTF-16; local-only single-instance pipe.
+                    let candidate = unsafe {
                         CreateNamedPipeW(
                             pipe_w.as_ptr(),
                             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -206,20 +209,38 @@ pub fn spawn_listener(tx: Sender<String>) {
                                 | PIPE_READMODE_BYTE
                                 | PIPE_WAIT
                                 | PIPE_REJECT_REMOTE_CLIENTS,
-                            4,
+                            1,
                             4096,
                             4096,
                             0,
                             std::ptr::null(),
                         )
                     };
-                    if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
-                        thread::sleep(std::time::Duration::from_millis(500));
+                    if candidate != INVALID_HANDLE_VALUE && !candidate.is_null() {
+                        pipe = candidate;
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(250));
+                }
+                if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
+                    return;
+                }
+
+                loop {
+                    // SAFETY: `pipe` is our owned named pipe handle; `ERROR_PIPE_CONNECTED` means
+                    // a client connected between `CreateNamedPipeW`/`DisconnectNamedPipe` and now.
+                    let connected = unsafe {
+                        ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0
+                            || GetLastError() == ERROR_PIPE_CONNECTED
+                    };
+                    if !connected {
+                        // SAFETY: Reset pipe state before waiting for next client.
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe);
+                        }
+                        thread::sleep(std::time::Duration::from_millis(50));
                         continue;
                     }
-
-                    // SAFETY: `pipe` is a valid named pipe handle created above.
-                    let _ = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
 
                     let mut len_hdr = [0u8; 4];
                     let received = if read_exact_pipe(pipe, &mut len_hdr) {
@@ -251,15 +272,18 @@ pub fn spawn_listener(tx: Sender<String>) {
                         }
                     }
 
-                    // SAFETY: Disconnect and close the pipe instance cleanly before looping.
+                    // SAFETY: Disconnect the current client while retaining ownership of `pipe`.
                     unsafe {
                         let _ = DisconnectNamedPipe(pipe);
-                        CloseHandle(pipe);
                     }
 
                     if should_break {
                         break;
                     }
+                }
+                // SAFETY: Final teardown when the UI channel closes.
+                unsafe {
+                    CloseHandle(pipe);
                 }
             });
     }

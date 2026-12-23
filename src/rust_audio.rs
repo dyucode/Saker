@@ -388,7 +388,7 @@ pub struct RustAudioEngine {
 }
 
 impl RustAudioEngine {
-    /// Checks whether `path` is a local audio file supported directly by the pure-Rust `symphonia` engine.
+    /// Checks whether `path` is a local audio file supported directly by the pure-Rust audio engine.
     #[must_use]
     pub fn supports_path(path: &str) -> bool {
         if path.is_empty() || path.contains("://") {
@@ -397,10 +397,11 @@ impl RustAudioEngine {
         let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
             return false;
         };
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "flac" | "mp3" | "wav" | "m4a" | "aac" | "alac" | "aiff" | "aif" | "dsf" | "dff"
-        )
+        match ext.to_ascii_lowercase().as_str() {
+            "dsf" | "dff" => crate::rust_dsd::DsdStreamDecoder::is_natively_supported(path),
+            "flac" | "mp3" | "wav" | "m4a" | "aac" | "alac" | "aiff" | "aif" => true,
+            _ => false,
+        }
     }
 
     #[must_use]
@@ -604,7 +605,8 @@ impl RustAudioEngine {
 
     pub fn seek_relative(&self, delta: f64) {
         let dur = self.hot.duration();
-        let target = (self.hot.position() + delta).clamp(0.0, dur.max(0.0));
+        let raw = (self.hot.position() + delta).max(0.0);
+        let target = if dur > 0.0 { raw.min(dur) } else { raw };
         self.seek_exact(target);
     }
 
@@ -847,18 +849,24 @@ fn collect_tags_from_rev(rev: &MetadataRevision, out: &mut ExtractedTags) {
     }
 }
 
-/// Seeks `format` using fast `Coarse` packet jump (with `Accurate` fallback) and returns
-/// `Ok((sub_packet_skip_frames, exact_landed_secs))` so the decode worker trims leading coarse-packet
-/// samples in memory (`< 0.05 ms`, `0` syscalls) for `< 0.02 ms` sample-accurate seek landing!
-/// Returns `Err` if the container cannot seek, and NEVER fabricates the requested `secs` on failure.
+/// Seeks `format` using `Accurate` (for exact settle / unknown-duration VBR streams) or `Coarse`
+/// (for high-rate drag scrubs on indexed streams), returning `Ok((sub_packet_skip_frames, exact_landed_secs))`
+/// so the decode worker trims leading packet samples in memory for `< 0.02 ms` sample-accurate seek landing!
+/// Guards against Symphonia 0.5.5's divide-by-zero panic in `SeekMode::Coarse` on 0-frame Xing MP3 headers.
 pub(crate) fn seek_format_time(
     format: &mut dyn symphonia::core::formats::FormatReader,
     secs: f64,
     track_id: u32,
     time_base: Option<TimeBase>,
     sample_rate: u32,
+    exact: bool,
+    duration_secs: f64,
 ) -> Result<(usize, f64), &'static str> {
-    let t = Time::new(secs.trunc() as u64, secs.fract());
+    if !secs.is_finite() {
+        return Err("Non-finite seek target");
+    }
+    let clamped_secs = secs.max(0.0);
+    let t = Time::new(clamped_secs.trunc() as u64, clamped_secs.fract());
     let calc_actual = |actual_ts: u64| -> f64 {
         if let Some(tb) = time_base {
             let lt = tb.calc_time(actual_ts);
@@ -868,16 +876,22 @@ pub(crate) fn seek_format_time(
         }
     };
 
+    // Never invoke `SeekMode::Coarse` when `duration_secs <= 0.0` (e.g., 0-frame Xing/Info MP3
+    // header where Symphonia's coarse TOC interpolation divides by `n_frames == 0` and panics!),
+    // and prefer `SeekMode::Accurate` directly whenever `exact` is requested so VBR MP3 TOC
+    // quantization (~1.5s) never lands off target!
+    let allow_coarse = !exact && duration_secs > 0.05;
     let mut used_accurate = false;
-    let mut seeked = if let Ok(s) = format.seek(
-        SeekMode::Coarse,
-        SeekTo::Time {
-            time: t,
-            track_id: Some(track_id),
-        },
-    ) {
+    let mut seeked = if allow_coarse
+        && let Ok(s) = format.seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: t,
+                track_id: Some(track_id),
+            },
+        ) {
         s
-    } else {
+    } else if duration_secs > 0.0 || clamped_secs <= 0.001 {
         used_accurate = true;
         format
             .seek(
@@ -888,11 +902,13 @@ pub(crate) fn seek_format_time(
                 },
             )
             .map_err(|_| "Seek failed")?
+    } else {
+        return Err("Seek unavailable on unindexed zero-duration stream");
     };
 
     let mut actual_secs = calc_actual(seeked.actual_ts);
     if !used_accurate
-        && (actual_secs - secs).abs() > 2.0
+        && (actual_secs - clamped_secs).abs() > 0.5
         && let Ok(acc) = format.seek(
             SeekMode::Accurate,
             SeekTo::Time {
@@ -905,12 +921,80 @@ pub(crate) fn seek_format_time(
         actual_secs = calc_actual(seeked.actual_ts);
     }
 
-    if secs > actual_secs && (secs - actual_secs) <= 0.75 {
-        let skip = ((secs - actual_secs) * f64::from(sample_rate)).round() as usize;
+    if clamped_secs > actual_secs && (clamped_secs - actual_secs) <= 0.75 {
+        let skip = ((clamped_secs - actual_secs) * f64::from(sample_rate)).round() as usize;
         let landed = actual_secs + (skip as f64 / f64::from(sample_rate));
         Ok((skip, landed))
     } else {
         Ok((0, actual_secs))
+    }
+}
+
+#[inline]
+fn sanitize_pcm_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// ITU-R BS.775 / SMPTE planar multichannel-to-stereo downmix with headroom normalization
+/// so 5.1 / 7.1 FLAC / WAV / ALAC music files preserve center vocals & surrounds without clipping.
+#[inline]
+fn downmix_planar_frame<S>(buf: &AudioBuffer<S>, ch_cnt: usize, frame_idx: usize) -> (f32, f32)
+where
+    S: Sample + IntoSample<f32>,
+{
+    let c = |ch: usize| -> f32 { sanitize_pcm_f32(buf.chan(ch)[frame_idx].into_sample()) };
+    match ch_cnt {
+        0 => (0.0, 0.0),
+        1 => {
+            let m = c(0);
+            (m, m)
+        }
+        2 => (c(0), c(1)),
+        3 => {
+            // 3.0 (FL, FR, FC)
+            let fc = c(2) * 0.707_106_77;
+            ((c(0) + fc) * 0.707_106_77, (c(1) + fc) * 0.707_106_77)
+        }
+        4 => {
+            // Quad 4.0 (FL, FR, BL, BR)
+            (
+                (c(0) + c(2) * 0.707_106_77) * 0.707_106_77,
+                (c(1) + c(3) * 0.707_106_77) * 0.707_106_77,
+            )
+        }
+        5 => {
+            // 5.0 (FL, FR, FC, BL, BR)
+            let fc = c(2) * 0.707_106_77;
+            (
+                (c(0) + fc + c(3) * 0.707_106_77) * 0.58,
+                (c(1) + fc + c(4) * 0.707_106_77) * 0.58,
+            )
+        }
+        6 => {
+            // 5.1 (FL, FR, FC, LFE, BL, BR)
+            let fc = c(2) * 0.707_106_77;
+            let lfe = c(3) * 0.25;
+            (
+                (c(0) + fc + lfe + c(4) * 0.707_106_77) * 0.56,
+                (c(1) + fc + lfe + c(5) * 0.707_106_77) * 0.56,
+            )
+        }
+        7 => {
+            // 6.1 (FL, FR, FC, LFE, BC, SL, SR)
+            let mid = c(2) * 0.707_106_77 + c(3) * 0.25 + c(4) * 0.5;
+            (
+                (c(0) + mid + c(5) * 0.707_106_77) * 0.50,
+                (c(1) + mid + c(6) * 0.707_106_77) * 0.50,
+            )
+        }
+        _ => {
+            // 7.1+ (FL, FR, FC, LFE, BL, BR, SL, SR)
+            let mid = c(2) * 0.707_106_77 + c(3) * 0.25;
+            (
+                (c(0) + mid + f32::midpoint(c(4), c(6))) * 0.50,
+                (c(1) + mid + f32::midpoint(c(5), c(7))) * 0.50,
+            )
+        }
     }
 }
 
@@ -942,13 +1026,7 @@ pub(crate) fn push_planar_audio_buffer<S>(
     }
 
     let ch_cnt = buf.spec().channels.count().max(1);
-    let ch0 = &buf.chan(0)[trim..total_frames];
-    let ch1 = if ch_cnt > 1 {
-        &buf.chan(1)[trim..total_frames]
-    } else {
-        ch0
-    };
-    let rem_total = ch0.len();
+    let rem_total = total_frames - trim;
 
     let mut stack_batch = [TaggedAudioFrame::default(); 512];
     let mut offset = 0_usize;
@@ -960,15 +1038,31 @@ pub(crate) fn push_planar_audio_buffer<S>(
             return;
         }
         let chunk_len = (rem_total - offset).min(stack_batch.len());
-        let s0 = &ch0[offset..offset + chunk_len];
-        let s1 = &ch1[offset..offset + chunk_len];
-        for i in 0..chunk_len {
-            stack_batch[i] = TaggedAudioFrame {
-                pts_secs: -1.0,
-                epoch: cur_epoch,
-                l: s0[i].into_sample(),
-                r: s1[i].into_sample(),
+        if ch_cnt <= 2 {
+            let ch0 = &buf.chan(0)[trim + offset..trim + offset + chunk_len];
+            let ch1 = if ch_cnt == 2 {
+                &buf.chan(1)[trim + offset..trim + offset + chunk_len]
+            } else {
+                ch0
             };
+            for i in 0..chunk_len {
+                stack_batch[i] = TaggedAudioFrame {
+                    pts_secs: -1.0,
+                    epoch: cur_epoch,
+                    l: sanitize_pcm_f32(ch0[i].into_sample()),
+                    r: sanitize_pcm_f32(ch1[i].into_sample()),
+                };
+            }
+        } else {
+            for (i, slot) in stack_batch.iter_mut().take(chunk_len).enumerate() {
+                let (l, r) = downmix_planar_frame(buf, ch_cnt, trim + offset + i);
+                *slot = TaggedAudioFrame {
+                    pts_secs: -1.0,
+                    epoch: cur_epoch,
+                    l,
+                    r,
+                };
+            }
         }
 
         let mut pushed_in_chunk = 0_usize;
@@ -1115,6 +1209,8 @@ fn decode_worker_loop(
                 track_id,
                 time_base,
                 sample_rate,
+                true,
+                duration_secs,
             ) {
                 skip_frames_rem = skip;
                 last_confirmed_pos = landed;
@@ -1142,15 +1238,21 @@ fn decode_worker_loop(
             && req.gen_id == load_gen.load(Ordering::Acquire)
             && hot.has_media.load(Ordering::Acquire)
         {
-            if let Some((target_secs, _exact)) = seek_mailbox.take_if_newer(&mut last_seek_seq) {
+            if let Some((target_secs, exact)) = seek_mailbox.take_if_newer(&mut last_seek_seq) {
                 let clamped = if duration_secs > 0.0 {
                     target_secs.clamp(0.0, duration_secs)
                 } else {
                     target_secs.max(0.0)
                 };
-                if let Ok((skip, landed)) =
-                    seek_format_time(&mut *format, clamped, track_id, time_base, sample_rate)
-                {
+                if let Ok((skip, landed)) = seek_format_time(
+                    &mut *format,
+                    clamped,
+                    track_id,
+                    time_base,
+                    sample_rate,
+                    exact,
+                    duration_secs,
+                ) {
                     skip_frames_rem = skip;
                     last_confirmed_pos = landed;
                     hot.position_bits.store(landed.to_bits(), Ordering::Relaxed);
@@ -1233,6 +1335,26 @@ fn decode_worker_loop(
                             gapless_open
                             && n_sr == sample_rate
                         {
+                            // Next decoder is already open in memory: let the previous track's
+                            // 250ms ring cushion drain down to ~25ms (>2.5× WASAPI's 10ms period)
+                            // before flipping ReplayGain & track metadata so gain/UI match the
+                            // audible boundary without any risk of DMA underrun!
+                            let switch_threshold = (sample_rate as usize / 40).max(1024);
+                            let mut aborted_gapless = false;
+                            while pcm_ring.len() > switch_threshold {
+                                if shutdown.load(Ordering::Acquire)
+                                    || req.gen_id != load_gen.load(Ordering::Acquire)
+                                    || !hot.has_media.load(Ordering::Acquire)
+                                    || seek_mailbox.has_newer(last_seek_seq)
+                                {
+                                    aborted_gapless = true;
+                                    break;
+                                }
+                                thread::park_timeout(Duration::from_millis(5));
+                            }
+                            if aborted_gapless {
+                                continue;
+                            }
                             format = n_fmt;
                             decoder = n_dec;
                             track_id = n_tid;
@@ -1348,9 +1470,251 @@ type OpenedAudioStream = (
     crate::audio_dsp::ReplayGainTags,
 );
 
+/// Pre-validates RIFF/WAVE `fmt `, AIFF/AIFC `COMM`, and ISO-BMFF MP4/M4A `mvhd`/`mdhd` headers
+/// before handing the stream to Symphonia 0.5.5, turning malformed zero-rate / zero-timescale /
+/// zero-bit-depth headers into clean `Err` results instead of `TimeBase::new(1, 0)` / `unreachable!()` aborts.
+fn prevalidate_audio_container_header<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    file_size: u64,
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    if file_size < 12 {
+        return Ok(());
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Audio header seek failed: {e}"))?;
+    let mut head = [0_u8; 12];
+    if reader.read_exact(&mut head).is_err() {
+        let _ = reader.seek(SeekFrom::Start(0));
+        return Ok(());
+    }
+
+    if (&head[0..4] == b"RIFF" || &head[0..4] == b"RF64") && &head[8..12] == b"WAVE" {
+        let mut pos = 12_u64;
+        let mut saw_fmt = false;
+        for _ in 0..64 {
+            if pos.saturating_add(8) > file_size {
+                break;
+            }
+            if reader.seek(SeekFrom::Start(pos)).is_err() {
+                break;
+            }
+            let mut chdr = [0_u8; 8];
+            if reader.read_exact(&mut chdr).is_err() {
+                break;
+            }
+            let cid = [chdr[0], chdr[1], chdr[2], chdr[3]];
+            let csz = u64::from(u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]));
+            let body_pos = pos + 8;
+            if &cid == b"fmt " {
+                if csz < 16 || body_pos.saturating_add(csz) > file_size {
+                    return Err("Malformed WAV fmt chunk size".into());
+                }
+                let read_len = (csz.min(40)) as usize;
+                let mut fbuf = [0_u8; 40];
+                reader
+                    .read_exact(&mut fbuf[..read_len])
+                    .map_err(|_| "Truncated WAV fmt chunk".to_string())?;
+                let tag = u16::from_le_bytes([fbuf[0], fbuf[1]]);
+                let channels = u16::from_le_bytes([fbuf[2], fbuf[3]]);
+                let sample_rate = u32::from_le_bytes([fbuf[4], fbuf[5], fbuf[6], fbuf[7]]);
+                let block_align = u16::from_le_bytes([fbuf[12], fbuf[13]]);
+                let bits = u16::from_le_bytes([fbuf[14], fbuf[15]]);
+                if !(1..=32).contains(&channels) || sample_rate == 0 || block_align == 0 {
+                    return Err("Invalid WAV fmt header (zero sample rate or channel count)".into());
+                }
+                match tag {
+                    0x0001 => {
+                        if !matches!(bits, 8 | 16 | 24 | 32) {
+                            return Err(format!("Unsupported WAV PCM bit width: {bits}"));
+                        }
+                    }
+                    0x0003 => {
+                        if !matches!(bits, 32 | 64) {
+                            return Err(format!("Unsupported WAV IEEE float bit width: {bits}"));
+                        }
+                    }
+                    0x0006 | 0x0007 => {
+                        if bits != 8 {
+                            return Err("Invalid WAV A-law/mu-law bit width".into());
+                        }
+                    }
+                    0xFFFE => {
+                        if read_len < 40 {
+                            return Err("Truncated WAVE_FORMAT_EXTENSIBLE header".into());
+                        }
+                        let valid_bits = u16::from_le_bytes([fbuf[18], fbuf[19]]);
+                        let sub_tag = u32::from_le_bytes([fbuf[24], fbuf[25], fbuf[26], fbuf[27]]);
+                        if bits == 0 || valid_bits == 0 || valid_bits > bits {
+                            return Err(
+                                "Invalid WAVE_FORMAT_EXTENSIBLE zero/mismatched valid bits".into(),
+                            );
+                        }
+                        match sub_tag {
+                            1 if !matches!(bits, 8 | 16 | 24 | 32) => {
+                                return Err(format!(
+                                    "Unsupported extensible PCM container bit width: {bits}"
+                                ));
+                            }
+                            3 if !matches!(bits, 32 | 64) => {
+                                return Err(format!(
+                                    "Unsupported extensible float bit width: {bits}"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                saw_fmt = true;
+                break;
+            }
+            let padded = csz.saturating_add(csz & 1);
+            pos = body_pos.saturating_add(padded);
+        }
+        if !saw_fmt {
+            return Err("WAV container missing fmt chunk".into());
+        }
+    } else if &head[0..4] == b"FORM" && (&head[8..12] == b"AIFF" || &head[8..12] == b"AIFC") {
+        let mut pos = 12_u64;
+        for _ in 0..64 {
+            if pos.saturating_add(8) > file_size {
+                break;
+            }
+            if reader.seek(SeekFrom::Start(pos)).is_err() {
+                break;
+            }
+            let mut chdr = [0_u8; 8];
+            if reader.read_exact(&mut chdr).is_err() {
+                break;
+            }
+            let cid = [chdr[0], chdr[1], chdr[2], chdr[3]];
+            let csz = u64::from(u32::from_be_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]));
+            let body_pos = pos + 8;
+            if &cid == b"COMM" {
+                if csz < 18 || body_pos.saturating_add(18) > file_size {
+                    return Err("Malformed AIFF COMM chunk".into());
+                }
+                let mut comm = [0_u8; 18];
+                reader
+                    .read_exact(&mut comm)
+                    .map_err(|_| "Truncated AIFF COMM chunk".to_string())?;
+                let channels = u16::from_be_bytes([comm[0], comm[1]]);
+                let sample_size = u16::from_be_bytes([comm[6], comm[7]]);
+                let exp_raw = u16::from_be_bytes([comm[8], comm[9]]);
+                let sign = exp_raw >> 15;
+                let exp = exp_raw & 0x7FFF;
+                let mant = u64::from_be_bytes([
+                    comm[10], comm[11], comm[12], comm[13], comm[14], comm[15], comm[16], comm[17],
+                ]);
+                // 80-bit IEEE extended float >= 1.0 Hz and <= 2^31-1 Hz requires sign=0,
+                // biased exponent in 16383..=16413, and non-zero integer mantissa!
+                if !(1..=32).contains(&channels)
+                    || !(1..=32).contains(&sample_size)
+                    || sign != 0
+                    || !(16_383..=16_413).contains(&exp)
+                    || mant == 0
+                {
+                    return Err("Invalid AIFF COMM header (zero sample rate or channels)".into());
+                }
+                break;
+            }
+            pos = body_pos.saturating_add(csz).saturating_add(csz & 1);
+        }
+    } else if matches!(
+        &head[4..8],
+        b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide"
+    ) {
+        validate_mp4_nonzero_timescales(reader, 0, file_size, 0)?;
+    }
+
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Audio stream rewind failed: {e}"))?;
+    Ok(())
+}
+
+fn validate_mp4_nonzero_timescales<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    depth: u8,
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    if depth > 5 {
+        return Ok(());
+    }
+    let mut pos = start;
+    for _ in 0..256 {
+        if pos.saturating_add(8) > end {
+            break;
+        }
+        if reader.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut hdr = [0_u8; 8];
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let sz32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let fcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_sz, hdr_len) = if sz32 == 1 {
+            if pos.saturating_add(16) > end {
+                break;
+            }
+            let mut ext = [0_u8; 8];
+            if reader.read_exact(&mut ext).is_err() {
+                break;
+            }
+            (u64::from_be_bytes(ext), 16_u64)
+        } else if sz32 == 0 {
+            (end - pos, 8_u64)
+        } else {
+            (u64::from(sz32), 8_u64)
+        };
+        if box_sz < hdr_len || pos.saturating_add(box_sz) > end {
+            break;
+        }
+        let bstart = pos + hdr_len;
+        let bend = pos + box_sz;
+        if matches!(&fcc, b"moov" | b"trak" | b"mdia") {
+            validate_mp4_nonzero_timescales(reader, bstart, bend, depth + 1)?;
+        } else if &fcc == b"mvhd" || &fcc == b"mdhd" {
+            let blen = (bend - bstart).min(32) as usize;
+            if blen < 16 {
+                return Err("Truncated MP4 mvhd/mdhd timescale box".into());
+            }
+            let mut buf = [0_u8; 32];
+            if reader.seek(SeekFrom::Start(bstart)).is_err()
+                || reader.read_exact(&mut buf[..blen]).is_err()
+            {
+                return Err("Unreadable MP4 mvhd/mdhd box".into());
+            }
+            let version = buf[0];
+            let ts_off = if version == 1 { 20_usize } else { 12_usize };
+            if ts_off + 4 > blen {
+                return Err("Truncated MP4 v1 mvhd/mdhd timescale".into());
+            }
+            let timescale = u32::from_be_bytes([
+                buf[ts_off],
+                buf[ts_off + 1],
+                buf[ts_off + 2],
+                buf[ts_off + 3],
+            ]);
+            if timescale == 0 {
+                return Err("Invalid MP4 container: zero mvhd/mdhd timescale".into());
+            }
+        }
+        pos = bend;
+    }
+    Ok(())
+}
+
 fn open_symphonia_stream(path: &str) -> Result<OpenedAudioStream, String> {
-    let (source, file_size) = crate::mmap_io::open_best_media_source(path)
+    let (mut source, file_size) = crate::mmap_io::open_best_media_source(path)
         .map_err(|e| format!("Failed to open audio file: {e}"))?;
+    prevalidate_audio_container_header(&mut source, file_size)?;
     let mss = MediaSourceStream::new(
         source,
         symphonia::core::io::MediaSourceStreamOptions::default(),
@@ -1532,7 +1896,7 @@ fn run_dsd_decode_loop(
         hot.position_bits.store(landed.to_bits(), Ordering::Relaxed);
     }
 
-    let target_ring_frames = (sample_rate as usize / 60).clamp(512, AUDIO_RING_CAP / 4);
+    let base_watermark = (sample_rate as usize / 4).max(4096);
     let (mut cur_epoch, mut expected_active) = alloc_playback_epoch(active_epoch);
     let _ = publish_playback_epoch(
         active_epoch,
@@ -1573,6 +1937,13 @@ fn run_dsd_decode_loop(
             thread::park_timeout(Duration::from_millis(60));
             continue;
         }
+        let cur_speed = hot.speed().clamp(0.20, 8.0);
+        let target_ring_frames = if (cur_speed - 1.0).abs() >= 1e-3 {
+            (((base_watermark as f64) * cur_speed.max(1.0)).ceil() as usize + WSOLA_NEED)
+                .clamp(WSOLA_NEED * 2, (AUDIO_RING_CAP * 3) / 4)
+        } else {
+            base_watermark.clamp(4096, AUDIO_RING_CAP / 2)
+        };
         if !pending_epoch_publish && pcm_ring.len() >= target_ring_frames {
             thread::park_timeout(Duration::from_millis(25));
             continue;
@@ -1809,6 +2180,7 @@ fn open_wasapi_session(
     };
     const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
     const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+    const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR: i32 = 0x8889_0019_u32 as i32;
 
     // SAFETY: Initializes Core Audio `IAudioClient` preferring zero-APO native `GetMixFormat()`
     // + hardware `GetDevicePeriod()` (~10ms) in Shared Mode (matching `libmpv` 1.0!).
@@ -1857,16 +2229,45 @@ fn open_wasapi_session(
                 let mut def_period: i64 = 100_000;
                 let _ = client.GetDevicePeriod(Some(&raw mut def_period), None);
                 let excl_dur = def_period.clamp(50_000, 150_000);
-                if client
-                    .Initialize(
-                        AUDCLNT_SHAREMODE_EXCLUSIVE,
-                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        excl_dur,
-                        excl_dur,
-                        &raw const cand_wfx,
-                        None,
-                    )
-                    .is_ok()
+                // Microsoft WASAPI Exclusive Event-Driven alignment protocol: if the driver
+                // returns `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` (0x88890019), read the hardware-
+                // aligned frame count via `GetBufferSize()`, reactivate `IAudioClient`, and retry!
+                let initialized_client = match client.Initialize(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    excl_dur,
+                    excl_dur,
+                    &raw const cand_wfx,
+                    None,
+                ) {
+                    Ok(()) => Some(client),
+                    Err(e) if e.code().0 == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR => {
+                        let aligned_opt = client.GetBufferSize().ok().filter(|&n| n > 0);
+                        drop(client);
+                        if let Some(aligned_frames) = aligned_opt
+                            && let Ok(re_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None)
+                        {
+                            let aligned_dur = ((10_000_000.0 * f64::from(aligned_frames)
+                                / f64::from(candidate_rate))
+                                + 0.5) as i64;
+                            re_client
+                                .Initialize(
+                                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    aligned_dur,
+                                    aligned_dur,
+                                    &raw const cand_wfx,
+                                    None,
+                                )
+                                .ok()
+                                .map(|()| re_client)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                };
+                if let Some(client) = initialized_client
                     && let Ok(event_handle) = CreateEventW(None, false, false, None)
                 {
                     if client.SetEventHandle(event_handle).is_ok()
@@ -2705,12 +3106,13 @@ pub(crate) fn wasapi_render_loop_shared<F>(
     let mut crossfeed = crate::audio_dsp::BauerCrossfeed::new();
     let mut seen_dsp_gen: u64 = 0;
     let mut dsp_configured_rate: u32 = 0;
+    let mut stream_configured_rates: (u32, u32) = (0, 0);
     let mut was_stretching = false;
     let mut fade_in_rem: u32 = 0;
     let mut epoch_source_secs: f64 = 0.0;
     let mut last_popped_pts_secs: f64 = -1.0;
     let mut last_null_tick = Instant::now();
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let mut retry_at = Instant::now();
     #[cfg(target_os = "windows")]
     let mut last_dma = Instant::now();
@@ -2797,15 +3199,18 @@ pub(crate) fn wasapi_render_loop_shared<F>(
         {
             let need_reopen = rel != seen_reload
                 || !attempted_open
+                || (mac_session.is_none() && Instant::now() >= retry_at)
                 || mac_session
                     .as_ref()
                     .is_some_and(|s| s.source_rate_bound != 0 && s.source_rate_bound != want_rate);
             if need_reopen {
                 seen_reload = rel;
                 attempted_open = true;
+                retry_at = Instant::now() + Duration::from_secs(2);
                 mac_session =
                     crate::platform::coreaudio_macos::CoreAudioSink::open(want_rate, want_excl);
                 let is_null = mac_session.is_none();
+                let was_null = hot.current_ao_is_null.load(Ordering::Acquire);
                 hot.current_ao_is_null.store(is_null, Ordering::Release);
                 if is_null && let Some(clk) = master_clock {
                     clk.hw_active.store(false, Ordering::Release);
@@ -2815,8 +3220,11 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 } else {
                     SharedString::new_static("null (rust)")
                 };
-                on_ao_label(ao_label);
-                hot.cold_gen.fetch_add(1, Ordering::Release);
+                if !is_null || !was_null {
+                    on_ao_label(ao_label);
+                    hot.cold_gen.fetch_add(1, Ordering::Release);
+                    let _ = wake_tx.try_send(WakeSignal::StateChanged);
+                }
             }
         }
 
@@ -2878,6 +3286,7 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 &mut crossfeed,
                 &mut seen_dsp_gen,
                 &mut dsp_configured_rate,
+                &mut stream_configured_rates,
                 &mut fade_in_rem,
                 gain,
                 &mut seen_reload,
@@ -2916,12 +3325,17 @@ pub(crate) fn wasapi_render_loop_shared<F>(
 
         #[cfg(target_os = "macos")]
         if let Some(ref mac_sink) = mac_session {
-            let avail = mac_sink.available_write_frames().min(1024);
-            if avail == 0 {
+            if mac_sink.available_write_frames() == 0 {
                 thread::sleep(Duration::from_millis(4));
                 continue;
             }
             let dev_rate = mac_sink.device_rate.max(8_000);
+            if stream_configured_rates != (want_rate, dev_rate) {
+                stream_configured_rates = (want_rate, dev_rate);
+                resampler.reset();
+                wsola.reset();
+                fade_in_rem = fade_in_rem.max(64);
+            }
             if let Some(dsp_ctrl) = shared_dsp {
                 let g = dsp_ctrl.dsp_gen.load(Ordering::Acquire);
                 if g != seen_dsp_gen || dev_rate != dsp_configured_rate {
@@ -2938,68 +3352,81 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             let mut hit_underrun = false;
             let source_advance_per_out = speed * (f64::from(want_rate) / f64::from(dev_rate));
 
-            let is_preparing_now = feed_preparing_ref.is_some_and(|p| p.load(Ordering::Acquire));
-            if is_preparing_now {
-                // Producer is actively pre-buffering the next epoch: leave `stereo_buf` zeroed
-                // (silence) WITHOUT popping from `pcm_ring` so pre-buffered frames stay intact!
-            } else if paused {
-                if !resampler.is_primed_for_pause() {
-                    let _ = resampler.prime_one(&pop_source_frame);
+            // Drain up to 4×1024 = 4096 frames per 4ms wakeup so 352.8/384 kHz streams (~1536 frames/4ms)
+            // never fall behind the CoreAudio hardware consumer!
+            for _batch in 0..4 {
+                let avail = mac_sink.available_write_frames().min(1024);
+                if avail == 0 {
+                    break;
                 }
-            } else {
-                for frame in stereo_buf.iter_mut().take(avail) {
-                    let maybe_lr = if use_wsola {
-                        wsola.next_stretched_frame(speed, || {
+                for slot in stereo_buf.iter_mut().take(avail) {
+                    *slot = [0.0, 0.0];
+                }
+                let is_preparing_now =
+                    feed_preparing_ref.is_some_and(|p| p.load(Ordering::Acquire));
+                if is_preparing_now {
+                    // Leave `stereo_buf` zeroed without popping pre-buffered frames.
+                } else if paused {
+                    if !resampler.is_primed_for_pause() {
+                        let _ = resampler.prime_one(&pop_source_frame);
+                    }
+                } else {
+                    for frame in stereo_buf.iter_mut().take(avail) {
+                        let maybe_lr = if use_wsola {
+                            wsola.next_stretched_frame(speed, || {
+                                resampler.next_device_frame(want_rate, dev_rate, &pop_source_frame)
+                            })
+                        } else {
                             resampler.next_device_frame(want_rate, dev_rate, &pop_source_frame)
-                        })
-                    } else {
-                        resampler.next_device_frame(want_rate, dev_rate, &pop_source_frame)
-                    };
-                    if let Some(lr) = maybe_lr {
-                        let ramp = if fade_in_rem > 0 {
-                            fade_in_rem -= 1;
-                            1.0 - (fade_in_rem as f32 / 128.0)
-                        } else {
-                            1.0_f32
                         };
-                        let eff_gain = gain * ramp;
-                        let mut lr_proc = lr;
-                        if peq.is_enabled() {
-                            lr_proc = peq.process_stereo(lr_proc);
-                        }
-                        if crossfeed.is_enabled() {
-                            lr_proc = crossfeed.process_stereo(lr_proc);
-                        }
-                        let (l, r) = if dsp_active {
-                            (
-                                crate::audio_dsp::soft_limit_sample(lr_proc[0] * eff_gain),
-                                crate::audio_dsp::soft_limit_sample(lr_proc[1] * eff_gain),
-                            )
+                        if let Some(lr) = maybe_lr {
+                            let ramp = if fade_in_rem > 0 {
+                                fade_in_rem -= 1;
+                                1.0 - (fade_in_rem as f32 / 128.0)
+                            } else {
+                                1.0_f32
+                            };
+                            let eff_gain = gain * ramp;
+                            let mut lr_proc = lr;
+                            if peq.is_enabled() {
+                                lr_proc = peq.process_stereo(lr_proc);
+                            }
+                            if crossfeed.is_enabled() {
+                                lr_proc = crossfeed.process_stereo(lr_proc);
+                            }
+                            let (l, r) = if dsp_active {
+                                (
+                                    crate::audio_dsp::soft_limit_sample(lr_proc[0] * eff_gain),
+                                    crate::audio_dsp::soft_limit_sample(lr_proc[1] * eff_gain),
+                                )
+                            } else {
+                                (lr_proc[0] * eff_gain, lr_proc[1] * eff_gain)
+                            };
+                            *frame = [l, r];
+                            played_source_frames += source_advance_per_out;
                         } else {
-                            (lr_proc[0] * eff_gain, lr_proc[1] * eff_gain)
-                        };
-                        *frame = [l, r];
-                        played_source_frames += source_advance_per_out;
-                    } else {
-                        hit_underrun = true;
-                        break;
+                            hit_underrun = true;
+                            break;
+                        }
+                    }
+                    if let Some(dsp_ctrl) = shared_dsp
+                        && dsp_ctrl.visualizer.enabled.load(Ordering::Relaxed)
+                    {
+                        let mut vis_buf = [0.0_f32; 2048];
+                        for (i, &[l, r]) in stereo_buf[..avail].iter().enumerate() {
+                            vis_buf[i * 2] = l;
+                            vis_buf[i * 2 + 1] = r;
+                        }
+                        dsp_ctrl
+                            .visualizer
+                            .ingest_interleaved(&vis_buf[..avail * 2], 2, dev_rate);
                     }
                 }
-                if let Some(dsp_ctrl) = shared_dsp
-                    && dsp_ctrl.visualizer.enabled.load(Ordering::Relaxed)
-                {
-                    let mut vis_buf = [0.0_f32; 2048];
-                    for (i, &[l, r]) in stereo_buf[..avail].iter().enumerate() {
-                        vis_buf[i * 2] = l;
-                        vis_buf[i * 2 + 1] = r;
-                    }
-                    dsp_ctrl
-                        .visualizer
-                        .ingest_interleaved(&vis_buf[..avail * 2], 2, dev_rate);
+                let _ = mac_sink.push_stereo_frames(&stereo_buf[..avail]);
+                if is_preparing_now || paused || hit_underrun {
+                    break;
                 }
             }
-
-            let _ = mac_sink.push_stereo_frames(&stereo_buf[..avail]);
             if let Some(dth) = decode_th {
                 dth.unpark();
             }
@@ -3084,7 +3511,16 @@ pub(crate) fn wasapi_render_loop_shared<F>(
                 attempted_open = false;
                 continue;
             };
-            let avail = sess.buffer_frames.saturating_sub(pad);
+            // Per Microsoft WASAPI docs: in Exclusive Event-Driven mode, `GetBuffer` must always
+            // request the full `buffer_frames` period when `pad == 0`.
+            if sess.exclusive && pad != 0 {
+                continue;
+            }
+            let avail = if sess.exclusive {
+                sess.buffer_frames
+            } else {
+                sess.buffer_frames.saturating_sub(pad)
+            };
             if avail == 0 {
                 continue;
             }
@@ -3096,6 +3532,12 @@ pub(crate) fn wasapi_render_loop_shared<F>(
             };
             let out_ch = sess.channels as usize;
             let dev_rate = sess.device_rate.max(8_000);
+            if stream_configured_rates != (want_rate, dev_rate) {
+                stream_configured_rates = (want_rate, dev_rate);
+                resampler.reset();
+                wsola.reset();
+                fade_in_rem = fade_in_rem.max(64);
+            }
             if let Some(dsp_ctrl) = shared_dsp {
                 let g = dsp_ctrl.dsp_gen.load(Ordering::Acquire);
                 if g != seen_dsp_gen || dev_rate != dsp_configured_rate {
@@ -4181,6 +4623,74 @@ mod tests {
         };
         if f8.epoch != 8 {
             return Err("expected epoch 8 frame");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_malformed_wav_and_mp4_headers_return_err_without_panicking() -> Result<(), String> {
+        // 1. WAV with sample_rate == 0 (Symphonia 0.5.5 panics in TimeBase::new(1, 0) if unguarded)
+        let mut bad_wav_0hz = Vec::new();
+        bad_wav_0hz.extend_from_slice(b"RIFF");
+        bad_wav_0hz.extend_from_slice(&36_u32.to_le_bytes());
+        bad_wav_0hz.extend_from_slice(b"WAVEfmt ");
+        bad_wav_0hz.extend_from_slice(&16_u32.to_le_bytes());
+        bad_wav_0hz.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        bad_wav_0hz.extend_from_slice(&2_u16.to_le_bytes()); // 2 ch
+        bad_wav_0hz.extend_from_slice(&0_u32.to_le_bytes()); // 0 Hz!
+        bad_wav_0hz.extend_from_slice(&0_u32.to_le_bytes());
+        bad_wav_0hz.extend_from_slice(&4_u16.to_le_bytes());
+        bad_wav_0hz.extend_from_slice(&16_u16.to_le_bytes());
+        bad_wav_0hz.extend_from_slice(b"data\0\0\0\0");
+        let len_0hz = bad_wav_0hz.len() as u64;
+        if prevalidate_audio_container_header(&mut std::io::Cursor::new(bad_wav_0hz), len_0hz)
+            .is_ok()
+        {
+            return Err("0-Hz WAV header must be rejected before Symphonia probe".into());
+        }
+
+        // 2. WAVE_FORMAT_EXTENSIBLE with 0 valid_bits_per_sample (Symphonia unreachable!() panic)
+        let mut bad_ext_wav = Vec::new();
+        bad_ext_wav.extend_from_slice(b"RIFF");
+        bad_ext_wav.extend_from_slice(&60_u32.to_le_bytes());
+        bad_ext_wav.extend_from_slice(b"WAVEfmt ");
+        bad_ext_wav.extend_from_slice(&40_u32.to_le_bytes());
+        bad_ext_wav.extend_from_slice(&0xFFFE_u16.to_le_bytes());
+        bad_ext_wav.extend_from_slice(&2_u16.to_le_bytes());
+        bad_ext_wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        bad_ext_wav.extend_from_slice(&192_000_u32.to_le_bytes());
+        bad_ext_wav.extend_from_slice(&4_u16.to_le_bytes());
+        bad_ext_wav.extend_from_slice(&0_u16.to_le_bytes()); // 0 bits_per_sample!
+        bad_ext_wav.extend_from_slice(&22_u16.to_le_bytes());
+        bad_ext_wav.extend_from_slice(&0_u16.to_le_bytes()); // 0 valid_bits!
+        bad_ext_wav.extend_from_slice(&3_u32.to_le_bytes()); // mask
+        bad_ext_wav.extend_from_slice(&1_u32.to_le_bytes()); // PCM GUID prefix
+        bad_ext_wav.extend_from_slice(&[0_u8; 12]);
+        let len_ext = bad_ext_wav.len() as u64;
+        if prevalidate_audio_container_header(&mut std::io::Cursor::new(bad_ext_wav), len_ext)
+            .is_ok()
+        {
+            return Err("0-bit WAVE_FORMAT_EXTENSIBLE header must be rejected".into());
+        }
+
+        // 3. ISO-BMFF M4A with mdhd timescale == 0
+        let mut mdhd = vec![0_u8; 24];
+        mdhd[12..16].copy_from_slice(&0_u32.to_be_bytes()); // 0 timescale!
+        let make_box = |fcc: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(8 + body.len());
+            b.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            b.extend_from_slice(fcc);
+            b.extend_from_slice(body);
+            b
+        };
+        let mdia = make_box(b"mdia", &make_box(b"mdhd", &mdhd));
+        let trak = make_box(b"trak", &mdia);
+        let moov = make_box(b"moov", &trak);
+        let mut m4a = make_box(b"ftyp", b"M4A \0\0\0\0");
+        m4a.extend_from_slice(&moov);
+        let len_m4a = m4a.len() as u64;
+        if prevalidate_audio_container_header(&mut std::io::Cursor::new(m4a), len_m4a).is_ok() {
+            return Err("0-timescale MP4/M4A mdhd must be rejected before Symphonia probe".into());
         }
         Ok(())
     }

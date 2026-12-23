@@ -397,13 +397,17 @@ impl D3d11HwThumbContext {
                 .ok()?;
 
             let mut sample_opt: Option<IMFSample> = None;
-            for _ in 0..6 {
+            // `SetCurrentPosition` snaps to the preceding IDR keyframe (which may be several seconds
+            // earlier on long-GOP H.264/HEVC). Step forward up to a bounded budget until within 0.5s
+            // of `target_secs`, keeping the latest decoded frame if EOF or cancellation intervenes.
+            for _ in 0..24 {
                 if shutdown.load(Ordering::Acquire)
                     || active_gen.load(Ordering::Acquire) != expected_gen
                 {
                     return None;
                 }
                 let mut flags: u32 = 0;
+                let mut sample_ts_hns: i64 = 0;
                 let mut got: Option<IMFSample> = None;
                 if sess
                     .reader
@@ -412,12 +416,12 @@ impl D3d11HwThumbContext {
                         0,
                         None,
                         Some(&raw mut flags),
-                        None,
+                        Some(&raw mut sample_ts_hns),
                         Some(&raw mut got),
                     )
                     .is_err()
                 {
-                    return None;
+                    break;
                 }
                 // `MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED` (0x10) |
                 // `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` (0x20) -> update dynamic source rect & processor!
@@ -489,12 +493,16 @@ impl D3d11HwThumbContext {
                     );
                 }
                 if let Some(s) = got {
+                    let ts = s.GetSampleTime().unwrap_or(sample_ts_hns);
                     sample_opt = Some(s);
-                    break;
+                    if ts.saturating_add(5_000_000) >= hns {
+                        break;
+                    }
+                    continue;
                 }
                 // `MF_SOURCE_READERF_ENDOFSTREAM` = 0x2 | `MF_SOURCE_READERF_ERROR` = 0x1
                 if (flags & 0x03) != 0 {
-                    return None;
+                    break;
                 }
             }
 
