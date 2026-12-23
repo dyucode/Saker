@@ -16,13 +16,40 @@ use windows_sys::Win32::{
     },
     System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
     },
+    System::RemoteDesktop::ProcessIdToSessionId,
+    System::Threading::GetCurrentProcessId,
     UI::WindowsAndMessaging::AllowSetForegroundWindow,
 };
 
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE`: fail if another process already owns this pipe name (anti-squatting).
 #[cfg(target_os = "windows")]
-const PIPE_NAME: &str = "\\\\.\\pipe\\SakerSingleInstanceV2\0";
+const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+
+/// Builds a NUL-terminated UTF-16 pipe name scoped to the current Windows logon session and user.
+///
+/// `\\.\pipe\` is a machine-global namespace: without session scoping, a second (admin) user on the
+/// same PC (Fast User Switching / RDP) would forward their double-clicked file into the FIRST user's
+/// Saker window in a different session, and a non-admin second user could never create the pipe.
+#[cfg(target_os = "windows")]
+fn pipe_name_w() -> Vec<u16> {
+    let mut session_id: u32 = 0;
+    // SAFETY: `ProcessIdToSessionId` writes a single `u32` into `session_id` for our own process id.
+    unsafe {
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session_id);
+    }
+    let user: String = std::env::var("USERNAME")
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    format!("\\\\.\\pipe\\SakerSingleInstanceV3-s{session_id}-{user}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
 #[cfg(target_os = "windows")]
 const MAX_IPC_PAYLOAD_BYTES: usize = 65_536;
 #[cfg(target_os = "windows")]
@@ -117,7 +144,7 @@ pub fn try_forward_to_running_instance(arg: Option<&str>) -> bool {
         if payload.len() > MAX_IPC_PAYLOAD_BYTES {
             return false;
         }
-        let pipe_w: Vec<u16> = PIPE_NAME.encode_utf16().collect();
+        let pipe_w = pipe_name_w();
         // SAFETY: `pipe_w` is NUL-terminated UTF-16; CreateFileW returns INVALID_HANDLE_VALUE if no server exists.
         let handle = unsafe {
             CreateFileW(
@@ -166,14 +193,19 @@ pub fn spawn_listener(tx: Sender<String>) {
         let _ = thread::Builder::new()
             .name("saker-ipc-pipe".into())
             .spawn(move || {
-                let pipe_w: Vec<u16> = PIPE_NAME.encode_utf16().collect();
+                let pipe_w = pipe_name_w();
                 loop {
-                    // SAFETY: `pipe_w` is NUL-terminated UTF-16; standard duplex byte pipe creation.
+                    // SAFETY: `pipe_w` is NUL-terminated UTF-16; local-only duplex byte pipe creation.
+                    // `FILE_FLAG_FIRST_PIPE_INSTANCE` refuses a pre-squatted name and
+                    // `PIPE_REJECT_REMOTE_CLIENTS` blocks SMB clients from injecting file paths.
                     let pipe = unsafe {
                         CreateNamedPipeW(
                             pipe_w.as_ptr(),
-                            PIPE_ACCESS_DUPLEX,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                            PIPE_TYPE_BYTE
+                                | PIPE_READMODE_BYTE
+                                | PIPE_WAIT
+                                | PIPE_REJECT_REMOTE_CLIENTS,
                             4,
                             4096,
                             4096,

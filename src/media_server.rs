@@ -4,8 +4,12 @@
 //! for HTTPS/TLS + Basic Auth + `PROPFIND` with `0 KB` extra binary bloat and zero blocking on UI.
 
 use crate::storage::{AUDIO_EXTS, MediaServerBookmark};
+use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+/// Upper bound for PROPFIND / Jellyfin JSON responses (protects against memory exhaustion).
+const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg", "rmvb",
@@ -93,40 +97,76 @@ pub fn browse_webdav(
     username: &str,
     password: &str,
 ) -> Result<Vec<RemoteMediaItem>, String> {
-    let target = join_url(base_url, rel_path);
-    let mut cmd = Command::new(curl_bin());
-    cmd.args([
-        "-sS",
-        "-L",
-        "--max-time",
-        "10",
-        "-X",
-        "PROPFIND",
-        "-H",
-        "Depth: 1",
-    ]);
+    let target = join_url(base_url, rel_path)?;
+    let mut config = curl_base_config();
+    config.push_str("request = \"PROPFIND\"\nheader = \"Depth: 1\"\n");
     if !username.is_empty() {
-        cmd.arg("-u").arg(format!("{username}:{password}"));
+        config.push_str(&format!(
+            "user = {}\n",
+            curl_quote(&format!("{username}:{password}"))
+        ));
     }
-    cmd.arg(&target);
+    config.push_str(&format!("url = {}\n", curl_quote(&target)));
+    let stdout = run_curl_with_config(&config).map_err(|e| format!("WebDAV PROPFIND failed: {e}"))?;
+    let xml = String::from_utf8_lossy(&stdout);
+    Ok(parse_webdav_propfind_xml(
+        &xml, base_url, &target, username, password,
+    ))
+}
+
+/// Common curl config: quiet, bounded time/size, and HTTP(S)-only for both request and redirects
+/// (prevents `file://`, `smb://`, `gopher://` etc. via malicious bookmarks or server redirects).
+fn curl_base_config() -> String {
+    format!(
+        "silent\nshow-error\nlocation\nmax-time = 10\nmax-filesize = {MAX_RESPONSE_BYTES}\n\
+         proto = \"=http,https\"\nproto-redir = \"=http,https\"\n"
+    )
+}
+
+/// Quotes a value for a curl `-K` config file (backslash-escapes `\\` and `\"`, strips control chars).
+fn curl_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Runs curl with its configuration piped over stdin (`-K -`) so passwords, API tokens and URLs are
+/// never exposed on the process command line (readable by any local process) and a URL starting
+/// with `-` can never be parsed as a curl option.
+fn run_curl_with_config(config: &str) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new(curl_bin());
+    cmd.args(["-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("WebDAV curl spawn failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "WebDAV PROPFIND failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let mut child = cmd.spawn().map_err(|e| format!("curl spawn failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Config is a few hundred bytes (far below the pipe buffer), so this cannot deadlock.
+        stdin
+            .write_all(config.as_bytes())
+            .map_err(|e| format!("curl config write failed: {e}"))?;
     }
-    let xml = String::from_utf8_lossy(&out.stdout);
-    Ok(parse_webdav_propfind_xml(
-        &xml, base_url, &target, username, password,
-    ))
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout)
 }
 
 /// Pure-Rust zero-dependency `WebDAV` `PROPFIND` XML response parser.
@@ -158,6 +198,11 @@ pub fn parse_webdav_propfind_xml(
         };
         let href = href_raw.trim();
         let full_url = if href.starts_with("http://") || href.starts_with("https://") {
+            // SECURITY: never follow (or inject Basic-Auth credentials into) hrefs that point to a
+            // different origin than the configured server.
+            if !url_origin(href).eq_ignore_ascii_case(&origin) {
+                continue;
+            }
             href.to_string()
         } else {
             format!("{origin}/{}", href.trim_start_matches('/'))
@@ -220,37 +265,21 @@ pub fn browse_jellyfin(
         format!("{base}/Items?Recursive=false&Fields=Path,MediaSources&Limit=120")
     } else {
         format!(
-            "{base}/Items?ParentId={parent_id}&Recursive=false&Fields=Path,MediaSources&Limit=120"
+            "{base}/Items?ParentId={}&Recursive=false&Fields=Path,MediaSources&Limit=120",
+            percent_encode_component(parent_id)
         )
     };
-    let mut cmd = Command::new(curl_bin());
-    cmd.args([
-        "-sS",
-        "-L",
-        "--max-time",
-        "10",
-        "-H",
-        "Accept: application/json",
-    ]);
+    let mut config = curl_base_config();
+    config.push_str("header = \"Accept: application/json\"\n");
     if !api_key.is_empty() {
-        cmd.arg("-H").arg(format!("X-Emby-Token: {api_key}"));
-    }
-    cmd.arg(&url);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Jellyfin curl spawn failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "Jellyfin API failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+        config.push_str(&format!(
+            "header = {}\n",
+            curl_quote(&format!("X-Emby-Token: {api_key}"))
         ));
     }
-    let body = String::from_utf8_lossy(&out.stdout);
+    config.push_str(&format!("url = {}\n", curl_quote(&url)));
+    let stdout = run_curl_with_config(&config).map_err(|e| format!("Jellyfin API failed: {e}"))?;
+    let body = String::from_utf8_lossy(&stdout);
     parse_jellyfin_items_json(&body, base, api_key)
 }
 
@@ -287,12 +316,14 @@ pub fn parse_jellyfin_items_json(
                 kind,
                 "Folder" | "CollectionFolder" | "Series" | "Season" | "MusicAlbum" | "MusicArtist"
             ));
+        let id_enc = percent_encode_component(id);
+        let key_enc = percent_encode_component(api_key);
         let play_url = if is_dir {
             String::new()
         } else if kind.eq_ignore_ascii_case("Audio") {
-            format!("{base}/Audio/{id}/stream?static=true&api_key={api_key}")
+            format!("{base}/Audio/{id_enc}/stream?static=true&api_key={key_enc}")
         } else {
-            format!("{base}/Videos/{id}/stream?static=true&api_key={api_key}")
+            format!("{base}/Videos/{id_enc}/stream?static=true&api_key={key_enc}")
         };
         items.push(RemoteMediaItem {
             name,
@@ -320,18 +351,36 @@ fn sort_remote_items(items: &mut [RemoteMediaItem]) {
     });
 }
 
-fn join_url(base: &str, rel: &str) -> String {
+fn join_url(base: &str, rel: &str) -> Result<String, String> {
     if rel.is_empty() {
-        return base.to_string();
+        return Ok(base.to_string());
     }
     if rel.starts_with("http://") || rel.starts_with("https://") {
-        return rel.to_string();
+        // SECURITY: credentials are attached to every PROPFIND, so absolute cursors must stay on
+        // the bookmark's own origin.
+        if url_origin(rel).eq_ignore_ascii_case(&url_origin(base)) {
+            return Ok(rel.to_string());
+        }
+        return Err("Refusing cross-origin WebDAV path".into());
     }
-    format!(
+    Ok(format!(
         "{}/{}",
         base.trim_end_matches('/'),
         rel.trim_start_matches('/')
-    )
+    ))
+}
+
+/// RFC 3986 percent-encoding of everything except unreserved characters (`A-Z a-z 0-9 - . _ ~`).
+fn percent_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn url_origin(url: &str) -> String {
@@ -344,13 +393,24 @@ fn url_origin(url: &str) -> String {
 }
 
 fn inject_basic_auth_url(url: &str, user: &str, pass: &str) -> String {
-    if user.is_empty() || url.contains('@') {
+    if user.is_empty() {
         return url.to_string();
     }
     if let Some(idx) = url.find("://") {
         let scheme = &url[..idx + 3];
         let rest = &url[idx + 3..];
-        return format!("{scheme}{user}:{pass}@{rest}");
+        // Only an `@` inside the authority (before the first `/`) means credentials already exist;
+        // `@` in a file name must not suppress authentication.
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        if rest[..authority_end].contains('@') {
+            return url.to_string();
+        }
+        // Percent-encode userinfo so passwords containing `@ : / # ?` produce a valid URL.
+        return format!(
+            "{scheme}{}:{}@{rest}",
+            percent_encode_component(user),
+            percent_encode_component(pass)
+        );
     }
     url.to_string()
 }
@@ -461,6 +521,34 @@ mod tests {
             || items[1].size_bytes != 4_294_967_296
         {
             return Err("WebDAV media file entry or auth URL mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_webdav_rejects_cross_origin_href_and_encodes_userinfo() -> Result<(), &'static str> {
+        let sample = r#"<D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>https://evil.example/steal.mkv</D:href></D:response>
+          <D:response><D:href>https://nas.local/dav/a@b.mkv</D:href></D:response>
+        </D:multistatus>"#;
+        let items = parse_webdav_propfind_xml(
+            sample,
+            "https://nas.local/dav",
+            "https://nas.local/dav/",
+            "dan",
+            "p@ss:w/rd#1",
+        );
+        if items.len() != 1 || items[0].name != "a@b.mkv" {
+            return Err("cross-origin href must be dropped");
+        }
+        if items[0].play_url != "https://dan:p%40ss%3Aw%2Frd%231@nas.local/dav/a@b.mkv" {
+            return Err("userinfo must be percent-encoded and file-name '@' must not skip auth");
+        }
+        if join_url("https://nas.local/dav", "https://evil.example/x").is_ok() {
+            return Err("cross-origin cursor must be refused");
+        }
+        if curl_quote("a\"b\\c\nd") != "\"a\\\"b\\\\cd\"" {
+            return Err("curl config quoting mismatch");
         }
         Ok(())
     }
