@@ -1,6 +1,6 @@
 # Third-Party Open-Source Notices & Source Code Attribution
 
-**Saker** (`v1.0.0`) is free and open-source software distributed under the **GNU General Public License v3.0 (GPL-3.0)**. See [`LICENSE`](LICENSE) for the full GPL-3.0 text.
+**Saker** is free and open-source software distributed under the **GNU General Public License v3.0 (GPL-3.0)**. See [`LICENSE`](LICENSE) for the full GPL-3.0 text.
 
 This document preserves required copyright notices, permissive license texts, and Complete Corresponding Source references for third-party libraries and vector icon assets linked or embedded in Saker binary distributions.
 
@@ -10,7 +10,8 @@ This document preserves required copyright notices, permissive license texts, an
 
 - **Upstream Project**: [mpv](https://mpv.io/) (`https://github.com/mpv-player/mpv`)
 - **Rendering & Decoding Subsystems**: `libplacebo` (BSD-2-Clause), `FFmpeg` (LGPLv2.1+ / GPLv2+ / GPLv3), `libass` (ISC), `dav1d` (BSD-2-Clause)
-- **Windows x86_64 Build Toolchain**: [`shinchiro/mpv-winbuild-cmake`](https://github.com/shinchiro/mpv-winbuild-cmake)
+- **Windows `x86_64` & `ARM64` Build Toolchain**: [`shinchiro/mpv-winbuild-cmake`](https://github.com/shinchiro/mpv-winbuild-cmake)
+- **Bundled Khronos Vulkan ICD Loader (`vulkan-1.dll`)**: [KhronosGroup/Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) (`Apache-2.0`, packaged via MSYS2 `clang64` / `clangarm64` for clean Windows installations without a pre-installed `System32\vulkan-1.dll`)
 - **Effective Binary License**: **GNU General Public License v3.0 (GPL-3.0)** (compiled with GPL-enabled FFmpeg components)
 - **Complete Corresponding Source**:
   - Upstream `mpv` source: <https://github.com/mpv-player/mpv>

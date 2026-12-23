@@ -255,26 +255,33 @@ impl MpvLib {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let arch_dir = if cfg!(target_arch = "aarch64") {
-                "native\\win-arm64\\libmpv-2.dll"
-            } else {
-                "native\\win-x64\\libmpv-2.dll"
-            };
             if let Ok(exe) = std::env::current_exe()
                 && let Some(dir) = exe.parent()
             {
                 candidates.push(dir.join("libmpv-2.dll"));
-                candidates.push(dir.join("..\\..").join(arch_dir));
-                candidates.push(dir.join("..\\..\\..").join(arch_dir));
+                #[cfg(any(debug_assertions, test))]
+                {
+                    let arch_dir = if cfg!(target_arch = "aarch64") {
+                        "native\\win-arm64\\libmpv-2.dll"
+                    } else {
+                        "native\\win-x64\\libmpv-2.dll"
+                    };
+                    candidates.push(dir.join("..\\..").join(arch_dir));
+                    candidates.push(dir.join("..\\..\\..").join(arch_dir));
+                }
             }
-            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-                candidates.push(PathBuf::from(local_app).join("Programs\\Saker\\libmpv-2.dll"));
-            }
+            #[cfg(any(debug_assertions, test))]
             if let Ok(cwd) = std::env::current_dir() {
+                let arch_dir = if cfg!(target_arch = "aarch64") {
+                    "native\\win-arm64\\libmpv-2.dll"
+                } else {
+                    "native\\win-x64\\libmpv-2.dll"
+                };
                 candidates.push(cwd.join(arch_dir));
-                candidates.push(cwd.join("libmpv-2.dll"));
             }
-            candidates.push(PathBuf::from("libmpv-2.dll"));
+            if std::env::var_os("SAKER_ALLOW_SYSTEM_LIBMPV").is_some_and(|v| v == "1") {
+                candidates.push(PathBuf::from("libmpv-2.dll"));
+            }
             candidates
         }
     }
@@ -295,6 +302,27 @@ impl MpvLib {
     }
 
     pub fn load() -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        {
+            static SYSTEM_VULKAN_PROBE: OnceLock<()> = OnceLock::new();
+            SYSTEM_VULKAN_PROBE.get_or_init(|| {
+                // SAFETY: Attempts to bind the OS/driver `System32\vulkan-1.dll` first using
+                // `LOAD_LIBRARY_SEARCH_SYSTEM32` (0x800). When a hardware GPU Vulkan driver is
+                // installed, keeping its loader pinned in the process ensures `libmpv-2.dll`
+                // uses the native driver ICD loader; when absent (clean Windows 11 ARM64,
+                // Parallels ARM64 VM, or Hyper-V/CI VM), `LoadLibraryExW` on `libmpv-2.dll`
+                // seamlessly falls back to Saker's bundled side-by-side Khronos `vulkan-1.dll`.
+                unsafe {
+                    if let Ok(sys_vk) = libloading::os::windows::Library::load_with_flags(
+                        "vulkan-1.dll",
+                        0x0000_0800,
+                    ) {
+                        std::mem::forget(sys_vk);
+                    }
+                }
+            });
+        }
+
         let candidates = Self::candidate_paths();
 
         let mut first_real_err = String::new();
@@ -305,15 +333,20 @@ impl MpvLib {
             if path.exists() || is_bare {
                 #[cfg(target_os = "windows")]
                 let res = if is_bare {
-                    // SAFETY: Fallback bare DLL lookup via standard Windows loader search path.
-                    unsafe { Library::new(path) }
-                } else {
-                    // SAFETY: Loading verified `libmpv-2.dll` with `LOAD_WITH_ALTERED_SEARCH_PATH`
-                    // (0x8) so Windows resolves side-by-side DLLs from `saker.exe`'s own folder.
+                    // SAFETY: Explicit opt-in system `PATH` lookup when `SAKER_ALLOW_SYSTEM_LIBMPV=1`.
                     unsafe {
-                        libloading::os::windows::Library::load_with_flags(path, 0x0000_0008)
+                        libloading::os::windows::Library::load_with_flags(path, 0x0000_0800)
                             .map(Library::from)
                             .or_else(|_| Library::new(path))
+                    }
+                } else {
+                    // SAFETY: Loads `libmpv-2.dll` strictly from its own directory + `System32`
+                    // (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32` = `0x900`),
+                    // without falling back to `LOAD_WITH_ALTERED_SEARCH_PATH` (`0x8`), preventing
+                    // untrusted `CWD`/`PATH` DLL resolution in release builds.
+                    unsafe {
+                        libloading::os::windows::Library::load_with_flags(path, 0x0000_0900)
+                            .map(Library::from)
                     }
                 };
                 #[cfg(not(target_os = "windows"))]
@@ -728,5 +761,69 @@ impl MpvLib {
         }
         // SAFETY: `ptr` is a valid static C string from `libmpv`.
         unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_candidate_paths_exclude_untrusted_cwd_and_foreign_appdata()
+    -> Result<(), &'static str> {
+        let paths = MpvLib::candidate_paths();
+        if paths.is_empty() {
+            return Err("candidate_paths must include at least exe_dir/libmpv-2.dll");
+        }
+        for p in &paths {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            if s.contains("appdata\\local\\programs\\saker\\libmpv-2.dll") {
+                return Err(
+                    "candidate_paths must not probe unrelated AppData Saker installs (cross-arch hazard)",
+                );
+            }
+            if let Ok(cwd) = std::env::current_dir()
+                && p == &cwd.join("libmpv-2.dll")
+            {
+                return Err("candidate_paths must not load bare CWD/libmpv-2.dll");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_windows_libmpv_load_and_headless_init() -> Result<(), String> {
+        let require = std::env::var_os("SAKER_REQUIRE_LIBMPV_TEST").is_some_and(|v| v == "1");
+        let has_candidate = MpvLib::candidate_paths().iter().any(|p| p.exists());
+        if !require && !has_candidate {
+            return Ok(());
+        }
+        let lib = MpvLib::load_cached()?;
+        // SAFETY: Creates an isolated headless (`vo=null`, `ao=null`) `mpv_handle`, verifies
+        // full C-ABI initialization and `mpv-version` property query on both x64 and ARM64,
+        // and destroys the handle deterministically.
+        unsafe {
+            let handle = (lib.mpv_create)();
+            if handle.is_null() {
+                return Err("mpv_create returned NULL".into());
+            }
+            let _ = lib.set_option_cstr(handle, c"config", c"no");
+            let _ = lib.set_option_cstr(handle, c"terminal", c"no");
+            let _ = lib.set_option_cstr(handle, c"vo", c"null");
+            let _ = lib.set_option_cstr(handle, c"ao", c"null");
+            let _ = lib.set_option_cstr(handle, c"osc", c"no");
+            let init_rc = (lib.mpv_initialize)(handle);
+            if init_rc < 0 {
+                let err = lib.error_string(init_rc);
+                (lib.mpv_terminate_destroy)(handle);
+                return Err(format!("mpv_initialize failed ({init_rc}): {err}"));
+            }
+            let ver = lib.get_prop_string_cstr(handle, c"mpv-version");
+            (lib.mpv_terminate_destroy)(handle);
+            if ver.as_deref().is_none_or(str::is_empty) {
+                return Err("mpv-version property returned empty string".into());
+            }
+        }
+        Ok(())
     }
 }

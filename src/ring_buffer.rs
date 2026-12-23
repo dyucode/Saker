@@ -4,15 +4,24 @@
 //! - [`CachePadded<T>`]: 64-byte alignment wrapper eliminating MESI cache-line false sharing.
 //! - [`SpscRing<T, N>`]: Wait-free single-producer single-consumer ring buffer (`0` `Mutex`,
 //!   `0` heap allocations after initialization, deterministic `Drop` of in-flight items).
-//! - [`TelemetryRing<N>`]: Lock-free atomic circular float buffer for real-time `Stats for Nerds`
-//!   sparklines (`0` locks, `0` heap allocations on write or chronological stack read).
+//! - [`TelemetryRing<N>`]: Writer-serialized seqlock circular float buffer for real-time
+//!   `Stats for Nerds` sparklines (`0` heap allocations, wait-free seqlock chronological reads).
 //! - [`InlineStr<CAP>`] & [`format_timestamp_stack`]: Pure integer stack timestamp formatting
 //!   (`01:23:45` / `-04:55`) performing zero `malloc`/`free` syscalls on the 165Hz UI frame loop.
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+struct RoleGuard<'a>(&'a AtomicBool);
+
+impl Drop for RoleGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Aligns `T` to a CPU cache line boundary (`128` bytes on `aarch64` / Apple Silicon / Snapdragon X,
 /// `64` bytes on `x86_64`) so adjacent atomic cursors never suffer MESI false sharing.
@@ -43,15 +52,18 @@ impl<T> Deref for CachePadded<T> {
 /// Producer (`try_push`) and Consumer (`try_pop`) touch separate 64-byte cache lines.
 pub struct SpscRing<T, const N: usize> {
     head: CachePadded<AtomicUsize>,
+    prod_busy: CachePadded<AtomicBool>,
     tail: CachePadded<AtomicUsize>,
+    cons_busy: CachePadded<AtomicBool>,
     buffer: [UnsafeCell<MaybeUninit<T>>; N],
 }
 
 // SAFETY: `SpscRing` transfers ownership of `T: Send` across producer and consumer threads via
 // Acquire/Release atomic ordering on `head` and `tail`.
 unsafe impl<T: Send, const N: usize> Send for SpscRing<T, N> {}
-// SAFETY: Concurrent access is restricted to disjoint producer (`try_push`) and consumer (`try_pop`)
-// slots coordinated with Acquire/Release memory barriers.
+// SAFETY: Runtime `prod_busy` and `cons_busy` atomic role guards enforce exclusive producer access
+// to `head`/uncommitted slots and exclusive consumer access to `tail`/committed slots even across
+// concurrent `&self` callers or reentrant `try_pop_if` predicates.
 unsafe impl<T: Send, const N: usize> Sync for SpscRing<T, N> {}
 
 impl<T, const N: usize> Default for SpscRing<T, N> {
@@ -74,7 +86,9 @@ impl<T, const N: usize> SpscRing<T, N> {
         let _ = Self::MASK;
         Self {
             head: CachePadded::new(AtomicUsize::new(0)),
+            prod_busy: CachePadded::new(AtomicBool::new(false)),
             tail: CachePadded::new(AtomicUsize::new(0)),
+            cons_busy: CachePadded::new(AtomicBool::new(false)),
             buffer: [const { UnsafeCell::new(MaybeUninit::uninit()) }; N],
         }
     }
@@ -86,11 +100,15 @@ impl<T, const N: usize> SpscRing<T, N> {
         let _ = Self::MASK;
         let mut uninit = Box::<Self>::new_uninit();
         let ptr = uninit.as_mut_ptr();
-        // SAFETY: `ptr` points to freshly heap-allocated `Self`; `head` and `tail` are initialized,
-        // and `buffer` contains `UnsafeCell<MaybeUninit<T>>` whose elements are only read after write.
+        // SAFETY: `ptr` points to freshly heap-allocated `Self`; atomic cursor/guard fields are
+        // initialized, and `buffer` contains `UnsafeCell<MaybeUninit<T>>` read only after write.
         unsafe {
             std::ptr::addr_of_mut!((*ptr).head).write(CachePadded::new(AtomicUsize::new(0)));
+            std::ptr::addr_of_mut!((*ptr).prod_busy)
+                .write(CachePadded::new(AtomicBool::new(false)));
             std::ptr::addr_of_mut!((*ptr).tail).write(CachePadded::new(AtomicUsize::new(0)));
+            std::ptr::addr_of_mut!((*ptr).cons_busy)
+                .write(CachePadded::new(AtomicBool::new(false)));
             uninit.assume_init()
         }
     }
@@ -114,6 +132,10 @@ impl<T, const N: usize> SpscRing<T, N> {
     /// Contract: Must be called by at most one producer thread concurrently.
     #[inline]
     pub fn try_push(&self, value: T) -> Result<(), T> {
+        if self.prod_busy.swap(true, Ordering::Acquire) {
+            return Err(value);
+        }
+        let _prod_guard = RoleGuard(&self.prod_busy);
         let head = self.head.load(Ordering::Relaxed);
         let next = head.wrapping_add(1);
         let tail = self.tail.load(Ordering::Acquire);
@@ -121,8 +143,8 @@ impl<T, const N: usize> SpscRing<T, N> {
             return Err(value);
         }
         let slot_idx = head & Self::MASK;
-        // SAFETY: `slot_idx` is exclusively owned by the producer while `next - tail < N`,
-        // and `Acquire` on `tail` guarantees any prior consumer read from this slot completed.
+        // SAFETY: `_prod_guard` guarantees exclusive producer access, `next - tail < N` guarantees
+        // `slot_idx` is unoccupied, and `Acquire` on `tail` orders after any prior consumer read.
         unsafe {
             (*self.buffer[slot_idx].get()).write(value);
         }
@@ -132,16 +154,15 @@ impl<T, const N: usize> SpscRing<T, N> {
 
     /// Bulk-enqueues as many elements from `items` as fit in the ring using **1 single `Acquire` load**
     /// of `tail` and **1 single `Release` store** of `head` (`0` per-element atomic barriers!).
-    ///
-    /// Contract: Must be called by at most one producer thread concurrently.
     #[inline]
     pub fn push_slice(&self, items: &[T]) -> usize
     where
         T: Copy,
     {
-        if items.is_empty() {
+        if items.is_empty() || self.prod_busy.swap(true, Ordering::Acquire) {
             return 0;
         }
+        let _prod_guard = RoleGuard(&self.prod_busy);
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         let used = head.wrapping_sub(tail);
@@ -152,8 +173,8 @@ impl<T, const N: usize> SpscRing<T, N> {
         }
         for (i, &val) in items[..count].iter().enumerate() {
             let slot_idx = head.wrapping_add(i) & Self::MASK;
-            // SAFETY: `count <= free` ensures `[head .. head + count)` does not overlap active consumer
-            // slots `[tail .. head)`, and `Acquire` on `tail` ensures prior reads completed.
+            // SAFETY: `_prod_guard` guarantees exclusive producer access and `count <= free` ensures
+            // `[head .. head + count)` is disjoint from active consumer slots `[tail .. head)`.
             unsafe {
                 (*self.buffer[slot_idx].get()).write(val);
             }
@@ -163,18 +184,20 @@ impl<T, const N: usize> SpscRing<T, N> {
     }
 
     /// Dequeues the oldest element without locks or heap allocation.
-    ///
-    /// Contract: Must be called by at most one consumer thread concurrently.
     #[inline]
     pub fn try_pop(&self) -> Option<T> {
+        if self.cons_busy.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        let _cons_guard = RoleGuard(&self.cons_busy);
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         if tail == head {
             return None;
         }
         let slot_idx = tail & Self::MASK;
-        // SAFETY: `tail != head` combined with `Acquire` on `head` guarantees the producer
-        // finished writing a valid `T` into `buffer[slot_idx]`, and only the consumer reads it.
+        // SAFETY: `_cons_guard` guarantees exclusive consumer access, and `tail != head` with
+        // `Acquire` on `head` guarantees `buffer[slot_idx]` holds an initialized `T`.
         let val = unsafe { (*self.buffer[slot_idx].get()).assume_init_read() };
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
         Some(val)
@@ -182,18 +205,20 @@ impl<T, const N: usize> SpscRing<T, N> {
 
     /// Peeks the oldest element and dequeues it ONLY if `pred(&val)` returns `true`.
     /// When `pred` returns `false`, the element stays untouched at the head of the ring.
-    ///
-    /// Contract: Must be called by at most one consumer thread concurrently.
     #[inline]
     pub fn try_pop_if(&self, pred: impl FnOnce(&T) -> bool) -> Option<T> {
+        if self.cons_busy.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        let _cons_guard = RoleGuard(&self.cons_busy);
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         if tail == head {
             return None;
         }
         let slot_idx = tail & Self::MASK;
-        // SAFETY: `tail != head` with `Acquire` on `head` guarantees `buffer[slot_idx]` holds
-        // an initialized `T`, and only the single consumer thread accesses `tail`.
+        // SAFETY: `_cons_guard` remains held across `pred(slot_ref)` so reentrant or concurrent
+        // consumer calls return `None` cleanly without aliasing or double-reading `buffer[slot_idx]`.
         unsafe {
             let slot_ref = (*self.buffer[slot_idx].get()).assume_init_ref();
             if !pred(slot_ref) {
@@ -230,10 +255,12 @@ impl<T, const N: usize> Drop for SpscRing<T, N> {
     }
 }
 
-/// Lock-free atomic circular float telemetry ring (`0` locks, `0` heap allocations).
+/// Writer-serialized seqlock circular float telemetry ring (`0` heap allocations, wait-free reader).
 ///
 /// Designed for real-time `Stats for Nerds` sparklines (bitrate, demuxer buffer health, A-V sync jitter).
 pub struct TelemetryRing<const N: usize> {
+    write_busy: CachePadded<AtomicBool>,
+    seq: CachePadded<AtomicUsize>,
     write_count: CachePadded<AtomicUsize>,
     samples: [AtomicU32; N],
 }
@@ -257,6 +284,8 @@ impl<const N: usize> TelemetryRing<N> {
     pub const fn new() -> Self {
         let _ = Self::MASK;
         Self {
+            write_busy: CachePadded::new(AtomicBool::new(false)),
+            seq: CachePadded::new(AtomicUsize::new(0)),
             write_count: CachePadded::new(AtomicUsize::new(0)),
             samples: [const { AtomicU32::new(0) }; N],
         }
@@ -265,31 +294,68 @@ impl<const N: usize> TelemetryRing<N> {
     #[inline]
     pub fn push(&self, value: f32) {
         let clean = if value.is_finite() { value } else { 0.0 };
+        while self
+            .write_busy
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        let _wg = RoleGuard(&self.write_busy);
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
         let idx = self.write_count.load(Ordering::Relaxed);
-        self.samples[idx & Self::MASK].store(clean.to_bits(), Ordering::Relaxed);
+        self.samples[idx & Self::MASK].store(clean.to_bits(), Ordering::Release);
         self.write_count
             .store(idx.wrapping_add(1), Ordering::Release);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
     #[inline]
     pub fn reset(&self) {
-        self.write_count.store(0, Ordering::Release);
-        for slot in &self.samples {
-            slot.store(0, Ordering::Relaxed);
+        while self
+            .write_busy
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
         }
+        let _wg = RoleGuard(&self.write_busy);
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        for slot in &self.samples {
+            slot.store(0, Ordering::Release);
+        }
+        self.write_count.store(0, Ordering::Release);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
     /// Copies up to `N` chronological samples (oldest -> newest) into a caller-owned stack slice.
     /// Returns the number of valid samples copied (`0..=N`), performing **0 heap allocations**.
+    /// Uses a full seqlock sequence check so `ARMv8` readers never observe overwritten or partially reset slots.
     #[inline]
     pub fn copy_chronological(&self, out: &mut [f32; N]) -> usize {
-        let total = self.write_count.load(Ordering::Acquire);
-        let count = total.min(N);
-        let start = total.saturating_sub(count);
-        for (dst_idx, seq) in (start..start + count).enumerate() {
-            out[dst_idx] = f32::from_bits(self.samples[seq & Self::MASK].load(Ordering::Relaxed));
+        for _ in 0..8 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let total = self.write_count.load(Ordering::Acquire);
+            let count = total.min(N);
+            let start = total.saturating_sub(count);
+            for (dst_idx, seq) in (start..start + count).enumerate() {
+                out[dst_idx] =
+                    f32::from_bits(self.samples[seq & Self::MASK].load(Ordering::Acquire));
+            }
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return count;
+            }
+            std::hint::spin_loop();
         }
-        count
+        out.fill(0.0);
+        0
     }
 }
 
@@ -307,9 +373,15 @@ impl<const CAP: usize> Default for InlineStr<CAP> {
 }
 
 impl<const CAP: usize> InlineStr<CAP> {
+    const MAX_CAP_CHECK: () = assert!(
+        CAP <= u8::MAX as usize,
+        "InlineStr CAP must be <= 255 bytes to fit in len: u8"
+    );
+
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
+        let () = Self::MAX_CAP_CHECK;
         Self {
             buf: [0_u8; CAP],
             len: 0,
@@ -319,13 +391,15 @@ impl<const CAP: usize> InlineStr<CAP> {
     #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
+        let () = Self::MAX_CAP_CHECK;
         let n = (self.len as usize).min(CAP);
-        // SAFETY: `InlineStr` constructors only push valid ASCII/UTF-8 bytes into `buf[..len]`.
+        // SAFETY: `MAX_CAP_CHECK` guarantees `CAP <= 255`, and constructors only push complete UTF-8 codepoints.
         unsafe { std::str::from_utf8_unchecked(&self.buf[..n]) }
     }
 
     #[inline]
     pub fn push_str(&mut self, s: &str) {
+        let () = Self::MAX_CAP_CHECK;
         let mut idx = self.len as usize;
         for ch in s.chars() {
             let mut tmp = [0_u8; 4];
@@ -697,6 +771,27 @@ mod tests {
         }
         if ring.try_pop().is_some() {
             return Err("ring should be empty after draining all pushed items");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_spsc_ring_reentrant_consumer_guard_prevents_double_pop() -> Result<(), &'static str> {
+        let ring = SpscRing::<Arc<u32>, 4>::new();
+        let val = Arc::new(99_u32);
+        if ring.try_push(val.clone()).is_err() {
+            return Err("initial push failed");
+        }
+        let popped = ring.try_pop_if(|_| {
+            // Reentrant `try_pop` inside predicate must be rejected safely by `cons_busy`!
+            ring.try_pop().is_none()
+        });
+        if popped.as_deref() != Some(&99) || Arc::strong_count(&val) != 2 {
+            return Err("reentrant try_pop_if failed or corrupted Arc reference count");
+        }
+        drop(popped);
+        if Arc::strong_count(&val) != 1 {
+            return Err("Arc strong count should return to 1 after drop");
         }
         Ok(())
     }

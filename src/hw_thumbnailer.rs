@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 #[cfg(target_os = "windows")]
 use windows::{
     Win32::{
-        Foundation::{HMODULE, RECT},
+        Foundation::{HMODULE, RECT, S_FALSE, S_OK},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             Direct3D10::ID3D10Multithread,
@@ -50,15 +50,39 @@ use windows::{
             MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
             MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFCreateAttributes, MFCreateDXGIDeviceManager,
             MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_LITE,
-            MFStartup, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32,
+            MFShutdown, MFStartup, MFVideoFormat_NV12, MFVideoFormat_P010,
         },
         System::{
-            Com::{COINIT_MULTITHREADED, CoInitializeEx, StructuredStorage::PROPVARIANT},
+            Com::{
+                COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+                StructuredStorage::PROPVARIANT,
+            },
             Variant::VT_I8,
         },
     },
     core::{BOOL, GUID, Interface, PCWSTR},
 };
+
+#[cfg(target_os = "windows")]
+struct ScopedMfComGuard {
+    uninit_com: bool,
+    shutdown_mf: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ScopedMfComGuard {
+    fn drop(&mut self) {
+        // SAFETY: Balances `MFStartup` and `CoInitializeEx` on early return or context teardown.
+        unsafe {
+            if self.shutdown_mf {
+                let _ = MFShutdown();
+            }
+            if self.uninit_com {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 const MF_VERSION_FULL: u32 = (MF_SDK_VERSION << 16) | MF_API_VERSION;
@@ -74,14 +98,16 @@ struct ActiveVideoSession {
 
 #[cfg(target_os = "windows")]
 pub struct D3d11HwThumbContext {
-    _d3d_device: ID3D11Device,
-    d3d_ctx: ID3D11DeviceContext,
-    video_device: ID3D11VideoDevice,
-    video_ctx: ID3D11VideoContext,
-    dxgi_mgr: IMFDXGIDeviceManager,
-    gpu_out_tex: ID3D11Texture2D,
-    cpu_stage_tex: ID3D11Texture2D,
+    // Field drop order matters: release `session` and D3D11/DXGI COM interfaces BEFORE `_mf_com_guard`!
     session: Option<ActiveVideoSession>,
+    cpu_stage_tex: ID3D11Texture2D,
+    gpu_out_tex: ID3D11Texture2D,
+    dxgi_mgr: IMFDXGIDeviceManager,
+    video_ctx: ID3D11VideoContext,
+    video_device: ID3D11VideoDevice,
+    d3d_ctx: ID3D11DeviceContext,
+    _d3d_device: ID3D11Device,
+    _mf_com_guard: ScopedMfComGuard,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -90,11 +116,16 @@ pub struct D3d11HwThumbContext;
 impl D3d11HwThumbContext {
     #[cfg(target_os = "windows")]
     pub fn create() -> Option<Self> {
-        // SAFETY: Initializes MTA COM + Media Foundation Lite and creates an isolated multithread-protected
-        // D3D11 Video device with two reusable `256×144` BGRA8 textures (`294 KB` total VRAM).
+        // SAFETY: Initializes MTA COM + Media Foundation Lite with a RAII teardown guard and creates
+        // an isolated multithread-protected D3D11 Video device with two reusable `256×144` BGRA8 textures.
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut mf_com_guard = ScopedMfComGuard {
+                uninit_com: com_hr == S_OK || com_hr == S_FALSE,
+                shutdown_mf: false,
+            };
             MFStartup(MF_VERSION_FULL, MFSTARTUP_LITE).ok()?;
+            mf_com_guard.shutdown_mf = true;
 
             let mut dev_opt: Option<ID3D11Device> = None;
             let mut ctx_opt: Option<ID3D11DeviceContext> = None;
@@ -161,14 +192,15 @@ impl D3d11HwThumbContext {
             let cpu_stage_tex = stage_opt?;
 
             Some(Self {
-                _d3d_device: d3d_device,
-                d3d_ctx,
-                video_device,
-                video_ctx,
-                dxgi_mgr,
-                gpu_out_tex,
-                cpu_stage_tex,
                 session: None,
+                cpu_stage_tex,
+                gpu_out_tex,
+                dxgi_mgr,
+                video_ctx,
+                video_device,
+                d3d_ctx,
+                _d3d_device: d3d_device,
+                _mf_com_guard: mf_com_guard,
             })
         }
     }
@@ -221,10 +253,12 @@ impl D3d11HwThumbContext {
                 return false;
             }
 
-            // Negotiate the hardware decoder's native zero-XVP surface format (`P010` for 10-bit
-            // HEVC/AV1 HDR10, `NV12` for 8-bit H.264/HEVC/VP9, `RGB32` fallback).
+            // Intentional thumbnail-specific format ordering: unlike full-resolution HDR presentation
+            // (which negotiates P010 first for 10-bit/HDR), scrub thumbnails always output 256x144 8-bit
+            // sRGB BGRA8, so requesting NV12 first halves UMA bandwidth while falling back to P010 for
+            // 10-bit-only hardware MFTs. Never negotiate RGB32 (downstream requires planar IMFDXGIBuffer).
             let mut negotiated = false;
-            for subtype in [MFVideoFormat_P010, MFVideoFormat_NV12, MFVideoFormat_RGB32] {
+            for subtype in [MFVideoFormat_NV12, MFVideoFormat_P010] {
                 if let Ok(mt) = MFCreateMediaType()
                     && mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).is_ok()
                     && mt.SetGUID(&MF_MT_SUBTYPE, &raw const subtype).is_ok()
@@ -385,13 +419,62 @@ impl D3d11HwThumbContext {
                 {
                     return None;
                 }
-                // `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` = 0x10 -> update dynamic source rect!
-                if (flags & 0x10) != 0
+                // `MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED` (0x10) |
+                // `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` (0x20) -> update dynamic source rect & processor!
+                if (flags & 0x30) != 0
                     && let Ok(mt) = sess.reader.GetCurrentMediaType(first_vid)
                     && let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE)
                 {
-                    let nw = ((packed >> 32) as u32).max(16) as i32;
-                    let nh = (packed as u32).max(16) as i32;
+                    let nw_u32 = ((packed >> 32) as u32).max(16);
+                    let nh_u32 = (packed as u32).max(16);
+                    let nw = nw_u32 as i32;
+                    let nh = nh_u32 as i32;
+                    if nw != sess.src_rect.right || nh != sess.src_rect.bottom {
+                        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                            InputFrameRate: DXGI_RATIONAL {
+                                Numerator: 30,
+                                Denominator: 1,
+                            },
+                            InputWidth: nw_u32,
+                            InputHeight: nh_u32,
+                            OutputFrameRate: DXGI_RATIONAL {
+                                Numerator: 30,
+                                Denominator: 1,
+                            },
+                            OutputWidth: THUMB_W as u32,
+                            OutputHeight: THUMB_H as u32,
+                            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                        };
+                        if let Ok(new_enum) = self
+                            .video_device
+                            .CreateVideoProcessorEnumerator(&raw const content_desc)
+                            && let Ok(new_vp) = self.video_device.CreateVideoProcessor(&new_enum, 0)
+                        {
+                            let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                                },
+                            };
+                            let mut out_opt = None;
+                            if self
+                                .video_device
+                                .CreateVideoProcessorOutputView(
+                                    &self.gpu_out_tex,
+                                    &new_enum,
+                                    &raw const out_view_desc,
+                                    Some(&raw mut out_opt),
+                                )
+                                .is_ok()
+                                && let Some(new_out) = out_opt
+                            {
+                                sess.vp_enum = new_enum;
+                                sess.vp = new_vp;
+                                sess.vp_out_view = new_out;
+                            }
+                        }
+                    }
                     sess.src_rect = RECT {
                         left: 0,
                         top: 0,
@@ -428,7 +511,7 @@ impl D3d11HwThumbContext {
                 return None;
             }
             let src_tex = ID3D11Texture2D::from_raw(raw_tex);
-            let array_slice = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+            let array_slice = dxgi_buf.GetSubresourceIndex().ok()?;
 
             let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,

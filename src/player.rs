@@ -636,12 +636,20 @@ impl LockFreeSeekMailbox {
             return;
         }
         let clamped_f32 = (target_secs.max(0.0)) as f32;
-        // Ensure `seq` wraps cleanly through 1..=0x7FFF_FFFF (never 0, which represents empty).
-        let raw_seq = self.seq_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let seq = if raw_seq.trailing_zeros() >= 31 {
-            1_u32
-        } else {
-            raw_seq & 0x7FFF_FFFF
+        // Advance `seq` strictly through `1..=0x7FFF_FFFF`, wrapping `0x7FFF_FFFF -> 1` cleanly
+        // without ever emitting `0` (empty) or duplicating `1` on wraparound.
+        let mut cur = self.seq_gen.load(Ordering::Relaxed);
+        let seq = loop {
+            let next = if cur >= 0x7FFF_FFFF { 1_u32 } else { cur + 1 };
+            match self.seq_gen.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
         };
         let hi = u64::from(seq | (u32::from(exact) << 31));
         let lo = u64::from(clamped_f32.to_bits());
@@ -1825,7 +1833,10 @@ impl MpvEngine {
     /// Zero-allocation in-place snapshot sync: reads lock-free atomics and ONLY locks `cold`
     /// when `cold_gen` has actually changed. Returns `true` if any rendered field changed.
     pub fn sync_snapshot(&self, snap: &mut PlaybackSnapshot) -> bool {
-        let has_media = self.hot.has_media.load(Ordering::Relaxed);
+        // ARMv8 Acquire order matches reverse of `load_file` (`cold_gen` Release -> `has_media` Release):
+        // Acquire `has_media` first, then Acquire `cold_gen`, then read remaining fields!
+        let has_media = self.hot.has_media.load(Ordering::Acquire);
+        let cold_gen = self.hot.cold_gen.load(Ordering::Acquire);
         let is_audio_only = self.hot.is_audio_only.load(Ordering::Relaxed);
         let is_paused = self.hot.is_paused.load(Ordering::Relaxed);
         let is_muted = self.hot.is_muted.load(Ordering::Relaxed);
@@ -1841,7 +1852,6 @@ impl MpvEngine {
         let audio_exclusive = self.hot.audio_exclusive.load(Ordering::Relaxed);
         let display_resample = self.hot.display_resample.load(Ordering::Relaxed);
         let audio_passthrough_active = self.hot.spdif_active.load(Ordering::Relaxed);
-        let cold_gen = self.hot.cold_gen.load(Ordering::Acquire);
 
         let mut changed = has_media != snap.has_media
             || is_audio_only != snap.is_audio_only
@@ -2091,18 +2101,17 @@ impl MpvEngine {
                     }
                 });
         }
-        self.hot.has_media.store(true, Ordering::Release);
         self.hot.is_audio_only.store(audio_only, Ordering::Release);
         self.hot.is_paused.store(false, Ordering::Release);
-        self.hot.eof_reached.store(false, Ordering::Relaxed);
-        self.hot.current_chapter.store(-1, Ordering::Relaxed);
-        self.hot.sub_delay_ms.store(0, Ordering::Relaxed);
+        self.hot.eof_reached.store(false, Ordering::Release);
+        self.hot.current_chapter.store(-1, Ordering::Release);
+        self.hot.sub_delay_ms.store(0, Ordering::Release);
         self.hot
             .position_bits
-            .store(0.0f64.to_bits(), Ordering::Relaxed);
+            .store(0.0f64.to_bits(), Ordering::Release);
         self.hot
             .duration_bits
-            .store(0.0f64.to_bits(), Ordering::Relaxed);
+            .store(0.0f64.to_bits(), Ordering::Release);
         *self.pending_resume_secs.lock() = None;
         {
             let mut c = self.cold.lock();
@@ -2116,6 +2125,8 @@ impl MpvEngine {
             c.last_error = SharedString::default();
         }
         self.hot.cold_gen.fetch_add(1, Ordering::Release);
+        // ARMv8 weak-ordering invariant: publish `has_media = true` AFTER all initial state & `cold_gen`.
+        self.hot.has_media.store(true, Ordering::Release);
         let is_http = path.starts_with("http://") || path.starts_with("https://");
         let (fwd_bytes, back_bytes, readahead_secs) =
             query_optimal_demuxer_cache_for_path(Some(path));
@@ -3533,6 +3544,18 @@ mod tests {
         };
         if (settle_secs - 135.75).abs() > 0.01 || !settle_exact {
             return Err("settle coordinate or exact=true mismatch");
+        }
+
+        // Verify 31-bit sequence wraparound `0x7FFF_FFFF -> 1 -> 2` never duplicates `1` or drops seeks!
+        mb.seq_gen.store(0x7FFF_FFFE, Ordering::Relaxed);
+        for expected in [10.0_f64, 20.0, 30.0] {
+            mb.post(expected, true);
+            let Some((got, _)) = mb.take_if_newer(&mut last_seq) else {
+                return Err("seek dropped across 31-bit sequence wraparound!");
+            };
+            if (got - expected).abs() > 0.01 {
+                return Err("seek coordinate mismatch across 31-bit sequence wraparound");
+            }
         }
         Ok(())
     }

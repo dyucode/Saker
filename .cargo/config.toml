@@ -1,0 +1,10 @@
+# Static VC runtime linkage for Windows MSVC targets (`x86_64` & `aarch64`):
+# Eliminates dynamic `VCRUNTIME140.dll` / `VCRUNTIME140_1.dll` imports so
+# `saker.exe` launches out-of-the-box on clean consumer Windows 11 ARM64
+# (Snapdragon X / Surface / Parallels) and Windows 10/11 x64 installations
+# without requiring separate Visual C++ Redistributable installation.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

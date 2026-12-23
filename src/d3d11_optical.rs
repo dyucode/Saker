@@ -57,6 +57,10 @@ use windows::{
 
 pub const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
 pub const PCI_VENDOR_INTEL: u32 = 0x8086;
+pub const PCI_VENDOR_QUALCOMM: u32 = 0x5143;
+pub const ACPI_VENDOR_QUALCOMM_QCOM: u32 = 0x4D4F_4351;
+pub const PCI_VENDOR_MICROSOFT_WARP: u32 = 0x1414;
+pub const DXGI_ADAPTER_FLAG_SOFTWARE_BIT: u32 = 0x2;
 
 const VS_FULLSCREEN_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vs_fullscreen.dxbc"));
 const CS_HDR_HIST_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cs_hdr_hist.dxbc"));
@@ -77,15 +81,48 @@ pub enum HardwareTier {
 }
 
 impl HardwareTier {
+    #[cfg(test)]
     #[must_use]
     pub const fn detect(dedicated_vram_bytes: usize, vendor_id: u32, logical_cpus: usize) -> Self {
+        Self::detect_with_uma(dedicated_vram_bytes, 0, vendor_id, 0, logical_cpus)
+    }
+
+    /// Classifies discrete, UMA (Snapdragon X / Adreno X1 / Ryzen APU), software WARP,
+    /// and low-core virtualized adapters accurately across both x86-64 and ARM64 Windows.
+    #[must_use]
+    pub const fn detect_with_uma(
+        dedicated_vram_bytes: usize,
+        shared_system_bytes: usize,
+        vendor_id: u32,
+        adapter_flags: u32,
+        logical_cpus: usize,
+    ) -> Self {
         const THREE_GIB: usize = 3 * 1024 * 1024 * 1024;
         const HALF_GIB: usize = 512 * 1024 * 1024;
-        if dedicated_vram_bytes >= THREE_GIB {
-            Self::Ultra
-        } else if logical_cpus <= 4
-            || (dedicated_vram_bytes < HALF_GIB && vendor_id != PCI_VENDOR_NVIDIA)
+        const FOUR_GIB: usize = 4 * 1024 * 1024 * 1024;
+        const EIGHT_GIB: usize = 8 * 1024 * 1024 * 1024;
+
+        // Software / Microsoft Basic Render Driver (WARP) or low-core CPUs/VMs: always EcoIGpu.
+        if (adapter_flags & DXGI_ADAPTER_FLAG_SOFTWARE_BIT) != 0
+            || vendor_id == PCI_VENDOR_MICROSOFT_WARP
+            || logical_cpus <= 4
         {
+            return Self::EcoIGpu;
+        }
+        if dedicated_vram_bytes >= THREE_GIB && logical_cpus >= 6 {
+            return Self::Ultra;
+        }
+        // Qualcomm Snapdragon X Elite / Plus (Adreno X1) and modern 12+ thread UMA laptops
+        // routinely report only 128-256 MiB dedicated carve-out with >= 4-8 GiB shared LPDDR5x.
+        let is_qualcomm_adreno =
+            vendor_id == PCI_VENDOR_QUALCOMM || vendor_id == ACPI_VENDOR_QUALCOMM_QCOM;
+        if is_qualcomm_adreno && logical_cpus >= 8 && shared_system_bytes >= FOUR_GIB {
+            return Self::Balanced;
+        }
+        if logical_cpus >= 12 && shared_system_bytes >= EIGHT_GIB {
+            return Self::Balanced;
+        }
+        if dedicated_vram_bytes < HALF_GIB && vendor_id != PCI_VENDOR_NVIDIA {
             Self::EcoIGpu
         } else {
             Self::Balanced
@@ -356,6 +393,7 @@ pub struct D3d11OpticalPipeline {
         ID3D11ShaderResourceView,
         ID3D11ShaderResourceView,
     )>,
+    direct_srv_unsupported: bool,
     direct_zero_copy_active: bool,
     last_frame_skipped_clear: bool,
     last_frame_native_1to1: bool,
@@ -560,6 +598,7 @@ impl D3d11OpticalPipeline {
                 hdr_state_srv,
                 staging: None,
                 direct_srv_cache: Vec::with_capacity(32),
+                direct_srv_unsupported: false,
                 direct_zero_copy_active: false,
                 last_frame_skipped_clear: false,
                 last_frame_native_1to1: false,
@@ -697,7 +736,7 @@ impl D3d11OpticalPipeline {
         subresource: u32,
     ) -> Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)> {
         let fmt = src_desc.Format;
-        if fmt != DXGI_FORMAT_P010 && fmt != DXGI_FORMAT_NV12 {
+        if self.direct_srv_unsupported || (fmt != DXGI_FORMAT_P010 && fmt != DXGI_FORMAT_NV12) {
             return None;
         }
         if (src_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) == 0 {
@@ -746,17 +785,33 @@ impl D3d11OpticalPipeline {
         };
 
         // SAFETY: `src_tex` advertises `D3D11_BIND_SHADER_RESOURCE` and `subresource < ArraySize`.
+        // Drivers that reject planar SRVs on `D3D11_BIND_DECODER` texture arrays (e.g. Adreno / AMD / VM)
+        // set `direct_srv_unsupported = true` so we never repeat failing `CreateShaderResourceView` calls per frame.
         unsafe {
             let mut y_opt = None;
-            device
+            if device
                 .CreateShaderResourceView(src_tex, Some(&raw const y_desc), Some(&raw mut y_opt))
-                .ok()?;
-            let y_srv = y_opt?;
+                .is_err()
+            {
+                self.direct_srv_unsupported = true;
+                return None;
+            }
+            let Some(y_srv) = y_opt else {
+                self.direct_srv_unsupported = true;
+                return None;
+            };
             let mut uv_opt = None;
-            device
+            if device
                 .CreateShaderResourceView(src_tex, Some(&raw const uv_desc), Some(&raw mut uv_opt))
-                .ok()?;
-            let uv_srv = uv_opt?;
+                .is_err()
+            {
+                self.direct_srv_unsupported = true;
+                return None;
+            }
+            let Some(uv_srv) = uv_opt else {
+                self.direct_srv_unsupported = true;
+                return None;
+            };
             if self.direct_srv_cache.len() >= 32 {
                 self.direct_srv_cache.clear();
             }
@@ -770,12 +825,14 @@ impl D3d11OpticalPipeline {
     pub fn invalidate_backbuffer_rtv(&mut self) {
         self.cached_backbuf_rtv = None;
         self.direct_srv_cache.clear();
+        self.direct_srv_unsupported = false;
     }
 
     /// Resets dynamic HDR scene-cut peak tracking state (call on file load / major seek).
     pub fn reset_hdr_measurement(&mut self, ctx: &ID3D11DeviceContext) {
         self.hdr_measure_frame_idx = 0;
         self.direct_srv_cache.clear();
+        self.direct_srv_unsupported = false;
         let init_state: [f32; 4] = [1000.0, 1000.0, 0.5, 0.0];
         // SAFETY: Updates the 16-byte GPU-resident `hdr_state` buffer cleanly on the video thread.
         unsafe {
@@ -1257,6 +1314,46 @@ mod tests {
         }
         if iris_xe != HardwareTier::Balanced || !iris_xe.allow_catmull_rom_5tap() {
             return Err("Mid-range iGPU should classify as Balanced");
+        }
+        // Snapdragon X Elite / Plus (Qualcomm 0x5143 & ACPI 'QCOM' 0x4D4F4351) with 128 MiB UMA carve-out
+        // and 8 GiB shared LPDDR5x must classify as Balanced so HQ Catmull-Rom scaling is unlocked!
+        let snapdragon_pci = HardwareTier::detect_with_uma(
+            128 * 1024 * 1024,
+            8 * 1024 * 1024 * 1024,
+            PCI_VENDOR_QUALCOMM,
+            0,
+            12,
+        );
+        let snapdragon_acpi = HardwareTier::detect_with_uma(
+            128 * 1024 * 1024,
+            8 * 1024 * 1024 * 1024,
+            ACPI_VENDOR_QUALCOMM_QCOM,
+            0,
+            10,
+        );
+        if snapdragon_pci != HardwareTier::Balanced
+            || snapdragon_acpi != HardwareTier::Balanced
+            || !snapdragon_pci.allow_catmull_rom_5tap()
+        {
+            return Err("Snapdragon X Elite / Plus Adreno UMA should classify as Balanced");
+        }
+        // Microsoft WARP / software adapter and 2-core virtualized VM adapters must stay EcoIGpu.
+        let warp = HardwareTier::detect_with_uma(
+            4 * 1024 * 1024 * 1024,
+            8 * 1024 * 1024 * 1024,
+            PCI_VENDOR_MICROSOFT_WARP,
+            DXGI_ADAPTER_FLAG_SOFTWARE_BIT,
+            12,
+        );
+        let two_core_vm = HardwareTier::detect_with_uma(
+            4 * 1024 * 1024 * 1024,
+            4 * 1024 * 1024 * 1024,
+            PCI_VENDOR_INTEL,
+            0,
+            2,
+        );
+        if warp != HardwareTier::EcoIGpu || two_core_vm != HardwareTier::EcoIGpu {
+            return Err("WARP software and 2-core VM adapters must classify as EcoIGpu");
         }
         Ok(())
     }

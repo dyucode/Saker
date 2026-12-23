@@ -41,6 +41,31 @@ const MAX_CACHED_THUMBS: usize = 180;
 const DECODER_IDLE_HIBERNATE: Duration = Duration::from_secs(8);
 const NO_HOVER_BITS: u64 = u64::MAX;
 
+/// Packs `(file_gen_low32, hover_secs_f32)` into a single `u64` atomic mailbox slot so stale
+/// hover requests from an older file generation at a matching timestamp are deterministically rejected.
+/// Non-negative finite `f32` timestamps have sign bit `0` (`<= 0x7F7F_FFFF`), so all 32 bits of
+/// `file_gen` are preserved without ever colliding with `NO_HOVER_BITS` (`0xFFFF_FFFF_FFFF_FFFF`).
+#[inline]
+fn pack_hover_request(file_gen: u64, hover_secs: f64) -> u64 {
+    let gen_tag = file_gen as u32;
+    let secs_bits = (hover_secs.max(0.0) as f32).to_bits();
+    (u64::from(gen_tag) << 32) | u64::from(secs_bits)
+}
+
+#[inline]
+fn unpack_hover_request(packed: u64, expected_gen: u64) -> Option<f64> {
+    if packed == NO_HOVER_BITS {
+        return None;
+    }
+    let expected_tag = expected_gen as u32;
+    let got_tag = (packed >> 32) as u32;
+    if got_tag != expected_tag {
+        return None;
+    }
+    let secs = f64::from(f32::from_bits(packed as u32));
+    secs.is_finite().then_some(secs)
+}
+
 struct LruThumbCache {
     file_gen: u64,
     step_secs: f64,
@@ -316,14 +341,12 @@ impl ThumbnailEngine {
 
         let need_decode = !matches!(&hit, Some((_, true)));
         if need_decode {
-            let prev_bits = self
-                .hover_secs_bits
-                .swap(clamped.to_bits(), Ordering::AcqRel);
-            let prev_changed = if prev_bits == NO_HOVER_BITS {
-                true
-            } else {
-                let prev_s = f64::from_bits(prev_bits);
+            let packed_req = pack_hover_request(cur_gen, clamped);
+            let prev_bits = self.hover_secs_bits.swap(packed_req, Ordering::AcqRel);
+            let prev_changed = if let Some(prev_s) = unpack_hover_request(prev_bits, cur_gen) {
                 secs_to_bucket(prev_s, step) != secs_to_bucket(clamped, step)
+            } else {
+                true
             };
             if prev_changed {
                 self.unpark_worker();
@@ -678,6 +701,21 @@ fn thumbnail_worker_loop(
         // 2. On-Demand Preemptive Hover Request (`[center, +1, -1, +2, -2]`)
         let h_bits = hover_secs_bits.load(Ordering::Acquire);
         if h_bits != NO_HOVER_BITS {
+            let Some(raw_h_secs) = unpack_hover_request(h_bits, current_gen) else {
+                // Only clear `hover_secs_bits` if its generation tag does NOT belong to a newly
+                // published `active_gen` waiting in `pending_cmd` (preserves next-file hover requests!).
+                let req_gen_tag = (h_bits >> 32) as u32;
+                let latest_gen_tag = active_gen.load(Ordering::Acquire) as u32;
+                if req_gen_tag != latest_gen_tag {
+                    let _ = hover_secs_bits.compare_exchange(
+                        h_bits,
+                        NO_HOVER_BITS,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                }
+                continue;
+            };
             last_hover_at = Some(Instant::now());
             if !session_bound {
                 if hw_ctx.is_none() {
@@ -736,7 +774,7 @@ fn thumbnail_worker_loop(
                     .and_then(|ctx| ctx.capture_at(target_t, current_gen, active_gen, shutdown))
             };
 
-            let h_secs = f64::from_bits(h_bits).clamp(0.0, current_duration);
+            let h_secs = raw_h_secs.clamp(0.0, current_duration);
             let center_b = secs_to_bucket(h_secs, current_step).min(max_bucket);
             // On NAS/SMB/network paths, ONLY decode the exact hovered bucket `[0]` — never trigger
             // 4 extra speculative 4K random-seek decodes `[+1, -1, +2, -2]` that fight playback I/O!
@@ -844,6 +882,30 @@ mod tests {
         cache.reset_into_vram_ring(8, 100.0, &vram_ring);
         if vram_ring.try_pop().is_none() {
             return Err("expected evicted RenderImage in SPSC VRAM reclamation ring");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_hover_request_generation_tagging_rejects_stale_media() -> Result<(), &'static str> {
+        let packed = pack_hover_request(42, 128.5);
+        let Some(unpacked) = unpack_hover_request(packed, 42) else {
+            return Err("expected matching generation hover coordinate");
+        };
+        if (unpacked - 128.5).abs() > 0.01 {
+            return Err("unpacked hover coordinate mismatch");
+        }
+        if unpack_hover_request(packed, 43).is_some()
+            || unpack_hover_request(NO_HOVER_BITS, 42).is_some()
+        {
+            return Err("stale media generation or NO_HOVER_BITS must be rejected");
+        }
+        // Verify full 32-bit wraparound tags `0` and `1` do NOT alias!
+        let packed_zero_low = pack_hover_request(0x1_0000_0000, 15.0);
+        if unpack_hover_request(packed_zero_low, 1).is_some()
+            || unpack_hover_request(packed_zero_low, 0x1_0000_0000).is_none()
+        {
+            return Err("low-word 0 and 1 generation tags must not alias at 32-bit wraparound");
         }
         Ok(())
     }

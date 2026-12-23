@@ -612,6 +612,7 @@ struct SharedHostState {
     gpui_hwnd: HWND,
     video_hwnd: HWND,
     visible: AtomicBool,
+    subclass_ref_claimed: AtomicBool,
     cached_size: Mutex<CachedPlaneSize>,
     saved_normal_rect: Mutex<Option<RECT>>,
     underlay: Mutex<Option<DcompObsidianUnderlay>>,
@@ -700,6 +701,7 @@ impl NativeVideoHost {
             gpui_hwnd,
             video_hwnd,
             visible: AtomicBool::new(false),
+            subclass_ref_claimed: AtomicBool::new(false),
             cached_size: Mutex::new(CachedPlaneSize::default()),
             saved_normal_rect: Mutex::new(None),
             underlay: Mutex::new(underlay),
@@ -802,23 +804,27 @@ impl NativeVideoHost {
     pub fn detach_subclass_on_ui_thread(&self) {
         #[cfg(target_os = "windows")]
         {
-            if !self.subclass_detached.swap(true, Ordering::AcqRel) {
-                // SAFETY: Called on the GPUI UI thread that created `gpui_hwnd`.
-                let removed = unsafe {
-                    RemoveWindowSubclass(
-                        self.state.gpui_hwnd,
-                        Some(gpui_resize_subclass_proc),
-                        SUBCLASS_ID,
-                    )
-                };
-                if removed != 0 {
-                    let raw = self.state_raw.swap(std::ptr::null_mut(), Ordering::AcqRel);
-                    if !raw.is_null() {
-                        // SAFETY: Subclass is removed, so `gpui_resize_subclass_proc` will never
-                        // dereference `raw` again; reclaim the `Arc` reference count.
-                        unsafe {
-                            let _ = Arc::from_raw(raw.cast_const());
-                        }
+            if self.subclass_detached.load(Ordering::Acquire)
+                || self.state.subclass_ref_claimed.load(Ordering::Acquire)
+            {
+                return;
+            }
+            // SAFETY: Called on the GPUI UI thread that created `gpui_hwnd`.
+            let removed = unsafe {
+                RemoveWindowSubclass(
+                    self.state.gpui_hwnd,
+                    Some(gpui_resize_subclass_proc),
+                    SUBCLASS_ID,
+                )
+            };
+            if removed != 0 {
+                self.subclass_detached.store(true, Ordering::Release);
+                let raw = self.state_raw.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                if !raw.is_null() && !self.state.subclass_ref_claimed.swap(true, Ordering::AcqRel) {
+                    // SAFETY: Subclass is removed and `subclass_ref_claimed` transitioned `false -> true`
+                    // once, reclaiming the dedicated subclass `Arc` strong reference safely.
+                    unsafe {
+                        let _ = Arc::from_raw(raw.cast_const());
                     }
                 }
             }
@@ -1615,15 +1621,43 @@ unsafe extern "system" fn gpui_resize_subclass_proc(
     _uid_subclass: usize,
     ref_data: usize,
 ) -> LRESULT {
+    // Hold an independent strong `Arc<SharedHostState>` across `DefSubclassProc` so nested
+    // re-entrant `detach_subclass_on_ui_thread` / `WM_NCDESTROY` calls can never invalidate `state`!
+    let state_guard: Option<Arc<SharedHostState>> = if ref_data != 0 {
+        let ptr = ref_data as *const SharedHostState;
+        // SAFETY: `ref_data` holds a live `Arc::into_raw` reference for as long as this subclass
+        // remains installed on `gpui_hwnd`'s single UI thread.
+        unsafe {
+            Arc::increment_strong_count(ptr);
+            Some(Arc::from_raw(ptr))
+        }
+    } else {
+        None
+    };
+
+    if msg == WM_NCDESTROY
+        && let Some(ref state) = state_guard
+    {
+        // SAFETY: Final message on `hwnd`; remove subclass hook and reclaim its dedicated `Arc` count once.
+        let removed =
+            unsafe { RemoveWindowSubclass(hwnd, Some(gpui_resize_subclass_proc), SUBCLASS_ID) };
+        if removed != 0 && !state.subclass_ref_claimed.swap(true, Ordering::AcqRel) {
+            // SAFETY: Subclass removed and `subclass_ref_claimed` transitioned `false -> true` once.
+            unsafe {
+                let _ = Arc::from_raw(ref_data as *const SharedHostState);
+            }
+        }
+    }
+
     // SAFETY: Standard Win32 subclass chain invocation.
     let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-    if ref_data != 0 {
-        // SAFETY: `ref_data` is `state_raw`, valid until `RemoveWindowSubclass` in `Drop`.
-        let state = unsafe { &*(ref_data as *const SharedHostState) };
+    if let Some(ref state) = state_guard
+        && !state.subclass_ref_claimed.load(Ordering::Acquire)
+    {
         match msg {
             WM_SIZE | WM_WINDOWPOSCHANGED | WM_EXITSIZEMOVE | WM_SHOWWINDOW => {
-                let show = state.visible.load(Ordering::Relaxed);
-                // SAFETY: Both HWNDs are valid during subclass lifetime.
+                let show = state.visible.load(Ordering::Acquire);
+                // SAFETY: Subclass is still attached (`!subclass_ref_claimed`), so both HWNDs are valid.
                 unsafe { sync_video_plane(state, show) };
             }
             WM_DESTROY => {

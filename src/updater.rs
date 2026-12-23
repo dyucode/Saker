@@ -231,8 +231,8 @@ fn is_safe_installer_filename(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// Extracts the Windows x64 Inno Setup installer asset and `SHA256SUMS.txt` URLs from a GitHub
-/// Release JSON payload (`assets[]`).
+/// Extracts the architecture-matched installer asset (`x64` / `arm64` / `macos-arm64`) and
+/// `SHA256SUMS.txt` URLs from a GitHub Release JSON payload (`assets[]`).
 #[must_use]
 pub fn parse_release_assets(
     release_json: &serde_json::Value,
@@ -397,7 +397,7 @@ pub fn check_github_updates_blocking() -> UpdateCheckResult {
                 }
                 return UpdateCheckResult::UpToDate(APP_VERSION.to_string());
             }
-            UpdateCheckResult::UpToDate(APP_VERSION.to_string())
+            UpdateCheckResult::Offline("Invalid release metadata".into())
         }
         Ok((404, _)) => UpdateCheckResult::UpToDate(APP_VERSION.to_string()),
         Ok((403 | 429, _)) => UpdateCheckResult::Offline("GitHub API rate limit (HTTP 403)".into()),
@@ -406,8 +406,8 @@ pub fn check_github_updates_blocking() -> UpdateCheckResult {
     }
 }
 
-/// Downloads the official `Saker-Setup-*-x64.exe` installer and verifies its SHA-256 hash against
-/// `SHA256SUMS.txt` using Windows inbox `bcrypt.dll` in a single streaming pass.
+/// Downloads the official architecture-matched `Saker-Setup-*.exe` installer and verifies its
+/// SHA-256 hash against `SHA256SUMS.txt` using Windows inbox `bcrypt.dll` in a single streaming pass.
 pub fn download_and_verify_update_blocking(
     update: &AvailableUpdate,
     mut on_event: impl FnMut(UpdateDownloadEvent),
@@ -638,17 +638,24 @@ fn winhttp_request_with_proxy_fallback(
         return Err("Untrusted HTTPS host");
     }
 
+    let mut emitted_any_chunk = false;
     match winhttp_request_inner(
         url,
         extra_headers,
         max_bytes,
         timeouts,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        &mut on_chunk,
+        &mut |chunk, total| {
+            if !chunk.is_empty() {
+                emitted_any_chunk = true;
+            }
+            on_chunk(chunk, total)
+        },
     ) {
         Ok(status) => Ok(status),
-        Err(first_err) => {
-            // Fallback for older Win10 proxy setups where `AUTOMATIC_PROXY` fails before data arrives
+        Err(first_err) if !emitted_any_chunk => {
+            // Fallback ONLY when `AUTOMATIC_PROXY` failed before any response body bytes were
+            // delivered; never append a second attempt onto partially written `.part` / hash state!
             winhttp_request_inner(
                 url,
                 extra_headers,
@@ -659,6 +666,7 @@ fn winhttp_request_with_proxy_fallback(
             )
             .or(Err(first_err))
         }
+        Err(first_err) => Err(first_err),
     }
 }
 
@@ -1241,7 +1249,9 @@ mod tests {
         }
 
         let sums = "\u{feff}e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Saker-Setup-1.1.0-x64.exe\n\
-                    ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  *Saker-Portable-1.1.0-x64.zip\n";
+                    ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  *Saker-Portable-1.1.0-x64.zip\n\
+                    248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1  Saker-Setup-1.1.0-arm64.exe\n\
+                    cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1  Saker-Portable-1.1.0-arm64.zip\n";
         if parse_sha256sum_for_file(sums, "Saker-Setup-1.1.0-x64.exe").as_deref()
             != Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         {
@@ -1251,6 +1261,13 @@ mod tests {
             != Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         {
             return Err("Failed to parse binary-marked SHA256SUMS.txt entry");
+        }
+        if parse_sha256sum_for_file(sums, "Saker-Setup-1.1.0-arm64.exe").as_deref()
+            != Some("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+            || parse_sha256sum_for_file(sums, "Saker-Portable-1.1.0-arm64.zip").as_deref()
+                != Some("cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")
+        {
+            return Err("Failed to parse ARM64 installer and portable SHA256SUMS.txt entries");
         }
         Ok(())
     }

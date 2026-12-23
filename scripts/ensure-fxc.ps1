@@ -5,24 +5,39 @@ if ($env:GPUI_FXC_PATH -and (Test-Path $env:GPUI_FXC_PATH)) {
     return $env:GPUI_FXC_PATH
 }
 
-# 2. Check PATH
+$hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") {
+    "arm64"
+} else {
+    "x64"
+}
+
+# 2. Check standard Windows 10 / 11 SDK installations FIRST for native host architecture
+#    so ARM64 hosts never pick an emulated x64 fxc.exe from PATH ahead of native arm64\fxc.exe.
+$kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+$sdkCandidates = @()
+if (Test-Path $kitsRoot) {
+    $sdkCandidates = @(Get-ChildItem -Path $kitsRoot -Recurse -Filter "fxc.exe" -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match "\\(arm64|x64)\\fxc\.exe$" })
+    $nativeFxc = $sdkCandidates |
+        Where-Object { $_.FullName -imatch "\\$hostArch\\fxc\.exe$" } |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1
+    if ($nativeFxc) {
+        $env:GPUI_FXC_PATH = $nativeFxc.FullName
+        return $env:GPUI_FXC_PATH
+    }
+}
+
+# 3. Check PATH (or fallback non-native SDK binary)
 $inPath = Get-Command fxc.exe -ErrorAction SilentlyContinue
 if ($inPath -and (Test-Path $inPath.Source)) {
     $env:GPUI_FXC_PATH = $inPath.Source
     return $env:GPUI_FXC_PATH
 }
-
-# 3. Check standard Windows 10 / 11 SDK installations (GitHub Actions windows-latest, VS Build Tools)
-$kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-if (Test-Path $kitsRoot) {
-    $sdkFxc = Get-ChildItem -Path $kitsRoot -Recurse -Filter "fxc.exe" -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match "\\(arm64|x64)\\fxc\.exe$" } |
-        Sort-Object FullName -Descending |
-        Select-Object -First 1
-    if ($sdkFxc) {
-        $env:GPUI_FXC_PATH = $sdkFxc.FullName
-        return $env:GPUI_FXC_PATH
-    }
+if ($sdkCandidates.Count -gt 0) {
+    $fallbackSdk = $sdkCandidates | Sort-Object FullName -Descending | Select-Object -First 1
+    $env:GPUI_FXC_PATH = $fallbackSdk.FullName
+    return $env:GPUI_FXC_PATH
 }
 
 # 4. Fallback for lightweight MinGW-only dev environments without Windows SDK:
@@ -31,10 +46,10 @@ if (Test-Path $kitsRoot) {
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $toolsDir = Join-Path $repoRoot "native\tools"
 New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
-$shimExe = Join-Path $toolsDir "fxc.exe"
+$shimExe = Join-Path $toolsDir "fxc-$hostArch.exe"
 
 if (-not (Test-Path $shimExe)) {
-    Write-Host "Windows SDK fxc.exe not found; building d3dcompiler_47 fxc shim..." -ForegroundColor Yellow
+    Write-Host "Windows SDK fxc.exe not found; building d3dcompiler_47 fxc shim ($hostArch)..." -ForegroundColor Yellow
     $shimC = Join-Path $toolsDir "fxc_shim.c"
     $cSource = @'
 #include <windows.h>

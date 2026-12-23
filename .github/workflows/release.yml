@@ -50,20 +50,28 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Quality gate (fmt + clippy -D warnings + tests)
-        shell: pwsh
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test -- --test-threads=1
-
-      - name: Fetch latest win-x64 libmpv-2.dll
+      - name: Fetch latest win-x64 libmpv-2.dll + vulkan-1.dll
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: .\scripts\fetch-libmpv.ps1 -Arch x64
+        run: |
+          .\scripts\fetch-libmpv.ps1 -Arch x64
+          $fxc = .\scripts\ensure-fxc.ps1
+          echo "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
 
-      - name: Build Saker Windows x64 Installer & Portable (Universal x86-64 + Runtime AVX2/FMA)
+      - name: Quality gate (fmt + clippy -D warnings + tests incl. libmpv init)
+        shell: pwsh
+        env:
+          SAKER_REQUIRE_LIBMPV_TEST: "1"
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Saker Windows x64 Installer & Portable (Static CRT · Universal x86-64 + Runtime AVX2/FMA)
         shell: pwsh
         run: .\scripts\build-installer.ps1 -Version "${{ steps.ver.outputs.version }}" -Arch x64
 
@@ -103,27 +111,38 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: ARM64 NEON strict static analysis & unit tests
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test -- --test-threads=1
-
-      - name: Build Native Windows ARM64 Binary & Portable ZIP
+      - name: Fetch latest win-arm64 libmpv-2.dll + vulkan-1.dll & Native ARM64 FXC
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $v = "${{ steps.ver.outputs.version }}"
           ./scripts/fetch-libmpv.ps1 -Arch arm64
           $fxc = ./scripts/ensure-fxc.ps1
-          $env:GPUI_FXC_PATH = $fxc
+          echo "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+
+      - name: ARM64 NEON strict static analysis & live libmpv tests
+        shell: pwsh
+        env:
+          SAKER_REQUIRE_LIBMPV_TEST: "1"
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build & Verify Native Windows ARM64 Binary & Portable ZIP (Static CRT + 0xAA64 PE Gate)
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
           cargo build --release --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 cargo build failed." }
           New-Item -ItemType Directory -Force -Path dist/stage-arm64 | Out-Null
           Copy-Item target/aarch64-pc-windows-msvc/release/saker.exe dist/stage-arm64/saker.exe -Force
-          Copy-Item native/win-arm64/libmpv-2.dll dist/stage-arm64/libmpv-2.dll -Force
+          Copy-Item native/win-arm64/*.dll dist/stage-arm64/ -Force
           Copy-Item LICENSE dist/stage-arm64/LICENSE -Force
           Copy-Item THIRD_PARTY_NOTICES.md dist/stage-arm64/THIRD_PARTY_NOTICES.md -Force
           Copy-Item README.md dist/stage-arm64/README.md -Force
+          ./scripts/verify-pe-deps.ps1 -StageDir dist/stage-arm64 -Arch arm64 -RequireExe
           Compress-Archive -Path dist/stage-arm64/* -DestinationPath "dist/Saker-Portable-$v-arm64.zip" -CompressionLevel Optimal -Force
 
       - name: Upload Windows ARM64 Release Artifacts
@@ -133,7 +152,7 @@ jobs:
           path: |
             dist/Saker-Portable-${{ steps.ver.outputs.version }}-arm64.zip
             target/aarch64-pc-windows-msvc/release/saker.exe
-            native/win-arm64/libmpv-2.dll
+            native/win-arm64/*.dll
           if-no-files-found: error
           retention-days: 7
 
@@ -173,11 +192,19 @@ jobs:
 
           $armZip = Get-ChildItem -Path dist-in/arm64 -Recurse -Filter "Saker-Portable-$v-arm64.zip" | Select-Object -First 1 -ExpandProperty FullName
           $armExe = Get-ChildItem -Path dist-in/arm64 -Recurse -Filter "saker.exe" | Select-Object -First 1 -ExpandProperty FullName
-          $armDll = Get-ChildItem -Path dist-in/arm64 -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1 -ExpandProperty FullName
+          $armDlls = Get-ChildItem -Path dist-in/arm64 -Recurse -Filter "*.dll"
 
           Copy-Item $armZip "dist/Saker-Portable-$v-arm64.zip" -Force
-          Copy-Item $armDll "native/win-arm64/libmpv-2.dll" -Force
+          foreach ($dll in $armDlls) {
+            Copy-Item $dll.FullName "native/win-arm64/$($dll.Name)" -Force
+          }
           $armRelDir = Split-Path -Parent $armExe
+
+          $armVerifyDir = Join-Path $env:RUNNER_TEMP "verify-arm64-installer-payload"
+          New-Item -ItemType Directory -Force -Path $armVerifyDir | Out-Null
+          Copy-Item $armExe (Join-Path $armVerifyDir "saker.exe") -Force
+          Copy-Item native/win-arm64/*.dll $armVerifyDir -Force
+          ./scripts/verify-pe-deps.ps1 -StageDir $armVerifyDir -Arch arm64 -RequireExe
 
           $isccCandidates = @(
             "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe",
@@ -191,7 +218,7 @@ jobs:
           if (-not $iscc) {
             $setup = Join-Path $env:TEMP "innosetup-7.1.1-x64.exe"
             $dir = "$env:LOCALAPPDATA\Programs\Inno Setup 7"
-            curl.exe -L -sS -o $setup "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
+            curl.exe -L --fail -sS -o $setup "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
             Start-Process -FilePath $setup -ArgumentList "/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`"" -Wait
             $iscc = Join-Path $dir "ISCC.exe"
           }
@@ -227,8 +254,8 @@ jobs:
           body: |
             ## Highlights · Saker v${{ needs.build-x64.outputs.version }} for Windows (Stable Release · x64 & ARM64)
 
+            - **Self-Contained Native Windows 11 ARM64 + Universal `x86-64` Packages**: Static VC runtime linkage (`0` external `VCRUNTIME140.dll` redistributable dependencies) + bundled Khronos `vulkan-1.dll` dependency closure, Snapdragon X Elite / Adreno X1 UMA hardware tier optimization, and ARMv8 acquire/release concurrency hardening.
             - **Zero-Telemetry, Closed-Vocabulary 1-Click Diagnostics & Feedback**: Preview a 100% locally generated, frozen 12-line diagnostic snapshot (**Right-Click → Report Playback Issue…**, **`Stats for Nerds` → `[Report]`**, **Settings → About → Diagnostics…**, or inline playback alert banners) before copying or pre-filling a GitHub Issue. Strictly allowlisted static vocabulary guarantees zero filenames, paths, drive letters, NAS IPs, credentials, or Bluetooth/USB device nicknames ever leave your machine.
-            - **Native Windows 11 ARM64 + Universal `x86-64` Packages**: First-class native ARM64 installer and portable builds (`aarch64-pc-windows-msvc` with ARM NEON SIMD) alongside universal `x86-64` packages with runtime AVX2/FMA dispatch.
             - **Direct On-Canvas Subtitle Editor & Pixel-Centered Guide Frame**: Move and resize subtitles directly on the video canvas with a line-aware guide frame centered on the live subtitle block (`< 0.5 px` baseline parity across `.srt` and `.ass`), `±2%` magnetic `2.39:1` black-bar snapping, 4 corner resize handles + `Alt + Scroll Wheel` scaling (`0.45×–2.00×`), and 4 calibrated Cinema/HDR styles (**White**, **HDR Soft**, **Gold**, **Glass Box**) + **Bold**.
             - **Decoupled Zero-Lock Media & UI Architecture (`0 Hz` Idle UI)**: Hardware Direct3D 11 + DirectComposition video presentation (`0.85%` CPU on 8K60 10-bit HEVC), `< 0.25%` idle UI CPU once controls fade out, and automatic `libmpv` compatibility fallback for legacy containers (`RMVB`, `WMV`, `FLV`, `AVI`).
             - **Audiophile Multi-Rate WASAPI Exclusive & 64-Bit 10-Band Parametric EQ**: Dedicated Rust audio engine for `FLAC`, `ALAC`, `WAV`, `AIFF`, `DSD64/128/256`, and `.cue` sheets with ultrasonic-preserving sample-rate negotiation, manual 10-band biquad PEQ + Harman Reference + `AutoEQ` / `EqualizerAPO` `.txt` import, 32-tap Kaiser-Sinc resampler, Bauer Headphone Crossfeed, ReplayGain 2.0, and synced bilingual `.lrc` lyrics.

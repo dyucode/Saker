@@ -865,6 +865,14 @@ pub fn allowlisted_vo(raw: &str) -> &'static str {
         "gpu",
         "d3d11",
         "d3d11-flip",
+        "d3d11-flip (rust)",
+        "d3d11-flip-hdr (rust)",
+        "d3d11-optical (rust)",
+        "d3d11-optical-hdr (rust)",
+        "d3d11-flip+rtx-vsr (rust)",
+        "d3d11-flip+rtx-hdr (rust)",
+        "d3d11-flip+intel-vsr (rust)",
+        "saker-rust-audio",
         "direct3d",
         "libmpv",
         "null",
@@ -889,6 +897,11 @@ pub fn allowlisted_hwdec(raw: &str) -> &'static str {
         "none",
         "d3d11va",
         "d3d11va-copy",
+        "d3d11va-rust",
+        "d3d11va-rust+rtx-vsr",
+        "d3d11va-rust+rtx-hdr",
+        "d3d11va-rust+intel-vsr",
+        "symphonia-simd",
         "nvdec",
         "nvdec-copy",
         "dxva2",
@@ -2162,6 +2175,14 @@ mod tests {
             !env.os_summary.chars().any(char::is_control)
                 && !env.gpu_summary.chars().any(char::is_control),
             "system environment summary must not contain control characters",
+        )?;
+        ensure(
+            allowlisted_vo("d3d11-flip (rust)") == "d3d11-flip (rust)"
+                && allowlisted_vo("d3d11-optical-hdr (rust)") == "d3d11-optical-hdr (rust)"
+                && allowlisted_vo("saker-rust-audio") == "saker-rust-audio"
+                && allowlisted_hwdec("d3d11va-rust") == "d3d11va-rust"
+                && allowlisted_hwdec("symphonia-simd") == "symphonia-simd",
+            "Rust D3D11/Symphonia VO & hwdec identifiers must be allowlisted",
         )?;
         Ok(())
     }

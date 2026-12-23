@@ -12,7 +12,7 @@ on:
 
 jobs:
   msix-x64:
-    name: Build Store MSIX (Windows x64 MSVC)
+    name: Build Store MSIX (Windows x64 MSVC · Static CRT + PE Gate)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -24,22 +24,28 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Pack Saker x64 MSIX
+      - name: Pack & Verify Saker x64 MSIX
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           .\scripts\build-msix.ps1 -Version "${{ inputs.version_quad }}" -Arch "x64"
+          $msix = Get-Item "dist/msstore/Saker-*-x64.msix" | Select-Object -First 1
+          $unpack = Join-Path $env:RUNNER_TEMP "msix-inspect-x64"
+          New-Item -ItemType Directory -Force -Path $unpack | Out-Null
+          tar.exe -xf $msix.FullName -C $unpack
+          .\scripts\verify-pe-deps.ps1 -StageDir $unpack -Arch x64 -RequireExe
 
       - name: Upload x64 MSIX artifact (Partner Center)
         uses: actions/upload-artifact@v4
         with:
           name: Saker-${{ inputs.version_quad }}-x64-msix
           path: dist/msstore/Saker-*-x64.msix
+          if-no-files-found: error
           retention-days: 30
 
   msix-arm64:
-    name: Build Store MSIX (Windows 11 ARM64 Native)
+    name: Build Store MSIX (Windows 11 ARM64 Native · Static CRT + PE Gate)
     runs-on: windows-11-arm
     steps:
       - name: Checkout repository
@@ -53,16 +59,22 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Pack Saker ARM64 MSIX
+      - name: Pack & Verify Saker ARM64 MSIX
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           .\scripts\build-msix.ps1 -Version "${{ inputs.version_quad }}" -Arch "arm64"
+          $msix = Get-Item "dist/msstore/Saker-*-arm64.msix" | Select-Object -First 1
+          $unpack = Join-Path $env:RUNNER_TEMP "msix-inspect-arm64"
+          New-Item -ItemType Directory -Force -Path $unpack | Out-Null
+          tar.exe -xf $msix.FullName -C $unpack
+          .\scripts\verify-pe-deps.ps1 -StageDir $unpack -Arch arm64 -RequireExe
 
       - name: Upload ARM64 MSIX artifact (Partner Center)
         uses: actions/upload-artifact@v4
         with:
           name: Saker-${{ inputs.version_quad }}-arm64-msix
           path: dist/msstore/Saker-*-arm64.msix
+          if-no-files-found: error
           retention-days: 30

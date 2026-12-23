@@ -485,6 +485,7 @@ impl KaiserSincResampler {
         #[cfg(target_arch = "aarch64")]
         let (acc_l, acc_r) = {
             use std::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vsubq_f32};
+            const { assert!(SINC_TAPS.is_multiple_of(4)) };
             // SAFETY: `t0`, `t1`, `wl`, and `wr` all have exact length `SINC_TAPS == 32` (8×4 lanes).
             unsafe {
                 let vfrac = vdupq_n_f32(frac);

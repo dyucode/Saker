@@ -42,16 +42,17 @@ pub fn choose_best_refresh_hz_vrr(
 
     let is_clean_multiple = |hz: u32| -> Option<f64> {
         let hz_f = f64::from(hz);
-        if hz_f + 0.5 < video_fps {
-            return None;
-        }
-        let mult = (hz_f / video_fps).round().max(1.0);
         // Handle NTSC 23.976 / 29.97 / 59.94 where Windows reports integer `23`/`24`/`59`/`60` Hz
-        let ideal = mult * video_fps;
-        let err = (hz_f - ideal).abs();
+        // BEFORE rejecting `hz_f + 0.5 < video_fps` (since `23.0 + 0.5 < 23.976` and `59.0 + 0.5 < 59.94`!).
         let ntsc_ok = (video_fps - 23.976).abs() < 0.05 && (hz == 23 || hz == 24)
             || (video_fps - 59.94).abs() < 0.08 && (hz == 59 || hz == 60)
             || (video_fps - 29.97).abs() < 0.05 && (hz == 59 || hz == 60);
+        if !ntsc_ok && hz_f + 0.5 < video_fps {
+            return None;
+        }
+        let mult = (hz_f / video_fps).round().max(1.0);
+        let ideal = mult * video_fps;
+        let err = (hz_f - ideal).abs();
         if err <= 0.35 || ntsc_ok {
             Some(err)
         } else {
@@ -140,14 +141,16 @@ pub fn probe_hwnd_output_hdr(
 ) -> (bool, f32) {
     use windows::{
         Win32::Graphics::Dxgi::{
-            Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, IDXGIAdapter, IDXGIDevice,
-            IDXGIOutput6,
+            Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, CreateDXGIFactory1, IDXGIAdapter,
+            IDXGIDevice, IDXGIFactory1, IDXGIOutput6,
         },
         core::Interface,
     };
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 
-    // SAFETY: Queries `MonitorFromWindow` and iterates DXGI adapter outputs to match `desc.Monitor`.
+    // SAFETY: Queries `MonitorFromWindow` and enumerates live DXGI factory adapters & outputs
+    // so hybrid iGPU+dGPU laptops and mid-session Windows HDR/display-topology changes resolve
+    // the exact monitor hosting `hwnd` without returning stale cached adapter-0 output data.
     unsafe {
         let target_hmon = if hwnd.is_null() {
             std::ptr::null_mut()
@@ -155,24 +158,9 @@ pub fn probe_hwnd_output_hdr(
             MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
         };
 
-        let Ok(dxgi_dev) = d3d_device.cast::<IDXGIDevice>() else {
-            return (false, 203.0);
-        };
-        let Ok(adapter): Result<IDXGIAdapter, _> = dxgi_dev.GetAdapter() else {
-            return (false, 203.0);
-        };
-
-        let mut fallback = (false, 203.0_f32);
-        for idx in 0..16_u32 {
-            let Ok(out) = adapter.EnumOutputs(idx) else {
-                break;
-            };
-            let Ok(o6) = out.cast::<IDXGIOutput6>() else {
-                continue;
-            };
-            let Ok(desc) = o6.GetDesc1() else {
-                continue;
-            };
+        let eval_output = |out: &windows::Win32::Graphics::Dxgi::IDXGIOutput| -> Option<(*mut c_void, bool, f32)> {
+            let o6: IDXGIOutput6 = out.cast().ok()?;
+            let desc = o6.GetDesc1().ok()?;
             let is_hdr = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
             let max_lum = if desc.MaxLuminance.is_finite() && desc.MaxLuminance >= 200.0 {
                 desc.MaxLuminance
@@ -181,14 +169,43 @@ pub fn probe_hwnd_output_hdr(
             } else {
                 203.0
             };
-            if idx == 0 {
-                fallback = (is_hdr, max_lum);
+            Some((desc.Monitor.0, is_hdr, max_lum))
+        };
+
+        if !target_hmon.is_null() {
+            if let Ok(factory1) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                for adapter_idx in 0..16_u32 {
+                    let Ok(adapter1) = factory1.EnumAdapters1(adapter_idx) else {
+                        break;
+                    };
+                    for out_idx in 0..16_u32 {
+                        let Ok(out) = adapter1.EnumOutputs(out_idx) else {
+                            break;
+                        };
+                        if let Some((mon, is_hdr, max_lum)) = eval_output(&out)
+                            && mon == target_hmon
+                        {
+                            return (is_hdr, max_lum);
+                        }
+                    }
+                }
             }
-            if !target_hmon.is_null() && desc.Monitor.0 == target_hmon {
-                return (is_hdr, max_lum);
-            }
+            // `target_hmon` was valid, so NEVER fall through to an unrelated output-0 monitor!
+            return (false, 203.0);
         }
-        fallback
+
+        let Ok(dxgi_dev) = d3d_device.cast::<IDXGIDevice>() else {
+            return (false, 203.0);
+        };
+        let Ok(adapter): Result<IDXGIAdapter, _> = dxgi_dev.GetAdapter() else {
+            return (false, 203.0);
+        };
+        if let Ok(out0) = adapter.EnumOutputs(0)
+            && let Some((_mon, is_hdr, max_lum)) = eval_output(&out0)
+        {
+            return (is_hdr, max_lum);
+        }
+        (false, 203.0)
     }
 }
 
@@ -374,33 +391,47 @@ fn find_ccd_target_for_device(device_name: &[u16; 32]) -> Option<HdrTargetKey> {
         QueryDisplayConfig,
     };
 
-    // SAFETY: Queries active Windows CCD display paths and matches `viewGdiDeviceName` to `device_name`.
+    // SAFETY: Queries active Windows CCD display paths and matches `viewGdiDeviceName` to `device_name`,
+    // retrying up to 3 times on `ERROR_INSUFFICIENT_BUFFER` (122) if display topology changes concurrently.
     unsafe {
-        let mut path_count = 0_u32;
-        let mut mode_count = 0_u32;
-        if GetDisplayConfigBufferSizes(
-            QDC_ONLY_ACTIVE_PATHS,
-            &raw mut path_count,
-            &raw mut mode_count,
-        ) != 0
-            || path_count == 0
-        {
+        const ERROR_INSUFFICIENT_BUFFER_CODE: u32 = 122;
+        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
+        let mut queried = false;
+        for _ in 0..3 {
+            let mut path_count = 0_u32;
+            let mut mode_count = 0_u32;
+            if GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &raw mut path_count,
+                &raw mut mode_count,
+            ) != 0
+                || path_count == 0
+            {
+                return None;
+            }
+            paths.resize(path_count as usize, std::mem::zeroed());
+            modes.resize(mode_count as usize, std::mem::zeroed());
+            let qrc = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &raw mut path_count,
+                paths.as_mut_ptr(),
+                &raw mut mode_count,
+                modes.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if qrc == 0 {
+                paths.truncate(path_count as usize);
+                queried = true;
+                break;
+            }
+            if qrc != ERROR_INSUFFICIENT_BUFFER_CODE {
+                return None;
+            }
+        }
+        if !queried {
             return None;
         }
-        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![std::mem::zeroed(); path_count as usize];
-        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![std::mem::zeroed(); mode_count as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &raw mut path_count,
-            paths.as_mut_ptr(),
-            &raw mut mode_count,
-            modes.as_mut_ptr(),
-            std::ptr::null_mut(),
-        ) != 0
-        {
-            return None;
-        }
-        paths.truncate(path_count as usize);
 
         for p in &paths {
             let mut src_name: DISPLAYCONFIG_SOURCE_DEVICE_NAME = std::mem::zeroed();
@@ -631,6 +662,12 @@ mod tests {
             || choose_best_refresh_hz_vrr(23.976, 100, &[24, 50, 60, 100], true).is_some()
         {
             return Err("VRR >= 95Hz display must stay in zero-blackout VRR mode!");
+        }
+        // Windows GDI integer NTSC modes (`23 Hz` for 23.976 fps, `59 Hz` for 59.94 fps) must be recognized!
+        if choose_best_refresh_hz(23.976, 23, &[23, 60]).is_some()
+            || choose_best_refresh_hz(59.94, 59, &[59, 60]).is_some()
+        {
+            return Err("Integer 23Hz / 59Hz Windows NTSC modes are already clean matches!");
         }
         Ok(())
     }

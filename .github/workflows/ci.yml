@@ -7,7 +7,7 @@ on:
 
 jobs:
   check-x64:
-    name: Windows x64 (fmt · clippy -D warnings · test)
+    name: Windows x64 (fmt · clippy -D warnings · test · PE Gate)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -21,14 +21,25 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Prepare win-x64 libmpv-2.dll + vulkan-1.dll & HLSL compiler
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ./scripts/fetch-libmpv.ps1 -Arch x64
+          $fxc = ./scripts/ensure-fxc.ps1
+          echo "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+
       - name: Format check
         run: cargo fmt --check
 
       - name: Strict static analysis (MISRA-inspired lint gate)
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Unit & Synthetic E2E tests (with exact failure annotations)
+      - name: Unit, libmpv FFI & Synthetic E2E tests (with exact failure annotations)
         shell: pwsh
+        env:
+          SAKER_REQUIRE_LIBMPV_TEST: "1"
         run: |
           $ErrorActionPreference = 'Continue'
           cargo test -- --test-threads=1 2>&1 | Tee-Object -FilePath test_x64.log
@@ -64,7 +75,7 @@ jobs:
           cargo test test_manual_10band_peq_and_synthetic_e2e_audio_pipeline -- --nocapture
 
   test-arm64-native:
-    name: Windows 11 ARM64 Native (Real ARM64 Silicon · NEON Tests)
+    name: Windows 11 ARM64 Native (Real ARM64 Silicon · NEON · libmpv · PE Gate)
     runs-on: windows-11-arm
     steps:
       - name: Checkout repository
@@ -78,26 +89,48 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: ARM64 NEON strict static analysis (clippy -D warnings)
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Native ARM64 unit & NEON SIMD test suite
-        run: cargo test -- --test-threads=1
-
-      - name: Build Native Windows ARM64 Release Portable ZIP
+      - name: Prepare win-arm64 libmpv-2.dll + vulkan-1.dll & Native ARM64 HLSL compiler
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           ./scripts/fetch-libmpv.ps1 -Arch arm64
           $fxc = ./scripts/ensure-fxc.ps1
-          $env:GPUI_FXC_PATH = $fxc
+          Write-Host "Resolved ARM64 FXC compiler: $fxc"
+          echo "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+
+      - name: ARM64 NEON strict static analysis (clippy -D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Native ARM64 unit, NEON SIMD & live libmpv-2.dll initialization test suite
+        shell: pwsh
+        env:
+          SAKER_REQUIRE_LIBMPV_TEST: "1"
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -- --test-threads=1 2>&1 | Tee-Object -FilePath test_arm64.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            Select-String -Path test_arm64.log -Pattern 'FAILED|Error:|panicked|error\[' | Select-Object -First 25 | ForEach-Object {
+              Write-Host "::error::$($_.Line)"
+            }
+            exit $rc
+          }
+
+      - name: Build & Verify Native Windows ARM64 Release Portable ZIP (Static CRT + 0xAA64 PE Gate)
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           cargo build --release --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 release build failed." }
           New-Item -ItemType Directory -Force -Path dist/win-arm64 | Out-Null
           Copy-Item target/aarch64-pc-windows-msvc/release/saker.exe dist/win-arm64/saker.exe -Force
-          Copy-Item native/win-arm64/libmpv-2.dll dist/win-arm64/libmpv-2.dll -Force
-          Compress-Archive -Path dist/win-arm64/* -DestinationPath "dist/Saker-Portable-$ver-arm64.zip" -Force
+          Copy-Item native/win-arm64/*.dll dist/win-arm64/ -Force
+          Copy-Item LICENSE dist/win-arm64/LICENSE -Force
+          Copy-Item THIRD_PARTY_NOTICES.md dist/win-arm64/THIRD_PARTY_NOTICES.md -Force
+          Copy-Item README.md dist/win-arm64/README.md -Force
+          ./scripts/verify-pe-deps.ps1 -StageDir dist/win-arm64 -Arch arm64 -RequireExe
+          Compress-Archive -Path dist/win-arm64/* -DestinationPath "dist/Saker-Portable-$ver-arm64.zip" -CompressionLevel Optimal -Force
           Get-Item "dist/Saker-Portable-$ver-arm64.zip" | Select-Object Name, Length
 
       - name: Upload Windows ARM64 Portable ZIP artifact
@@ -105,6 +138,7 @@ jobs:
         with:
           name: Saker-win-arm64-portable
           path: dist/Saker-Portable-*-arm64.zip
+          if-no-files-found: error
           retention-days: 30
 
   test-macos-apple-silicon:
@@ -171,4 +205,5 @@ jobs:
         with:
           name: Saker-macos-arm64-dmg
           path: dist/Saker-*-macos-arm64.dmg
+          if-no-files-found: error
           retention-days: 30

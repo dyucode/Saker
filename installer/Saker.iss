@@ -37,8 +37,10 @@ UninstallDisplayName={#MyAppName} — Zero-Wakeup Native Cinema Player
 ArchitecturesAllowed=arm64
 ArchitecturesInstallIn64BitMode=arm64
 #else
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; Restrict x64 installer strictly to x86-64 Windows so Windows 11 ARM64 users
+; are guided to install native Saker-Setup-*-arm64.exe instead of emulated x64.
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
 #endif
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
@@ -59,7 +61,7 @@ Name: "associate"; Description: "Register Saker as a Windows Default Video Playe
 
 [Files]
 Source: "{#ReleaseDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\native\win-{#MyAppArch}\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\native\win-{#MyAppArch}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 

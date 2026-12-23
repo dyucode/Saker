@@ -15,7 +15,7 @@
 //! 3. **Zero Per-Frame D3D11/DXGI Allocations & Full Hardware Resilience**:
 //!    - Caches `ID3D11VideoProcessorInputView` across the hardware decoder's 24-slice texture array (`0` COM allocs/frame);
 //!    - Caches `ID3D11VideoProcessorOutputView` and throttles `IDXGIOutput6` HDR monitor polling;
-//!    - Handles mid-stream dynamic resolution changes (`MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED = 0x10`)
+//!    - Handles mid-stream dynamic resolution changes (`MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED = 0x10` | `CURRENTMEDIATYPECHANGED = 0x20`)
 //!      and GPU TDR / sleep-wake `DXGI_ERROR_DEVICE_REMOVED` recovery automatically;
 //!    - Uses asynchronous detached thread teardown in `Drop` so closing or switching files NEVER blocks UI!
 
@@ -81,6 +81,7 @@ use windows::{
                     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020,
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_RATIONAL,
                     DXGI_SAMPLE_DESC,
@@ -89,8 +90,8 @@ use windows::{
                 DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
                 DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter,
-                IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain3,
-                IDXGISwapChain4,
+                IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1,
+                IDXGISwapChain3, IDXGISwapChain4,
             },
         },
         Media::MediaFoundation::{
@@ -103,7 +104,7 @@ use windows::{
             MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMFByteStreamOnStream,
             MFCreateMediaType, MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromURL,
             MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFVideoFormat_NV12,
-            MFVideoFormat_P010, MFVideoFormat_RGB32,
+            MFVideoFormat_P010,
         },
         System::{
             Com::{
@@ -588,16 +589,15 @@ impl RustVideoEngine {
         let resume = start_secs.filter(|&p| p >= 5.0);
         self.hot.sub_delay_ms.store(0, Ordering::Release);
         self.subtitles.reset_for_video(path, resume.unwrap_or(0.0));
-        self.hot.has_media.store(true, Ordering::Release);
         self.hot.is_audio_only.store(false, Ordering::Release);
         self.hot.is_paused.store(false, Ordering::Release);
-        self.hot.eof_reached.store(false, Ordering::Relaxed);
+        self.hot.eof_reached.store(false, Ordering::Release);
         self.hot
             .position_bits
-            .store(resume.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+            .store(resume.unwrap_or(0.0).to_bits(), Ordering::Release);
         self.hot
             .duration_bits
-            .store(0.0_f64.to_bits(), Ordering::Relaxed);
+            .store(0.0_f64.to_bits(), Ordering::Release);
 
         {
             let mut c = self.cold.lock();
@@ -611,16 +611,20 @@ impl RustVideoEngine {
             c.chapters.clear();
         }
         self.hot.cold_gen.fetch_add(1, Ordering::Release);
+        // ARMv8 weak-ordering invariant: publish `has_media = true` AFTER all initial state & `cold_gen`.
+        self.hot.has_media.store(true, Ordering::Release);
 
+        // Advance `active_epoch` BEFORE publishing `video_load_req` so a fast worker thread
+        // cannot consume the request first and have its newly established epoch bumped out from under it.
+        self.audio_feed_slot
+            .lock()
+            .active_epoch
+            .fetch_add(1, Ordering::AcqRel);
         *self.video_load_req.lock() = Some(VideoLoadReq {
             path: path.to_string(),
             start_secs: resume,
             gen_id: next_gen,
         });
-        self.audio_feed_slot
-            .lock()
-            .active_epoch
-            .fetch_add(1, Ordering::AcqRel);
         self.wake_video_workers();
         set_display_keep_awake(true);
     }
@@ -941,7 +945,10 @@ impl RustVideoEngine {
     }
 
     pub fn sync_snapshot(&self, snap: &mut PlaybackSnapshot) -> bool {
-        let has_media = self.hot.has_media.load(Ordering::Relaxed);
+        // ARMv8 Acquire order matches reverse of `load_file` (`cold_gen` Release -> `has_media` Release):
+        // Acquire `has_media` first, then Acquire `cold_gen`, then read remaining fields!
+        let has_media = self.hot.has_media.load(Ordering::Acquire);
+        let cold_gen = self.hot.cold_gen.load(Ordering::Acquire);
         let is_paused = self.hot.is_paused.load(Ordering::Relaxed);
         let is_muted = self.hot.is_muted.load(Ordering::Relaxed);
         let position = self.hot.position();
@@ -954,7 +961,6 @@ impl RustVideoEngine {
         let hq = self.hot.hq_mode.load(Ordering::Relaxed);
         let excl = self.hot.audio_exclusive.load(Ordering::Relaxed);
         let d_res = self.hot.display_resample.load(Ordering::Relaxed);
-        let cold_gen = self.hot.cold_gen.load(Ordering::Acquire);
 
         let mut changed = has_media != snap.has_media
             || snap.is_audio_only
@@ -1103,6 +1109,7 @@ struct D3d11FlipPresenter {
     swap_h: u32,
     output_is_hdr10: bool,
     cached_display_hdr: bool,
+    cached_display_peak_nits: f32,
     last_hdr_probe: Instant,
     direct_backbuf_vpov_supported: Option<bool>,
     intermediate_rt: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
@@ -1407,8 +1414,8 @@ mod fast_mf_stream {
 #[cfg(target_os = "windows")]
 struct ActiveHwVideoStream {
     reader: Option<IMFSourceReader>,
-    vp_enum: ID3D11VideoProcessorEnumerator,
-    vp: ID3D11VideoProcessor,
+    vp_enum: Option<ID3D11VideoProcessorEnumerator>,
+    vp: Option<ID3D11VideoProcessor>,
     vpiv_cache: Vec<(usize, u32, ID3D11VideoProcessorInputView)>,
     video_stream_idx: u32,
     audio_stream_idx: Option<u32>,
@@ -1421,6 +1428,8 @@ struct ActiveHwVideoStream {
     duration_secs: f64,
     src_w: u32,
     src_h: u32,
+    vp_built_w: u32,
+    vp_built_h: u32,
     is_p010: bool,
     source_is_hdr_pq: bool,
     source_is_bt601: bool,
@@ -1501,18 +1510,43 @@ impl D3d11FlipPresenter {
             let adapter: IDXGIAdapter = dxgi_dev
                 .GetAdapter()
                 .map_err(|e| format!("GetAdapter failed: {e}"))?;
-            let (vendor_id, dedicated_vram) = adapter
-                .GetDesc()
-                .map_or((0_u32, 0_usize), |d| (d.VendorId, d.DedicatedVideoMemory));
+            let (vendor_id, dedicated_vram, shared_mem, adapter_flags) = if let Ok(adapter1) =
+                adapter.cast::<IDXGIAdapter1>()
+                && let Ok(d1) = adapter1.GetDesc1()
+            {
+                (
+                    d1.VendorId,
+                    d1.DedicatedVideoMemory,
+                    d1.SharedSystemMemory,
+                    d1.Flags,
+                )
+            } else {
+                adapter
+                    .GetDesc()
+                    .map_or((0_u32, 0_usize, 0_usize, 0_u32), |d| {
+                        (d.VendorId, d.DedicatedVideoMemory, d.SharedSystemMemory, 0)
+                    })
+            };
             let logical_cpus =
                 std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-            let hardware_tier = HardwareTier::detect(dedicated_vram, vendor_id, logical_cpus);
+            let hardware_tier = HardwareTier::detect_with_uma(
+                dedicated_vram,
+                shared_mem,
+                vendor_id,
+                adapter_flags,
+                logical_cpus,
+            );
             let factory2: IDXGIFactory2 = adapter
                 .GetParent()
                 .map_err(|e| format!("GetParent IDXGIFactory2 failed: {e}"))?;
 
-            let (cached_display_hdr, _) =
+            let (cached_display_hdr, raw_peak_nits) =
                 crate::display_ctrl::probe_hwnd_output_hdr(&core.d3d_device, hwnd_ptr);
+            let cached_display_peak_nits = if raw_peak_nits.is_finite() && raw_peak_nits > 50.0 {
+                raw_peak_nits.clamp(300.0, 10_000.0)
+            } else {
+                1000.0
+            };
             let use_hdr10 = want_hdr10_output && cached_display_hdr;
             let swap_fmt = if use_hdr10 {
                 DXGI_FORMAT_R10G10B10A2_UNORM
@@ -1597,6 +1631,7 @@ impl D3d11FlipPresenter {
                 swap_h: init_h,
                 output_is_hdr10,
                 cached_display_hdr,
+                cached_display_peak_nits,
                 last_hdr_probe: Instant::now(),
                 direct_backbuf_vpov_supported: None,
                 intermediate_rt: None,
@@ -1627,8 +1662,12 @@ impl D3d11FlipPresenter {
         // Per-monitor `IDXGIOutput6` check via `MonitorFromWindow(hwnd)` (fixes secondary HDR OLED!)
         // throttled to once per 2 seconds (or on window resize) for zero DXGI ioctl jitter.
         if size_changed || self.last_hdr_probe.elapsed() >= Duration::from_secs(2) {
-            self.cached_display_hdr =
-                crate::display_ctrl::probe_hwnd_output_hdr(&self.core.d3d_device, hwnd_ptr).0;
+            let (is_hdr, raw_nits) =
+                crate::display_ctrl::probe_hwnd_output_hdr(&self.core.d3d_device, hwnd_ptr);
+            self.cached_display_hdr = is_hdr;
+            if raw_nits.is_finite() && raw_nits > 50.0 {
+                self.cached_display_peak_nits = raw_nits.clamp(300.0, 10_000.0);
+            }
             self.last_hdr_probe = Instant::now();
         }
 
@@ -1689,6 +1728,8 @@ impl D3d11FlipPresenter {
         // SAFETY: Configures single hardware-accelerated `IMFSourceReader` for both Video and Audio
         // while preserving full ITU-T H.264/HEVC B-pyramid display-order PTS reordering!
         unsafe {
+            const GUID_MF_MT_VIDEO_PROFILE_LOCAL: GUID =
+                GUID::from_u128(0xad76a80b_2d5c_4e0b_b375_64e520137036);
             let mut attrs_opt: Option<IMFAttributes> = None;
             MFCreateAttributes(&raw mut attrs_opt, 2)
                 .map_err(|e| format!("MFCreateAttributes: {e}"))?;
@@ -1723,6 +1764,8 @@ impl D3d11FlipPresenter {
             let mut video_codec = "video";
             let mut color_primaries = "bt.709";
             let mut color_transfer = "bt.1886";
+            let mut explicit_transfer_tag = false;
+            let mut native_prefers_10bit = false;
             let mut discovered_tracks = Vec::new();
 
             for idx in 0..32_u32 {
@@ -1737,6 +1780,15 @@ impl D3d11FlipPresenter {
                 if major == MFMediaType_Video && video_stream_idx.is_none() {
                     video_stream_idx = Some(idx);
                     video_codec = classify_mf_video_subtype(sub.data1);
+                    if sub == MFVideoFormat_P010 {
+                        native_prefers_10bit = true;
+                    }
+                    if let Ok(prof) = native_mt.GetUINT32(&GUID_MF_MT_VIDEO_PROFILE_LOCAL)
+                        && ((matches!(video_codec, "hevc" | "vp9") && prof >= 2)
+                            || (video_codec == "h264" && prof == 110))
+                    {
+                        native_prefers_10bit = true;
+                    }
                     if let Ok(p) = native_mt.GetUINT32(&GUID_MF_MT_VIDEO_PRIMARIES) {
                         if p == 9 {
                             color_primaries = "bt.2020";
@@ -1745,10 +1797,13 @@ impl D3d11FlipPresenter {
                         }
                     }
                     if let Ok(trc) = native_mt.GetUINT32(&GUID_MF_MT_TRANSFER_FUNCTION) {
+                        explicit_transfer_tag = trc != 0;
                         if trc == 15 {
                             color_transfer = "pq";
+                            native_prefers_10bit = true;
                         } else if trc == 16 {
                             color_transfer = "hlg";
+                            native_prefers_10bit = true;
                         }
                     }
                 } else if major == MFMediaType_Audio {
@@ -1801,13 +1856,19 @@ impl D3d11FlipPresenter {
                 .SetStreamSelection(vid_idx, true)
                 .map_err(|e| format!("Select video stream: {e}"))?;
 
+            // Prefer NV12 for 8-bit SDR streams (halving UMA memory bandwidth on Snapdragon X /
+            // laptops and avoiding 8->10-bit MFT conversion quirks on Adreno), and P010 first only
+            // for 10-bit / HDR / BT.2020 streams. Exclude RGB32 because downstream requires planar
+            // GPU IMFDXGIBuffer surfaces (`NV12`/`P010`).
+            let prefer_p010 = native_prefers_10bit || color_primaries == "bt.2020";
+            let candidate_formats = if prefer_p010 {
+                [(true, MFVideoFormat_P010), (false, MFVideoFormat_NV12)]
+            } else {
+                [(false, MFVideoFormat_NV12), (true, MFVideoFormat_P010)]
+            };
             let mut negotiated_p010 = false;
             let mut negotiated = false;
-            for (is_10bit, subtype) in [
-                (true, MFVideoFormat_P010),
-                (false, MFVideoFormat_NV12),
-                (false, MFVideoFormat_RGB32),
-            ] {
+            for (is_10bit, subtype) in candidate_formats {
                 if let Ok(mt) = MFCreateMediaType()
                     && mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).is_ok()
                     && mt.SetGUID(&MF_MT_SUBTYPE, &raw const subtype).is_ok()
@@ -1886,8 +1947,20 @@ impl D3d11FlipPresenter {
             let src_w = ((packed_size >> 32) as u32).max(16);
             let src_h = (packed_size as u32).max(16);
 
-            // If hardware negotiated 10-bit P010 on UHD >= 1920p without explicit CICP tags, treat BT.2020 PQ gracefully
-            if negotiated_p010 && color_primaries == "bt.2020" && color_transfer == "bt.1886" {
+            // Only infer PQ when 10-bit BT.2020 stream lacked an explicit transfer tag AND carries HDR10 static metadata;
+            // never misclassify explicit SDR BT.2020 (`bt.1886`/`bt.709`) or HLG as PQ!
+            let probed_hdr_meta = if matches!(color_transfer, "pq" | "hlg")
+                || (negotiated_p010 && color_primaries == "bt.2020" && !explicit_transfer_tag)
+            {
+                crate::rust_demux::probe_hdr10_static_metadata(path)
+            } else {
+                None
+            };
+            if negotiated_p010
+                && color_primaries == "bt.2020"
+                && !explicit_transfer_tag
+                && probed_hdr_meta.is_some()
+            {
                 color_transfer = "pq";
             }
 
@@ -1924,22 +1997,33 @@ impl D3d11FlipPresenter {
                 OutputHeight: self.swap_h.max(64),
                 Usage: usage,
             };
-            let vp_enum = self
+            // On virtualized ARM64 GPUs (Parallels) or stripped drivers where D3D11 Video Processor
+            // creation fails, keep playback alive via `D3d11OpticalPipeline` pixel shaders!
+            let (vp_enum, vp) = match self
                 .core
                 .video_device
                 .CreateVideoProcessorEnumerator(&raw const content_desc)
-                .map_err(|e| format!("CreateVideoProcessorEnumerator: {e}"))?;
-            let vp = self
-                .core
-                .video_device
-                .CreateVideoProcessor(&vp_enum, 0)
-                .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
+            {
+                Ok(ve) => match self.core.video_device.CreateVideoProcessor(&ve, 0) {
+                    Ok(v) => (Some(ve), Some(v)),
+                    Err(e) if self.optical.is_some() => {
+                        let _ = e;
+                        (None, None)
+                    }
+                    Err(e) => return Err(format!("CreateVideoProcessor: {e}")),
+                },
+                Err(e) if self.optical.is_some() => {
+                    let _ = e;
+                    (None, None)
+                }
+                Err(e) => return Err(format!("CreateVideoProcessorEnumerator: {e}")),
+            };
 
-            let source_is_hdr_pq =
-                matches!(color_transfer, "pq" | "hlg") || color_primaries == "bt.2020";
-            let source_is_bt601 = color_primaries == "bt.601" || (src_h < 600 && !source_is_hdr_pq);
+            let source_is_hdr_pq = matches!(color_transfer, "pq" | "hlg");
+            let source_is_bt601 =
+                color_primaries == "bt.601" || (src_h < 600 && color_primaries != "bt.2020");
             let hdr_meta = if source_is_hdr_pq {
-                crate::rust_demux::probe_hdr10_static_metadata(path)
+                probed_hdr_meta
             } else {
                 None
             };
@@ -1960,6 +2044,8 @@ impl D3d11FlipPresenter {
                 duration_secs,
                 src_w,
                 src_h,
+                vp_built_w: src_w,
+                vp_built_h: src_h,
                 is_p010: negotiated_p010,
                 source_is_hdr_pq,
                 source_is_bt601,
@@ -1977,10 +2063,76 @@ impl D3d11FlipPresenter {
         }
     }
 
+    fn rebuild_vp_for_resolution_change(
+        &mut self,
+        stream: &mut ActiveHwVideoStream,
+        new_w: u32,
+        new_h: u32,
+        hq_mode: bool,
+    ) {
+        stream.src_w = new_w.max(16);
+        stream.src_h = new_h.max(16);
+        stream.vp_built_w = stream.src_w;
+        stream.vp_built_h = stream.src_h;
+        stream.vpiv_cache.clear();
+        self.intermediate_rt = None;
+        self.direct_backbuf_vpov_supported = None;
+        if let Some(ref mut opt) = self.optical {
+            opt.invalidate_backbuffer_rtv();
+        }
+        let usage = if hq_mode {
+            D3D11_VIDEO_USAGE_OPTIMAL_QUALITY
+        } else {
+            D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+        };
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: (stream.fps * 1000.0).round() as u32,
+                Denominator: 1000,
+            },
+            InputWidth: stream.src_w,
+            InputHeight: stream.src_h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: self.swap_w.max(64),
+            OutputHeight: self.swap_h.max(64),
+            Usage: usage,
+        };
+        // SAFETY: Rebuilds `ID3D11VideoProcessorEnumerator` and `ID3D11VideoProcessor` for dynamic mid-stream resolution changes.
+        let (vp_enum, vp) = unsafe {
+            match self
+                .core
+                .video_device
+                .CreateVideoProcessorEnumerator(&raw const content_desc)
+            {
+                Ok(ve) => match self.core.video_device.CreateVideoProcessor(&ve, 0) {
+                    Ok(v) => (Some(ve), Some(v)),
+                    Err(_) => (None, None),
+                },
+                Err(_) => (None, None),
+            }
+        };
+        stream.vp_enum = vp_enum;
+        stream.vp = vp;
+        stream.applied_hq = !hq_mode;
+        self.apply_vp_quality(stream, hq_mode);
+    }
+
     fn describe_active_vo(&self, stream: &ActiveHwVideoStream, hq_mode: bool) -> SharedString {
+        let allow_hq_shader = hq_mode
+            && self.active_super_res == ActiveSuperResKind::None
+            && self.hardware_tier != HardwareTier::EcoIGpu;
+        let is_sdr_bt2020 = stream.color_primaries == "bt.2020" && !stream.source_is_hdr_pq;
         let use_optical = self.optical.is_some()
-            && ((stream.source_is_hdr_pq && !self.output_is_hdr10)
-                || (hq_mode && self.active_super_res == ActiveSuperResKind::None));
+            && (stream.vp.is_none()
+                || (stream.source_is_hdr_pq && !self.output_is_hdr10)
+                || (stream.color_transfer == "hlg" && self.output_is_hdr10)
+                || is_sdr_bt2020
+                || self.rotation_quadrant != 0
+                || allow_hq_shader);
         if use_optical {
             if stream.source_is_hdr_pq {
                 SharedString::new_static("d3d11-optical-hdr (rust)")
@@ -2005,18 +2157,21 @@ impl D3d11FlipPresenter {
         }
         stream.applied_hq = hq_mode;
         self.active_super_res = ActiveSuperResKind::None;
+        let Some(ref vp) = stream.vp else {
+            return;
+        };
         // SAFETY: Configures GPU Video Processor hardware edge-enhancement, anamorphic scaling,
         // and Vendor Hardware AI Super-Resolution (NVIDIA RTX VSR / RTX TrueHDR / Intel VPE)!
         unsafe {
             self.core.video_ctx.VideoProcessorSetStreamFilter(
-                &stream.vp,
+                vp,
                 0,
                 D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
                 hq_mode,
                 if hq_mode { 25 } else { 0 },
             );
             self.core.video_ctx.VideoProcessorSetStreamFilter(
-                &stream.vp,
+                vp,
                 0,
                 D3D11_VIDEO_PROCESSOR_FILTER_ANAMORPHIC_SCALING,
                 hq_mode,
@@ -2029,19 +2184,15 @@ impl D3d11FlipPresenter {
         let want_upscale_vsr =
             hq_mode && (self.swap_w > stream.src_w || self.swap_h > stream.src_h);
         if self.vendor_id == PCI_VENDOR_NVIDIA {
-            if try_set_nvidia_vsr(&self.core.video_ctx, &stream.vp, want_upscale_vsr)
-                && want_upscale_vsr
-            {
+            if try_set_nvidia_vsr(&self.core.video_ctx, vp, want_upscale_vsr) && want_upscale_vsr {
                 self.active_super_res = ActiveSuperResKind::NvidiaRtxVsr;
             }
             let want_true_hdr = hq_mode && self.output_is_hdr10 && !stream.source_is_hdr_pq;
-            if try_set_nvidia_true_hdr(&self.core.video_ctx, &stream.vp, want_true_hdr)
-                && want_true_hdr
-            {
+            if try_set_nvidia_true_hdr(&self.core.video_ctx, vp, want_true_hdr) && want_true_hdr {
                 self.active_super_res = ActiveSuperResKind::NvidiaRtxTrueHdr;
             }
         } else if self.vendor_id == PCI_VENDOR_INTEL
-            && try_set_intel_vsr(&self.core.video_ctx, &stream.vp, want_upscale_vsr)
+            && try_set_intel_vsr(&self.core.video_ctx, vp, want_upscale_vsr)
             && want_upscale_vsr
         {
             self.active_super_res = ActiveSuperResKind::IntelVpeVsr;
@@ -2058,6 +2209,9 @@ impl D3d11FlipPresenter {
         sync_interval: u32,
     ) -> bool {
         self.ensure_swapchain_size_and_format(hwnd_ptr, stream.source_is_hdr_pq, stream.hdr_meta);
+        if stream.src_w != stream.vp_built_w || stream.src_h != stream.vp_built_h {
+            self.rebuild_vp_for_resolution_change(stream, stream.src_w, stream.src_h, hq_mode);
+        }
         self.apply_vp_quality(stream, hq_mode);
 
         // SAFETY: Reuses cached `ID3D11VideoProcessorInputView` for each hardware decoder array slice,
@@ -2079,7 +2233,9 @@ impl D3d11FlipPresenter {
             let Some(src_tex) = src_tex_opt else {
                 return false;
             };
-            let subresource = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+            let Ok(subresource) = dxgi_buf.GetSubresourceIndex() else {
+                return false;
+            };
             let Ok(backbuffer) = self.swapchain.GetBuffer::<ID3D11Texture2D>(0) else {
                 return false;
             };
@@ -2095,7 +2251,7 @@ impl D3d11FlipPresenter {
             // Stage 2 Hybrid Optical Path (Aleksoid1978 `MPC Video Renderer 0.11.1` architecture):
             // 1. HDR10/HLG -> SDR display: ALWAYS runs our GPU Compute dynamic peak-nits measurement
             //    (`cs_hdr_hist` + `cs_hdr_resolve`) + `ITU-R BT.2390` Hermite Spline + Ordered Dithering!
-            // 2. Rotated video (`90°/180°/270°`) or HQ Mode without active hardware VSR: runs optical shader!
+            // 2. Rotated video (`90°/180°/270°`), VP-less drivers, or HQ Mode without active hardware VSR: runs optical shader!
             // 3. Hardware RTX VSR / Intel VPE / Fast Zero-Copy SDR: runs native `D3D11VP` directly!
             let is_hlg_to_hdr10 = stream.color_transfer == "hlg" && self.output_is_hdr10;
             let src_peak_nits = stream.hdr_meta.map_or(0.0_f32, |m| {
@@ -2109,18 +2265,18 @@ impl D3d11FlipPresenter {
             let src_min_nits = stream
                 .hdr_meta
                 .map_or(0.0_f32, |m| (m.min_mastering_0001_nits as f32) * 0.0001);
-            let display_peak_nits = 1000.0_f32;
+            let display_peak_nits = self.cached_display_peak_nits;
             let needs_hdr10_rolloff = stream.source_is_hdr_pq
                 && self.output_is_hdr10
                 && src_peak_nits > display_peak_nits + 10.0;
-            // On `EcoIGpu` (Intel UHD 620/630, Celeron N100, low-end laptops), plain SDR playback
-            // bypasses custom 3D shaders and runs 100% on the fixed-function `ID3D11VideoProcessor`
-            // Media Engine (~70% lower 3D EU load & power!).
             let allow_hq_shader = hq_mode
                 && self.active_super_res == ActiveSuperResKind::None
                 && self.hardware_tier != HardwareTier::EcoIGpu;
-            let use_optical_shader = (stream.source_is_hdr_pq && !self.output_is_hdr10)
+            let is_sdr_bt2020 = stream.color_primaries == "bt.2020" && !stream.source_is_hdr_pq;
+            let use_optical_shader = stream.vp.is_none()
+                || (stream.source_is_hdr_pq && !self.output_is_hdr10)
                 || is_hlg_to_hdr10
+                || is_sdr_bt2020
                 || needs_hdr10_rolloff
                 || self.rotation_quadrant != 0
                 || allow_hq_shader;
@@ -2176,6 +2332,9 @@ impl D3d11FlipPresenter {
                 }
             }
 
+            let (Some(vp_enum), Some(vp)) = (stream.vp_enum.as_ref(), stream.vp.as_ref()) else {
+                return false;
+            };
             let tex_key = src_tex.as_raw() as usize;
 
             let in_view = if let Some((_, _, cached)) = stream
@@ -2201,7 +2360,7 @@ impl D3d11FlipPresenter {
                     .video_device
                     .CreateVideoProcessorInputView(
                         &src_tex,
-                        &stream.vp_enum,
+                        vp_enum,
                         &raw const vpiv_desc,
                         Some(&raw mut in_view_opt),
                     )
@@ -2245,23 +2404,23 @@ impl D3d11FlipPresenter {
                 },
             };
             self.core.video_ctx.VideoProcessorSetOutputBackgroundColor(
-                &stream.vp,
+                vp,
                 false,
                 &raw const bg_obsidian,
             );
             self.core.video_ctx.VideoProcessorSetOutputTargetRect(
-                &stream.vp,
+                vp,
                 true,
                 Some(&raw const full_rect),
             );
             self.core.video_ctx.VideoProcessorSetStreamSourceRect(
-                &stream.vp,
+                vp,
                 0,
                 true,
                 Some(&raw const src_rect),
             );
             self.core.video_ctx.VideoProcessorSetStreamDestRect(
-                &stream.vp,
+                vp,
                 0,
                 true,
                 Some(&raw const dst_rect),
@@ -2270,6 +2429,8 @@ impl D3d11FlipPresenter {
             if let Some(ref vc1) = self.core.video_ctx1 {
                 let in_cs = if stream.source_is_hdr_pq {
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+                } else if stream.color_primaries == "bt.2020" {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020
                 } else if stream.source_is_bt601 {
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
                 } else {
@@ -2280,8 +2441,8 @@ impl D3d11FlipPresenter {
                 } else {
                     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
                 };
-                vc1.VideoProcessorSetStreamColorSpace1(&stream.vp, 0, in_cs);
-                vc1.VideoProcessorSetOutputColorSpace1(&stream.vp, out_cs);
+                vc1.VideoProcessorSetStreamColorSpace1(vp, 0, in_cs);
+                vc1.VideoProcessorSetOutputColorSpace1(vp, out_cs);
             }
 
             let mut vp_stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -2313,7 +2474,7 @@ impl D3d11FlipPresenter {
                     .video_device
                     .CreateVideoProcessorOutputView(
                         &backbuffer,
-                        &stream.vp_enum,
+                        vp_enum,
                         &raw const vpov_desc,
                         Some(&raw mut direct_out_opt),
                     )
@@ -2322,12 +2483,7 @@ impl D3d11FlipPresenter {
                     && self
                         .core
                         .video_ctx
-                        .VideoProcessorBlt(
-                            &stream.vp,
-                            &direct_out,
-                            0,
-                            std::slice::from_ref(&vp_stream),
-                        )
+                        .VideoProcessorBlt(vp, &direct_out, 0, std::slice::from_ref(&vp_stream))
                         .is_ok()
                 {
                     self.direct_backbuf_vpov_supported = Some(true);
@@ -2367,7 +2523,7 @@ impl D3d11FlipPresenter {
                             .video_device
                             .CreateVideoProcessorOutputView(
                                 &rt_tex,
-                                &stream.vp_enum,
+                                vp_enum,
                                 &raw const vpov_desc,
                                 Some(&raw mut vpov_opt),
                             )
@@ -2381,7 +2537,7 @@ impl D3d11FlipPresenter {
                     && self
                         .core
                         .video_ctx
-                        .VideoProcessorBlt(&stream.vp, rt_vpov, 0, std::slice::from_ref(&vp_stream))
+                        .VideoProcessorBlt(vp, rt_vpov, 0, std::slice::from_ref(&vp_stream))
                         .is_ok()
                 {
                     self.core.d3d_ctx.CopyResource(&backbuffer, rt_tex);
@@ -2403,14 +2559,14 @@ impl D3d11FlipPresenter {
     }
 
     fn capture_screenshot(
-        &self,
+        &mut self,
         stream: &ActiveHwVideoStream,
         sample: &IMFSample,
     ) -> Result<String, String> {
         let w = stream.src_w.clamp(64, 7680);
         let h = stream.src_h.clamp(64, 4320);
-        // SAFETY: Captures 1:1 native-resolution SDR tone-mapped frame via `VideoProcessorBlt` with
-        // clean `ManuallyDrop` COM reference cleanup.
+        // SAFETY: Captures 1:1 native-resolution SDR tone-mapped frame via `D3d11OpticalPipeline`
+        // or `VideoProcessorBlt` with clean `ManuallyDrop` COM reference cleanup.
         unsafe {
             let buf = sample
                 .GetBufferByIndex(0)
@@ -2421,7 +2577,9 @@ impl D3d11FlipPresenter {
                 .GetResource(&ID3D11Texture2D::IID, (&raw mut src_tex_opt).cast())
                 .map_err(|e| format!("GetResource: {e}"))?;
             let src_tex = src_tex_opt.ok_or_else(|| "Null texture".to_string())?;
-            let subresource = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+            let subresource = dxgi_buf
+                .GetSubresourceIndex()
+                .map_err(|e| format!("GetSubresourceIndex: {e}"))?;
 
             let rt_desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -2458,96 +2616,160 @@ impl D3d11FlipPresenter {
                 .map_err(|e| format!("CreateTexture2D Staging: {e}"))?;
             let st_tex = st_opt.ok_or_else(|| "Null staging".to_string())?;
 
-            let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: subresource,
-                    },
-                },
-            };
-            let mut iv_opt = None;
-            self.core
-                .video_device
-                .CreateVideoProcessorInputView(
-                    &src_tex,
-                    &stream.vp_enum,
-                    &raw const vpiv_desc,
-                    Some(&raw mut iv_opt),
-                )
-                .map_err(|e| format!("CreateVPIV: {e}"))?;
-            let in_view = iv_opt.ok_or_else(|| "Null VPIV".to_string())?;
-
-            let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
-            };
-            let mut ov_opt = None;
-            self.core
-                .video_device
-                .CreateVideoProcessorOutputView(
-                    &rt_tex,
-                    &stream.vp_enum,
-                    &raw const vpov_desc,
-                    Some(&raw mut ov_opt),
-                )
-                .map_err(|e| format!("CreateVPOV: {e}"))?;
-            let out_view = ov_opt.ok_or_else(|| "Null VPOV".to_string())?;
-
             let rect = RECT {
                 left: 0,
                 top: 0,
                 right: w as i32,
                 bottom: h as i32,
             };
-            self.core.video_ctx.VideoProcessorSetOutputTargetRect(
-                &stream.vp,
-                true,
-                Some(&raw const rect),
-            );
-            self.core.video_ctx.VideoProcessorSetStreamSourceRect(
-                &stream.vp,
-                0,
-                true,
-                Some(&raw const rect),
-            );
-            self.core.video_ctx.VideoProcessorSetStreamDestRect(
-                &stream.vp,
-                0,
-                true,
-                Some(&raw const rect),
-            );
-            if let Some(ref vc1) = self.core.video_ctx1 {
-                vc1.VideoProcessorSetOutputColorSpace1(
-                    &stream.vp,
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+
+            let mut rendered_via_optical = false;
+            let is_sdr_bt2020 = stream.color_primaries == "bt.2020" && !stream.source_is_hdr_pq;
+            if (stream.vp.is_none()
+                || stream.source_is_hdr_pq
+                || is_sdr_bt2020
+                || self.rotation_quadrant != 0)
+                && let Some(ref mut opt) = self.optical
+            {
+                let color_matrix = if stream.color_primaries == "bt.2020" {
+                    1_u32
+                } else if stream.source_is_bt601 {
+                    2_u32
+                } else {
+                    0_u32
+                };
+                let transfer_mode = if stream.source_is_hdr_pq {
+                    if stream.color_transfer == "hlg" {
+                        2_u32
+                    } else {
+                        1_u32
+                    }
+                } else {
+                    0_u32
+                };
+                let opt_params = OpticalRenderParams {
+                    src_w: stream.src_w,
+                    src_h: stream.src_h,
+                    is_p010: stream.is_p010,
+                    color_matrix,
+                    transfer_mode,
+                    hq_scaling: true,
+                    dither: true,
+                    rotation_quadrant: self.rotation_quadrant,
+                    letterbox_rect: rect,
+                    dyn_hdr_nits: [1000.0, 400.0, 0.005, 100.0],
+                };
+                rendered_via_optical = opt.render_to_backbuffer(
+                    &self.core.d3d_device,
+                    &self.core.d3d_ctx,
+                    &src_tex,
+                    subresource,
+                    &rt_tex,
+                    opt_params,
                 );
+                opt.invalidate_backbuffer_rtv();
             }
-            let mut vp_stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: BOOL(1),
-                OutputIndex: 0,
-                InputFrameOrField: 0,
-                PastFrames: 0,
-                FutureFrames: 0,
-                ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: ManuallyDrop::new(Some(in_view)),
-                ppFutureSurfaces: std::ptr::null_mut(),
-                ppPastSurfacesRight: std::ptr::null_mut(),
-                pInputSurfaceRight: ManuallyDrop::new(None),
-                ppFutureSurfacesRight: std::ptr::null_mut(),
-            };
-            let blt_res = self.core.video_ctx.VideoProcessorBlt(
-                &stream.vp,
-                &out_view,
-                0,
-                std::slice::from_ref(&vp_stream),
-            );
-            ManuallyDrop::drop(&mut vp_stream.pInputSurface);
-            blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
+
+            if !rendered_via_optical {
+                let (Some(vp_enum), Some(vp)) = (stream.vp_enum.as_ref(), stream.vp.as_ref())
+                else {
+                    return Err("No D3D11 video processor or optical shader available".into());
+                };
+                let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: subresource,
+                        },
+                    },
+                };
+                let mut iv_opt = None;
+                self.core
+                    .video_device
+                    .CreateVideoProcessorInputView(
+                        &src_tex,
+                        vp_enum,
+                        &raw const vpiv_desc,
+                        Some(&raw mut iv_opt),
+                    )
+                    .map_err(|e| format!("CreateVPIV: {e}"))?;
+                let in_view = iv_opt.ok_or_else(|| "Null VPIV".to_string())?;
+
+                let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                };
+                let mut ov_opt = None;
+                self.core
+                    .video_device
+                    .CreateVideoProcessorOutputView(
+                        &rt_tex,
+                        vp_enum,
+                        &raw const vpov_desc,
+                        Some(&raw mut ov_opt),
+                    )
+                    .map_err(|e| format!("CreateVPOV: {e}"))?;
+                let out_view = ov_opt.ok_or_else(|| "Null VPOV".to_string())?;
+
+                self.core.video_ctx.VideoProcessorSetOutputTargetRect(
+                    vp,
+                    true,
+                    Some(&raw const rect),
+                );
+                self.core.video_ctx.VideoProcessorSetStreamSourceRect(
+                    vp,
+                    0,
+                    true,
+                    Some(&raw const rect),
+                );
+                self.core.video_ctx.VideoProcessorSetStreamDestRect(
+                    vp,
+                    0,
+                    true,
+                    Some(&raw const rect),
+                );
+                if let Some(ref vc1) = self.core.video_ctx1 {
+                    let in_cs = if stream.source_is_hdr_pq {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+                    } else if stream.color_primaries == "bt.2020" {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020
+                    } else if stream.source_is_bt601 {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
+                    } else {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                    };
+                    vc1.VideoProcessorSetStreamColorSpace1(vp, 0, in_cs);
+                    vc1.VideoProcessorSetOutputColorSpace1(
+                        vp,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    );
+                }
+                let mut vp_stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: BOOL(1),
+                    OutputIndex: 0,
+                    InputFrameOrField: 0,
+                    PastFrames: 0,
+                    FutureFrames: 0,
+                    ppPastSurfaces: std::ptr::null_mut(),
+                    pInputSurface: ManuallyDrop::new(Some(in_view)),
+                    ppFutureSurfaces: std::ptr::null_mut(),
+                    ppPastSurfacesRight: std::ptr::null_mut(),
+                    pInputSurfaceRight: ManuallyDrop::new(None),
+                    ppFutureSurfacesRight: std::ptr::null_mut(),
+                };
+                let blt_res = self.core.video_ctx.VideoProcessorBlt(
+                    vp,
+                    &out_view,
+                    0,
+                    std::slice::from_ref(&vp_stream),
+                );
+                ManuallyDrop::drop(&mut vp_stream.pInputSurface);
+                blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
+            }
 
             self.core.d3d_ctx.CopyResource(&st_tex, &rt_tex);
 
@@ -3137,6 +3359,21 @@ fn top_up_audio_ring_raw(
 #[cfg(target_os = "windows")]
 type RawVideoSampleResult = Result<(Option<IMFSample>, i64, bool, bool), (i32, String)>;
 
+#[cfg(target_os = "windows")]
+static NEXT_VIDEO_EPOCH: AtomicU32 = AtomicU32::new(2);
+
+/// Allocates a globally unique `(odd_silent_barrier, even_playback_epoch)` pair across all
+/// video sessions and seeks so neither cross-session startups nor >32k seeks can ever collide.
+#[cfg(target_os = "windows")]
+#[inline]
+fn alloc_video_epoch_pair() -> (u32, u32) {
+    let mut even = NEXT_VIDEO_EPOCH.fetch_add(2, Ordering::Relaxed) & !1_u32;
+    if even < 2 {
+        even = NEXT_VIDEO_EPOCH.fetch_add(2, Ordering::Relaxed) & !1_u32;
+    }
+    (even - 1, even)
+}
+
 /// Reads the next hardware-decoded GPU video `IMFSample` strictly from `video_stream_idx`
 /// in full display-reordered PTS sequence.
 #[cfg(target_os = "windows")]
@@ -3147,9 +3384,11 @@ fn read_next_video_sample_raw(
     src_h: &mut u32,
 ) -> RawVideoSampleResult {
     const MF_SOURCE_READERF_ENDOFSTREAM_BIT: u32 = 0x0000_0002;
-    const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED_BIT: u32 = 0x0000_0010;
+    // Handle BOTH `MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED` (0x10) AND
+    // `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` (0x20)!
+    const MF_SOURCE_READERF_MEDIATYPECHANGED_MASK: u32 = 0x0000_0030;
 
-    // SAFETY: Reads video stream packets from `IMFSourceReader` and updates dimensions on `0x10`.
+    // SAFETY: Reads video stream packets from `IMFSourceReader` and updates dimensions on `0x10 | 0x20`.
     unsafe {
         let mut res_changed = false;
         for _ in 0..16 {
@@ -3170,7 +3409,7 @@ fn read_next_video_sample_raw(
                 .map_err(|e| (e.code().0, format!("ReadSample(video): {e}")))?;
 
             let is_eof = (flags & MF_SOURCE_READERF_ENDOFSTREAM_BIT) != 0;
-            let mt_changed = (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED_BIT) != 0;
+            let mt_changed = (flags & MF_SOURCE_READERF_MEDIATYPECHANGED_MASK) != 0;
 
             if mt_changed
                 && let Ok(mt) = reader.GetCurrentMediaType(video_stream_idx)
@@ -3364,8 +3603,7 @@ fn video_decode_present_loop(
             // Allocate a fresh per-session `AudioFeed` (isolated SPSC ring, EOF & epoch).
             // Mark `preparing = true` and defer publishing into `audio_feed_slot` until initial
             // audio & VRAM pre-buffering completes so WASAPI NEVER discards pre-buffered frames!
-            let silent_ep = 1_u32;
-            let cur_epoch = 2_u32;
+            let (silent_ep, cur_epoch) = alloc_video_epoch_pair();
             let session_feed = Arc::new(AudioFeed::new(
                 stream.audio_sample_rate,
                 stream.audio_channels,
@@ -3379,6 +3617,7 @@ fn video_decode_present_loop(
                 .active_epoch
                 .fetch_add(1, Ordering::AcqRel);
 
+            master_clock.bind_session_owner(req.gen_id);
             master_clock.has_audio.store(has_audio, Ordering::Release);
             master_clock.hw_active.store(false, Ordering::Release);
             if has_audio {
@@ -3388,7 +3627,7 @@ fn video_decode_present_loop(
 
             let start_pos = req.start_secs.unwrap_or(0.0).clamp(0.0, dur_secs.max(0.0));
             let mut pending_epoch_publish = has_audio;
-            master_clock.reset_to_epoch(start_pos, cur_epoch);
+            let _ = master_clock.reset_to_epoch_if_owner(start_pos, cur_epoch, req.gen_id);
             let mut audio_overflow: VecDeque<TaggedAudioFrame> = VecDeque::with_capacity(2048);
 
             // Seek BEFORE reading packet 0 so auto-resume jumps directly to `start_pos` without
@@ -3572,7 +3811,11 @@ fn video_decode_present_loop(
                 {
                     continue;
                 }
-                master_clock.reset_to_epoch(last_valid_video_pts, cur_epoch);
+                let _ = master_clock.reset_to_epoch_if_owner(
+                    last_valid_video_pts,
+                    cur_epoch,
+                    req.gen_id,
+                );
                 active_video_epoch.store(cur_epoch, Ordering::Release);
                 if has_audio {
                     session_feed
@@ -3722,7 +3965,7 @@ fn video_decode_present_loop(
                                     // Silent barrier epoch + `preparing = true`: silences WASAPI
                                     // immediately and prevents WASAPI from discarding newly
                                     // pre-buffered `p_cur_ep` audio frames before publish!
-                                    let silent_ep = p_cur_ep.wrapping_add(1);
+                                    let (silent_ep, next_play_ep) = alloc_video_epoch_pair();
                                     p_feed.preparing.store(true, Ordering::Release);
                                     p_feed.active_epoch.store(silent_ep, Ordering::Release);
                                     p_vepoch.store(silent_ep, Ordering::Release);
@@ -3736,9 +3979,13 @@ fn video_decode_present_loop(
                                     {
                                         thread::park_timeout(Duration::from_millis(2));
                                     }
-                                    p_cur_ep = silent_ep.wrapping_add(1);
+                                    p_cur_ep = next_play_ep;
                                     p_pending_pub = p_has_audio;
-                                    p_clock.reset_to_epoch(clamped, p_cur_ep);
+                                    let _ = p_clock.reset_to_epoch_if_owner(
+                                        clamped,
+                                        p_cur_ep,
+                                        p_req_gen,
+                                    );
 
                                     let target_hns = (clamped * 10_000_000.0).round() as i64;
                                     let half_frame_hns =
@@ -3873,11 +4120,16 @@ fn video_decode_present_loop(
                                         }
                                         if p_seek.has_newer(seen_seek_seq)
                                             || p_stop.load(Ordering::Acquire)
+                                            || p_req_gen != p_load_gen.load(Ordering::Acquire)
                                         {
                                             continue;
                                         }
 
-                                        p_clock.reset_to_epoch(landed_s, p_cur_ep);
+                                        let _ = p_clock.reset_to_epoch_if_owner(
+                                            landed_s,
+                                            p_cur_ep,
+                                            p_req_gen,
+                                        );
                                         p_vepoch.store(p_cur_ep, Ordering::Release);
                                         if p_has_audio {
                                             p_feed.active_epoch.store(p_cur_ep, Ordering::Release);
@@ -3891,12 +4143,19 @@ fn video_decode_present_loop(
                                         // NEVER leave `p_vepoch` stuck on `silent_ep`! Restore the
                                         // real last-presented PTS (`prev_pos_s`) — NOT the failed target!
                                         let prev_hns = (prev_pos_s * 10_000_000.0).round() as i64;
-                                        if seek_mf_reader_all_hns(&reader, prev_hns).is_ok() {
+                                        if seek_mf_reader_all_hns(&reader, prev_hns).is_ok()
+                                            && !p_stop.load(Ordering::Acquire)
+                                            && p_req_gen == p_load_gen.load(Ordering::Acquire)
+                                        {
                                             p_min_aud = prev_pos_s;
                                             p_hot
                                                 .position_bits
                                                 .store(prev_pos_s.to_bits(), Ordering::Release);
-                                            p_clock.reset_to_epoch(prev_pos_s, p_cur_ep);
+                                            let _ = p_clock.reset_to_epoch_if_owner(
+                                                prev_pos_s,
+                                                p_cur_ep,
+                                                p_req_gen,
+                                            );
                                             p_vepoch.store(p_cur_ep, Ordering::Release);
                                             if p_has_audio {
                                                 p_feed
@@ -3932,11 +4191,11 @@ fn video_decode_present_loop(
                                     // Fast drag scrub: silence audio + pause ring & flip 1 IDR preview frame in ~6 ms!
                                     p_overflow.clear();
                                     p_veof = false;
-                                    let silent_ep = p_cur_ep.wrapping_add(1);
+                                    let (silent_ep, next_play_ep) = alloc_video_epoch_pair();
                                     p_feed.preparing.store(true, Ordering::Release);
                                     p_feed.active_epoch.store(silent_ep, Ordering::Release);
                                     p_vepoch.store(silent_ep, Ordering::Release);
-                                    p_cur_ep = silent_ep.wrapping_add(1);
+                                    p_cur_ep = next_play_ep;
                                     p_pending_pub = p_has_audio;
                                     in_drag_scrub = true;
                                     last_drag_at = Instant::now();
@@ -3945,7 +4204,11 @@ fn video_decode_present_loop(
                                         .lock()
                                         .preceding_keyframe_secs(clamped)
                                         .unwrap_or(clamped);
-                                    p_clock.reset_to_epoch(idr_s, p_cur_ep);
+                                    let _ = p_clock.reset_to_epoch_if_owner(
+                                        idr_s,
+                                        p_cur_ep,
+                                        p_req_gen,
+                                    );
                                     if seek_mf_reader_all_hns(
                                         &reader,
                                         (idr_s * 10_000_000.0).round() as i64,
@@ -3980,7 +4243,16 @@ fn video_decode_present_loop(
                             if in_drag_scrub {
                                 if last_drag_at.elapsed() >= Duration::from_millis(280) {
                                     in_drag_scrub = false;
-                                    p_clock.reset_to_epoch(drag_landed_s, p_cur_ep);
+                                    if p_stop.load(Ordering::Acquire)
+                                        || p_req_gen != p_load_gen.load(Ordering::Acquire)
+                                    {
+                                        break;
+                                    }
+                                    let _ = p_clock.reset_to_epoch_if_owner(
+                                        drag_landed_s,
+                                        p_cur_ep,
+                                        p_req_gen,
+                                    );
                                     p_vepoch.store(p_cur_ep, Ordering::Release);
                                     if p_has_audio {
                                         let _ = top_up_audio_ring_raw(
@@ -4027,6 +4299,14 @@ fn video_decode_present_loop(
                                     break;
                                 }
                                 if let Some((rate, ch, codec)) = confirmed {
+                                    // Silence WASAPI (`preparing = true` + fresh silent barrier) BEFORE
+                                    // mutating `sample_rate` / `channels` so the renderer never consumes
+                                    // queued old-track PCM under the new track's resampling ratio!
+                                    let (sw_silent_ep, sw_next_ep) = alloc_video_epoch_pair();
+                                    p_feed.preparing.store(true, Ordering::Release);
+                                    p_feed.active_epoch.store(sw_silent_ep, Ordering::Release);
+                                    p_cur_ep = sw_next_ep;
+                                    p_pending_pub = true;
                                     p_aud_idx = Some(new_idx);
                                     p_has_audio = true;
                                     p_feed.decoder_eof.store(false, Ordering::Release);
@@ -4491,9 +4771,9 @@ fn video_decode_present_loop(
                     continue;
                 };
                 if msg.src_w != stream.src_w || msg.src_h != stream.src_h {
-                    stream.src_w = msg.src_w;
-                    stream.src_h = msg.src_h;
-                    stream.vpiv_cache.clear();
+                    pres.rebuild_vp_for_resolution_change(&mut stream, msg.src_w, msg.src_h, hq);
+                    hot.video_width.store(stream.src_w, Ordering::Release);
+                    hot.video_height.store(stream.src_h, Ordering::Release);
                 }
                 let frame_pts = if msg.ts_hns >= 0 {
                     let p = (msg.ts_hns as f64) * 1e-7;
