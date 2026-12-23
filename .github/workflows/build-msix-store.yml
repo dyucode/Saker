@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version_quad:
-        description: "4-part Microsoft Store quad version (must be > current Store version, e.g. 1.5.3.0)"
+        description: "4-part Microsoft Store quad version (must be > current Store version, e.g. 1.5.4.0)"
         required: true
-        default: "1.5.3.0"
+        default: "1.5.4.0"
 
 jobs:
   msix-x64:

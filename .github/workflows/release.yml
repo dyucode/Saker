@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 1.5.3)'
+        description: 'Release version (e.g. 1.5.4)'
         required: true
-        default: '1.5.3'
+        default: '1.5.4'
 
 permissions:
   contents: write
@@ -254,11 +254,10 @@ jobs:
           body: |
             ## Highlights · Saker v${{ needs.build-x64.outputs.version }} for Windows (Stable Release · x64 & ARM64)
 
-            - **Self-Contained Native Windows 11 ARM64 + Universal `x86-64` Packages**: Static VC runtime linkage (`0` external `VCRUNTIME140.dll` redistributable dependencies) + bundled Khronos `vulkan-1.dll` dependency closure, Snapdragon X Elite / Adreno X1 UMA hardware tier optimization, and ARMv8 acquire/release concurrency hardening.
-            - **Zero-Telemetry, Closed-Vocabulary 1-Click Diagnostics & Feedback**: Preview a 100% locally generated, frozen 12-line diagnostic snapshot (**Right-Click → Report Playback Issue…**, **`Stats for Nerds` → `[Report]`**, **Settings → About → Diagnostics…**, or inline playback alert banners) before copying or pre-filling a GitHub Issue. Strictly allowlisted static vocabulary guarantees zero filenames, paths, drive letters, NAS IPs, credentials, or Bluetooth/USB device nicknames ever leave your machine.
-            - **Direct On-Canvas Subtitle Editor & Pixel-Centered Guide Frame**: Move and resize subtitles directly on the video canvas with a line-aware guide frame centered on the live subtitle block (`< 0.5 px` baseline parity across `.srt` and `.ass`), `±2%` magnetic `2.39:1` black-bar snapping, 4 corner resize handles + `Alt + Scroll Wheel` scaling (`0.45×–2.00×`), and 4 calibrated Cinema/HDR styles (**White**, **HDR Soft**, **Gold**, **Glass Box**) + **Bold**.
-            - **Decoupled Zero-Lock Media & UI Architecture (`0 Hz` Idle UI)**: Hardware Direct3D 11 + DirectComposition video presentation (`0.85%` CPU on 8K60 10-bit HEVC), `< 0.25%` idle UI CPU once controls fade out, and automatic `libmpv` compatibility fallback for legacy containers (`RMVB`, `WMV`, `FLV`, `AVI`).
-            - **Audiophile Multi-Rate WASAPI Exclusive & 64-Bit 10-Band Parametric EQ**: Dedicated Rust audio engine for `FLAC`, `ALAC`, `WAV`, `AIFF`, `DSD64/128/256`, and `.cue` sheets with ultrasonic-preserving sample-rate negotiation, manual 10-band biquad PEQ + Harman Reference + `AutoEQ` / `EqualizerAPO` `.txt` import, 32-tap Kaiser-Sinc resampler, Bauer Headphone Crossfeed, ReplayGain 2.0, and synced bilingual `.lrc` lyrics.
+            - **Full-Codebase Stability, Crash Prevention & Playback Reliability**: Eliminated UTF-8 char-boundary panics on multibyte filenames / `\\?\` paths and guarded malformed WAV/AIFF/M4A/Xing-MP3 headers prior to decoding; fixed `keep-open=yes` auto-next-episode EOF triggers, epoch-serialized async seeking, slow-NAS resume progress preservation, and full transport state inheritance (`volume`, `mute`, `speed`, `pause`) across backend switches.
+            - **Upgraded Pure-Rust DSD & Audiophile Audio Engine**: Redesigned the native `DSD64 / DSD128 / DSD256` decimator with a rate-scaled Kaiser-windowed FIR byte lookup table (`44.1 kHz` & `48 kHz` families -> `88.2 / 96 kHz` PCM, `> 80 dB` stopband rejection) with automatic `libmpv` compatibility routing for DSD512 / multichannel / DST; added ITU-R BS.775 multichannel-to-stereo downmixing (`3.0–7.1`), WASAPI Exclusive `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` hardware retry, non-finite PCM/IIR self-healing, and multi-`FILE` `.cue` playlist expansion.
+            - **Hardened Windows Display, Sleep & D3D11 Video Pipeline**: Consolidated Win32 `SetThreadExecutionState` onto a single lazy-spawned owner thread (zero screen-sleep leaks on pause/EOF), guaranteed synchronous desktop refresh-rate & HDR restoration on exit and multi-monitor switches, added video-EOF audio-drain hold, silent-video speed-change clock rebasing, `NextFrame` audio resync, consecutive HDR10 metadata refresh, and large-`moov` MP4 / embedded MKV PGS subtitle streaming hardening.
+            - **Self-Contained Native Windows 11 ARM64 + Universal `x86-64` Packages**: Static VC runtime linkage (`0` external `VCRUNTIME140.dll` redistributable dependencies) + bundled Khronos `vulkan-1.dll`, Snapdragon X Elite / Adreno X1 UMA hardware tier optimization, session-scoped single-instance IPC, and same-origin WebDAV credential isolation.
 
             ## Downloads (Windows x64 & Windows 11 ARM64)
 
