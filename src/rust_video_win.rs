@@ -614,12 +614,12 @@ impl RustVideoEngine {
         // ARMv8 weak-ordering invariant: publish `has_media = true` AFTER all initial state & `cold_gen`.
         self.hot.has_media.store(true, Ordering::Release);
 
-        // Advance `active_epoch` BEFORE publishing `video_load_req` so a fast worker thread
-        // cannot consume the request first and have its newly established epoch bumped out from under it.
+        // Advance `active_epoch` to a globally unique ODD silent barrier BEFORE publishing `video_load_req`!
+        let (barrier_ep, _) = alloc_video_epoch_pair();
         self.audio_feed_slot
             .lock()
             .active_epoch
-            .fetch_add(1, Ordering::AcqRel);
+            .store(barrier_ep, Ordering::Release);
         *self.video_load_req.lock() = Some(VideoLoadReq {
             path: path.to_string(),
             start_secs: resume,
@@ -637,10 +637,11 @@ impl RustVideoEngine {
         *self.video_load_req.lock() = None;
         self.hot.has_media.store(false, Ordering::SeqCst);
         self.hot.is_paused.store(true, Ordering::SeqCst);
+        let (barrier_ep, _) = alloc_video_epoch_pair();
         self.audio_feed_slot
             .lock()
             .active_epoch
-            .fetch_add(1, Ordering::AcqRel);
+            .store(barrier_ep, Ordering::Release);
         self.wake_video_workers();
         set_display_keep_awake(false);
     }
@@ -650,10 +651,11 @@ impl RustVideoEngine {
         self.load_gen.fetch_add(1, Ordering::AcqRel);
         self.subtitles.clear();
         self.hot.is_paused.store(true, Ordering::SeqCst);
+        let (barrier_ep, _) = alloc_video_epoch_pair();
         self.audio_feed_slot
             .lock()
             .active_epoch
-            .fetch_add(1, Ordering::AcqRel);
+            .store(barrier_ep, Ordering::Release);
         self.wake_video_workers();
         set_display_keep_awake(false);
     }
@@ -3611,11 +3613,11 @@ fn video_decode_present_loop(
                 !has_audio,
             ));
             session_feed.preparing.store(true, Ordering::Release);
-            // Silence any previous session's audio immediately while we pre-buffer this session.
+            // Silence any previous session's audio immediately using a globally unique ODD silent barrier.
             audio_feed_slot
                 .lock()
                 .active_epoch
-                .fetch_add(1, Ordering::AcqRel);
+                .store(silent_ep, Ordering::Release);
 
             master_clock.bind_session_owner(req.gen_id);
             master_clock.has_audio.store(has_audio, Ordering::Release);

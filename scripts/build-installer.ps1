@@ -47,9 +47,10 @@ $savedEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 function Set-CleanCargoRustFlags([string]$TargetTriple, [string]$BaseFlags, [string]$BaseEncoded, [string]$ExtraFlag) {
     $needsStaticCrt = $TargetTriple -like "*-pc-windows-msvc"
     $tokens = [System.Collections.Generic.List[string]]::new()
-    if ($BaseEncoded) {
+    $hasEncoded = $null -ne $BaseEncoded -and $BaseEncoded.Length -gt 0
+    if ($hasEncoded) {
         foreach ($tok in ($BaseEncoded -split [char]0x1F)) {
-            if ($tok) { $tokens.Add($tok) }
+            $tokens.Add($tok)
         }
     } elseif ($BaseFlags) {
         foreach ($tok in ($BaseFlags -split '\s+')) {

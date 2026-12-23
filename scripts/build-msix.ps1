@@ -109,9 +109,10 @@ if (-not $SkipCargoBuild -or -not (Test-Path $releaseExe)) {
     Push-Location $repoRoot
     try {
         $tokens = [System.Collections.Generic.List[string]]::new()
-        if ($savedEncodedFlags) {
+        $hasEncoded = $null -ne $savedEncodedFlags -and $savedEncodedFlags.Length -gt 0
+        if ($hasEncoded) {
             foreach ($tok in ($savedEncodedFlags -split [char]0x1F)) {
-                if ($tok) { $tokens.Add($tok) }
+                $tokens.Add($tok)
             }
         } elseif ($savedRustFlags) {
             foreach ($tok in ($savedRustFlags -split '\s+')) {

@@ -581,6 +581,7 @@ impl RustAudioEngine {
 
     pub fn stop_for_exit(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.load_gen.fetch_add(1, Ordering::AcqRel);
         self.hot.is_paused.store(true, Ordering::SeqCst);
         advance_to_silent_barrier(&self.active_epoch);
         if let Some(th) = &self.decode_thread_handle {
